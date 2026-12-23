@@ -52,7 +52,7 @@ Provisioned model: `data/models/llm/qwen2.5-coder-3b-instruct-q4_0.gguf` (`1,905
 | **RFC 8259 JSON Constrained FSM (`json_mode=True`)** | Unconstrained free text | **`2 / 2` (100% valid `json.loads()`)** | Structured extraction on H1 `#341876`, `#827052` (`02_constrained_json_and_enum.py`); baseline 34 toks in `6.91 s` |
 | **18-Class `AsmieGrammar.enum(CLASS_ORDER)`** | Unconstrained classification | **`6 / 6` (100% closed-set + exact match)** | `915 - 1,809 ms` per report across `#341876` (`SSRF`), `#827052` (`TRAV`), `#470520` (`MEM`), `#737140` (`INJ`), `#921780` (`AUTH`), `#403417` (`RCE`) |
 
-*For ASMIE's underlying x86-64 AVX2/FMA microkernel roofline proofs (`2.39x` OpenBLAS FP32 GEMM, `692.5 GFLOP/s` BitNet LUT, `10.24x` TurboQuant 3-bit KV), see [`asmie/docs/BENCHMARKS.md`](../asmie/docs/BENCHMARKS.md).*
+*For ASMIE's underlying x86-64 AVX2/FMA microkernel roofline proofs (`2.39x` OpenBLAS FP32 GEMM, `692.5 GFLOP/s` BitNet LUT, `10.24x` TurboQuant 3-bit KV), see [`asmie/docs/BENCHMARKS.md`](https://github.com/xonoxitron/asmie/blob/v0.4.0/docs/BENCHMARKS.md).*
 
 ---
 
