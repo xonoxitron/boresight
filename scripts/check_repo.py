@@ -14,6 +14,7 @@ Checks performed:
   7. Relative Markdown link integrity across docs, README, AGENTS, llms.txt, SKILL.md, examples
   8. Strict offline invariant: zero remote CDN/font URLs in frontend/src (& frontend/dist)
      and zero forbidden outbound HTTP client imports in backend/boresight/{core,engine,api,sdk.py}
+  9. Hard zero-em-dash (U+2014) typography gate across ALL tracked and workspace text files
 """
 
 from __future__ import annotations
@@ -123,6 +124,42 @@ FORBIDDEN_OFFLINE_IMPORTS: Set[str] = {
     "httpx",
     "aiohttp",
     "websockets",
+}
+
+EM_DASH = "\u2014"
+
+EM_DASH_TEXT_EXTS: Set[str] = {
+    ".md",
+    ".py",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".mjs",
+    ".css",
+    ".html",
+    ".sh",
+    ".yml",
+    ".yaml",
+    ".json",
+    ".svg",
+    ".c",
+    ".h",
+    ".go",
+    ".rs",
+    ".sql",
+    ".txt",
+    ".toml",
+    ".service",
+    ".timer",
+}
+
+EM_DASH_TEXT_NAMES: Set[str] = {
+    "Makefile",
+    "Dockerfile",
+    "LICENSE",
+    "pyproject.toml",
+    ".gitignore",
+    ".editorconfig",
 }
 
 # Construct regexes dynamically so this audit script never triggers its own secret scan.
@@ -385,6 +422,9 @@ class RepoAuditor:
         docs_dir = ROOT / "docs"
         if docs_dir.exists():
             md_files.extend(sorted(docs_dir.glob("*.md")))
+        examples_dir = ROOT / "examples"
+        if examples_dir.exists():
+            md_files.extend(sorted(examples_dir.glob("*/README.md")))
 
         link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
         links_checked = 0
@@ -503,6 +543,57 @@ class RepoAuditor:
         self.stats["frontend_files_audited"] = fe_checked
         self.stats["offline_python_audited"] = py_checked
 
+    def check_no_em_dashes(self) -> None:
+        """Hard CI gate: zero U+2014 em-dashes in any tracked or workspace text file."""
+        candidates: Set[Path] = set()
+
+        for path in self._iter_repo_files():
+            if path.suffix.lower() in BINARY_EXTS:
+                continue
+            if path.suffix.lower() in EM_DASH_TEXT_EXTS or path.name in EM_DASH_TEXT_NAMES:
+                candidates.add(path)
+
+        if (ROOT / ".git").exists():
+            try:
+                out = subprocess.check_output(
+                    ["git", "-C", str(ROOT), "ls-files"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                )
+                for line in out.splitlines():
+                    p = ROOT / line
+                    if not p.is_file():
+                        continue
+                    rel_parts = p.relative_to(ROOT).parts
+                    if any(part in SKIP_DIRS or part.endswith(".egg-info") for part in rel_parts):
+                        continue
+                    if p.suffix.lower() in BINARY_EXTS:
+                        continue
+                    if p.suffix.lower() in EM_DASH_TEXT_EXTS or p.name in EM_DASH_TEXT_NAMES:
+                        candidates.add(p)
+            except (OSError, subprocess.CalledProcessError):
+                pass
+
+        checked = 0
+        for path in sorted(candidates):
+            rel = path.relative_to(ROOT)
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            checked += 1
+            count = text.count(EM_DASH)
+            if count > 0:
+                first_line = next(
+                    (idx for idx, ln in enumerate(text.splitlines(), 1) if EM_DASH in ln),
+                    1,
+                )
+                self.err(
+                    f"forbidden em-dash (U+2014) found in {rel} ({count}x; first at line {first_line})"
+                )
+
+        self.stats["em_dash_files_audited"] = checked
+
     def run_all(self) -> int:
         self.check_governance_and_versions()
         self.check_secrets_and_sizes()
@@ -510,6 +601,7 @@ class RepoAuditor:
         self.check_json_configs()
         self.check_markdown_links()
         self.check_offline_isolation()
+        self.check_no_em_dashes()
         return 0 if not self.errors else 1
 
 

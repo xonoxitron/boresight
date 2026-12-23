@@ -1,4 +1,4 @@
-# 01 — Quickstart & Bootstrap (Zero to Running in 5 Minutes)
+# 01: Quickstart & Bootstrap (Zero to Running in 5 Minutes)
 
 Get **Boresight** verified and running **100% offline** in under five minutes. Everything in this directory runs locally against `data/boresight.db`, `asmie/build/libasmie.so`, and local ONNX/GGUF weights with **zero cloud APIs and zero outbound HTTP traffic**.
 
@@ -34,7 +34,7 @@ Before running, Boresight expects the workspace layout below (checked automatica
 
 Run all commands from the repository root (`/home/matteo/Development/cyber-asmie`):
 
-### Step 1 — Bootstrap & Health Check (~5 seconds)
+### Step 1: Bootstrap & Health Check (~5 seconds)
 
 ```bash
 ./examples/01_quickstart_bootstrap/bootstrap.sh
@@ -46,13 +46,13 @@ Want full SHA-256 verification of the 1.86 GiB GGUF weights and ONNX model too?
 ./examples/01_quickstart_bootstrap/bootstrap.sh --full-check
 ```
 
-### Step 2 — Prove 100% Offline & Air-Gapped Integrity (~10 seconds)
+### Step 2: Prove 100% Offline & Air-Gapped Integrity (~10 seconds)
 
 ```bash
 ./examples/01_quickstart_bootstrap/verify_offline.sh
 ```
 
-### Step 3 — Run the 60-Second Python SDK Showcase (~3 seconds)
+### Step 3: Run the 60-Second Python SDK Showcase (~3 seconds)
 
 ```bash
 .venv/bin/python examples/01_quickstart_bootstrap/quickstart.py
@@ -70,7 +70,7 @@ Customize the target program or report ID:
 .venv/bin/python examples/01_quickstart_bootstrap/quickstart.py --program GitLab --report-id 767770
 ```
 
-### Step 4 — Launch the Offline Web UI & Radial Atlas
+### Step 4: Launch the Offline Web UI & Radial Atlas
 
 ```bash
 ./examples/01_quickstart_bootstrap/bootstrap.sh --serve

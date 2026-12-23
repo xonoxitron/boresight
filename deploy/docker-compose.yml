@@ -1,4 +1,4 @@
-# Boresight v0.1.0 — Hardened Offline Docker Compose Stack
+# Boresight v0.2.0: Hardened Offline Docker Compose Stack
 #
 # Quickstart:
 #   docker compose -f deploy/docker-compose.yml up --build

@@ -41,7 +41,7 @@ HAS_JQ=0
 command -v jq >/dev/null 2>&1 && HAS_JQ=1
 
 echo "================================================================================"
-echo "  BORESIGHT CLI — Composable JSON/JSONL Shell Pipelines (jq=$HAS_JQ)"
+echo "  BORESIGHT CLI: Composable JSON/JSONL Shell Pipelines (jq=$HAS_JQ)"
 echo "================================================================================"
 
 # Pipeline 1: Filter paid SSRF reports from JSONL stream and emit CSV

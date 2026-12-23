@@ -1,4 +1,4 @@
-# 04 — MCP Clients (Stdio & Streamable HTTP)
+# 04: MCP Clients (Stdio & Streamable HTTP)
 
 Boresight exposes **both** MCP transports from the exact same offline JSON-RPC 2.0 dispatcher (`backend/boresight/api/mcp.py`):
 

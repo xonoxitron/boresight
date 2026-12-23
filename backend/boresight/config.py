@@ -8,6 +8,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from . import __version__
+
+BORESIGHT_VERSION = __version__
+
 
 def _default_root() -> Path:
     env = os.environ.get("BORESIGHT_ROOT")
@@ -21,27 +25,44 @@ def _default_root() -> Path:
 
 
 def _resolve_asmie_lib(root: Path) -> Path:
-    """Resolve libasmie.{so,dylib} with env override -> CMake -> Make -> system fallback."""
+    """Resolve libasmie.{so,dylib,dll} with env override -> CMake -> Make -> system fallback."""
     env_lib = os.environ.get("BORESIGHT_ASMIE_LIB") or os.environ.get("ASMIE_LIB_PATH")
     if env_lib and env_lib.strip():
         return Path(env_lib).expanduser().resolve()
 
-    lib_names = (
-        ("libasmie.dylib", "libasmie.so")
-        if sys.platform == "darwin"
-        else ("libasmie.so", "libasmie.dylib")
-    )
+    if sys.platform.startswith("win"):
+        lib_names = ("asmie.dll", "libasmie.dll", "libasmie.so", "libasmie.dylib")
+    elif sys.platform == "darwin":
+        lib_names = ("libasmie.dylib", "libasmie.so", "asmie.dll", "libasmie.dll")
+    else:
+        lib_names = ("libasmie.so", "libasmie.dylib", "asmie.dll", "libasmie.dll")
+
     candidates: List[Path] = []
-    for name in lib_names:
-        candidates.append(root / "asmie" / "build" / name)
-        candidates.append(root / "asmie" / "build" / "native" / name)
-    for sys_dir in (
-        Path("/usr/local/lib"),
-        Path("/usr/lib"),
-        Path("/usr/lib/x86_64-linux-gnu"),
-        Path("/usr/lib/aarch64-linux-gnu"),
-        Path("/opt/homebrew/lib"),
-    ):
+    build_dirs = (
+        root / "asmie" / "build",
+        root / "asmie" / "build" / "native",
+        root / "asmie" / "build" / "Release",
+        root / "asmie" / "build" / "bin",
+    )
+    for bdir in build_dirs:
+        for name in lib_names:
+            candidates.append(bdir / name)
+
+    sys_dirs: tuple[Path, ...] = (
+        (
+            Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32",
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "asmie" / "bin",
+        )
+        if sys.platform.startswith("win")
+        else (
+            Path("/usr/local/lib"),
+            Path("/usr/lib"),
+            Path("/usr/lib/x86_64-linux-gnu"),
+            Path("/usr/lib/aarch64-linux-gnu"),
+            Path("/opt/homebrew/lib"),
+        )
+    )
+    for sys_dir in sys_dirs:
         for name in lib_names:
             candidates.append(sys_dir / name)
 

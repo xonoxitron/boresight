@@ -1,9 +1,9 @@
 # ============================================================================
-# Boresight v0.1.0 — Root Build, Verification & Operations Makefile
+# Boresight v0.2.0: Root Build, Verification & Operations Makefile
 # Powered natively by ASMIE v0.4.0 (https://github.com/xonoxitron/asmie)
 # ============================================================================
 
-BORESIGHT_VERSION := 0.1.0
+BORESIGHT_VERSION := 0.2.0
 PYTHON            ?= $(shell if [ -x /usr/bin/python3.12 ]; then echo /usr/bin/python3.12; elif command -v python3.12 >/dev/null 2>&1; then command -v python3.12; else command -v python3; fi)
 VENV              ?= .venv
 VENV_PY           := $(VENV)/bin/python
@@ -24,7 +24,7 @@ PACK_DIR          ?= data/portable
         test test-examples sync sync-lateral pipeline pack audit clean
 
 help:
-	@echo "Boresight v$(BORESIGHT_VERSION) — 100% Local Offensive-Security Intelligence Engine (ASMIE v0.4.0)"
+	@echo "Boresight v$(BORESIGHT_VERSION): 100% Local Offensive-Security Intelligence Engine (ASMIE v0.4.0)"
 	@echo ""
 	@echo "Build & Setup Targets:"
 	@echo "  make setup           Create $(VENV) (Python 3.12) and install Boresight editable"

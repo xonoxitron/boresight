@@ -11,9 +11,29 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from ..config import EMBEDDER_PRESETS
 from ..engine.agent import prepare_openai_messages
 from ..engine.asmie_runtime import AsmieRuntime, GenerationResult
 from ..engine.embeddings import HybridSearchEngine, OnnxEmbedder
+
+_MAX_EMBED_ITEMS = 256
+_MAX_EMBED_CHARS = 8_192
+_MAX_PROMPT_CHARS = 32_768
+
+
+def _resolve_embedder_preset(req_model: str) -> Optional[str]:
+    low = (req_model or "").strip().lower()
+    if not low:
+        return None
+    for preset_name, meta in EMBEDDER_PRESETS.items():
+        if low in (
+            preset_name.lower(),
+            f"{preset_name.lower()}:int8",
+            f"{preset_name.lower()}:latest",
+            str(meta["model_id"]).lower(),
+        ):
+            return preset_name
+    return None
 
 
 class ChatMessage(BaseModel):
@@ -78,9 +98,15 @@ def build_openai_router() -> APIRouter:
         rt = request.app.state.tools
         if not llm.available:
             raise HTTPException(status_code=503, detail="Local ASMIE LLM model files are not available.")
+        if not body.messages:
+            raise HTTPException(status_code=400, detail="messages must be non-empty.")
 
         raw_msgs = [m.model_dump() for m in body.messages]
         msgs = prepare_openai_messages(rt, body.model, raw_msgs)
+        if not any(m["content"].strip() for m in msgs):
+            raise HTTPException(status_code=400, detail="messages must contain non-empty content.")
+        if sum(len(m["content"]) for m in msgs) > _MAX_PROMPT_CHARS:
+            raise HTTPException(status_code=400, detail=f"messages exceed maximum length of {_MAX_PROMPT_CHARS} characters.")
         comp_id = f"chatcmpl-{uuid.uuid4().hex[:20]}"
         created = int(time.time())
         max_tok = body.max_tokens or 512
@@ -163,17 +189,30 @@ def build_openai_router() -> APIRouter:
         search_engine: HybridSearchEngine = request.app.state.search_engine
         settings = request.app.state.settings
         texts = [body.input] if isinstance(body.input, str) else list(body.input)
-        if not texts:
+        if not texts or all(not (t or "").strip() for t in texts):
             raise HTTPException(status_code=400, detail="input must be non-empty.")
+        if len(texts) > _MAX_EMBED_ITEMS:
+            raise HTTPException(status_code=400, detail=f"input batch exceeds maximum of {_MAX_EMBED_ITEMS} items.")
+        if any(len(t or "") > _MAX_EMBED_CHARS for t in texts):
+            raise HTTPException(status_code=400, detail=f"input text exceeds maximum of {_MAX_EMBED_CHARS} characters.")
 
         req_model = (body.model or settings.embedder_name).strip()
+        if any(bad in req_model for bad in ("..", "/", "\\", "\x00")):
+            raise HTTPException(status_code=400, detail="Invalid embedding model name.")
+
         embedder = search_engine.embedder
-        if req_model != embedder.name and req_model != embedder.model_id:
-            alt_dir = settings.models_dir / "embedders" / req_model
+        preset_name = _resolve_embedder_preset(req_model)
+        if preset_name and preset_name != embedder.name:
+            embedders_root = (settings.models_dir / "embedders").resolve()
+            alt_dir = (embedders_root / preset_name).resolve()
+            try:
+                alt_dir.relative_to(embedders_root)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="Invalid embedding model name.") from exc
             if alt_dir.exists():
-                if req_model not in _extra_embedders:
-                    _extra_embedders[req_model] = OnnxEmbedder(alt_dir, threads=min(6, settings.threads))
-                embedder = _extra_embedders[req_model]
+                if preset_name not in _extra_embedders:
+                    _extra_embedders[preset_name] = OnnxEmbedder(alt_dir, threads=min(6, settings.threads))
+                embedder = _extra_embedders[preset_name]
 
         if not embedder.available:
             raise HTTPException(status_code=503, detail=f"Offline ONNX embedder not found at {embedder.embedder_dir}")

@@ -14,7 +14,7 @@ hot-swap lifecycle without mutating `data/`:
      both WITHOUT and WITH the `.asml` LoRA attached, reporting exact live `tok/s`!
 
 CRITICAL ASMIE RULE: Always encode/decode Qwen2.5 via HF Rust `tokenizers` and call
-`ctx.generate_tokens(ids, stop_token_id=151645)` — NEVER `ctx.generate(str)`.
+`ctx.generate_tokens(ids, stop_token_id=151645)`: NEVER `ctx.generate(str)`.
 
 Usage:
   .venv/bin/python examples/08_trainset_and_lora/04_asmie_lora_hotswap_demo.py

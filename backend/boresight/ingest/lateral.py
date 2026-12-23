@@ -13,7 +13,7 @@ and idempotent per-source replacement:
   7. LOLBAS            (LOLBAS-Project/LOLBAS `yml/`)
   8. HackTricks        (HackTricks-wiki/hacktricks sparse high-signal `.md` subdirs)
   9. SigmaHQ           (SigmaHQ/sigma sparse web/cloud/application/network/identity rules)
- 10. Exploit-DB        (GitLab files_exploits.csv — CVE-matched + verified modern webapps/remote)
+ 10. Exploit-DB        (GitLab files_exploits.csv - CVE-matched + verified modern webapps/remote)
 """
 
 from __future__ import annotations
@@ -427,7 +427,7 @@ def _fetch_mitre_attack(client: httpx.Client) -> list[tuple[str, str, str | None
                     mid, mname, _ = mitigations_by_id[m_ref]
                     mits.append(f"{mid} {mname}".strip())
 
-            sections = [f"# {ext_id} — {name} ({domain})"]
+            sections = [f"# {ext_id}: {name} ({domain})"]
             if tactics:
                 sections.append(f"Tactics: {', '.join(tactics)}")
             if platforms:
@@ -680,7 +680,7 @@ def _fetch_owasp_wstg() -> list[tuple[str, str, str | None, str, str, str]]:
 
 
 # ---------------------------------------------------------------------------
-# 6. GTFOBins (`_gtfobins/*` — YAML frontmatter files without .md extension!)
+# 6. GTFOBins (`_gtfobins/*`: YAML frontmatter files without .md extension!)
 # ---------------------------------------------------------------------------
 def _gtfobins_topic_and_class(funcs: list[str]) -> tuple[str, str]:
     fset = {f.lower() for f in funcs}

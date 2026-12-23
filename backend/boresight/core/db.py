@@ -36,12 +36,14 @@ _WORD_SPLIT_RE = re.compile(r"[^\w]+", re.UNICODE)
 
 def escape_like(text: str) -> str:
     """Escape SQL LIKE wildcards for use with `ESCAPE '\\'`."""
-    return "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    clean = (text or "").replace("\x00", "")[:256]
+    return "%" + clean.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 
 def fts_query(q: str, in_writeups: bool, any_word: bool = False) -> Optional[str]:
     """Turn free text into a safe quoted FTS5 MATCH expression."""
-    words = [w for w in _WORD_SPLIT_RE.split(q or "") if len(w) > 1]
+    cleaned = (q or "").replace("\x00", " ")[:4096]
+    words = [w[:64] for w in _WORD_SPLIT_RE.split(cleaned) if len(w) > 1]
     meaningful = [w for w in words if w.lower() not in FILLER]
     if meaningful:
         words = meaningful
@@ -50,7 +52,7 @@ def fts_query(q: str, in_writeups: bool, any_word: bool = False) -> Optional[str
         return None
     parts = []
     for i, w in enumerate(words):
-        clean = w.replace('"', "")
+        clean = w.replace('"', "").strip("_")
         if not clean:
             continue
         suffix = "*" if (not any_word and i == len(words) - 1) else ""
@@ -85,6 +87,8 @@ class Database:
         self._graph_lock = threading.Lock()
         self._graph_cache: Optional[Tuple[float, str, Dict[str, Any]]] = None
         self._dots_cache: "OrderedDict[str, Dict[str, List[int]]]" = OrderedDict()
+        self._program_matrix_cache: Optional[Tuple[str, List[Dict[str, Any]]]] = None
+        self._cve_matrix_cache: Optional[Tuple[str, Dict[str, Any]]] = None
 
         self._ensure_ready()
 
@@ -207,6 +211,8 @@ class Database:
         with self._graph_lock:
             self._graph_cache = None
             self._dots_cache.clear()
+            self._program_matrix_cache = None
+            self._cve_matrix_cache = None
 
     def get_graph(self) -> Dict[str, Any]:
         version = self.data_version()
@@ -700,16 +706,209 @@ class Database:
             else "votes DESC, id DESC"
         )
         w_sql = ("WHERE " + " AND ".join(where)) if where else ""
-        lim = min(max(int(limit or 30), 1), 100)
-        off = min(max(int(offset or 0), 0), 10_000_000)
-        total = int(self.fetchone(f"SELECT COUNT(*) AS n FROM reports {join} {w_sql}", tuple(args))["n"])
-        rows = self.fetchall(
-            f"SELECT id, title, {PROGRAM_SQL} AS program, severity, {WEAK_SQL} AS weakness, "
-            f"bounty, votes, reporter, disclosed_at, substate, cvss_score, cwe_id, (body IS NOT NULL) AS has_writeup "
-            f"FROM reports {join} {w_sql} ORDER BY {order} LIMIT ? OFFSET ?",
-            tuple(args + [lim, off]),
-        )
+        lim = min(max(int(limit) if limit is not None else 30, 1), 100)
+        off = min(max(int(offset) if offset is not None else 0, 0), 10_000_000)
+        try:
+            total = int(self.fetchone(f"SELECT COUNT(*) AS n FROM reports {join} {w_sql}", tuple(args))["n"])
+            rows = self.fetchall(
+                f"SELECT id, title, {PROGRAM_SQL} AS program, severity, {WEAK_SQL} AS weakness, "
+                f"bounty, votes, reporter, disclosed_at, substate, cvss_score, cwe_id, (body IS NOT NULL) AS has_writeup "
+                f"FROM reports {join} {w_sql} ORDER BY {order} LIMIT ? OFFSET ?",
+                tuple(args + [lim, off]),
+            )
+        except sqlite3.OperationalError:
+            return {"total": 0, "rows": []}
         return {"total": total, "rows": [dict(r) for r in rows]}
+
+    def get_program_matrix(self, limit: int = 120) -> Dict[str, Any]:
+        """Return top programs with bounty/severity/write-up/subdomain stats for the Program Treemap."""
+        lim = min(max(int(limit) if limit is not None else 120, 1), 500)
+        version = self.data_version()
+        with self._graph_lock:
+            cached = self._program_matrix_cache
+        if cached is not None and cached[0] == version:
+            all_progs = cached[1]
+        else:
+            self._classify_untyped()
+            logos = {
+                r["name"]: (r["handle"], r["logo_file"])
+                for r in self.fetchall("SELECT name, handle, logo_file FROM programs")
+            }
+            sub_counts = {
+                str(r["handle"]).lower(): int(r["total"] or 0)
+                for r in self.fetchall("SELECT handle, total FROM program_assets")
+            }
+            rows = self.fetchall(
+                f"SELECT {PROGRAM_SQL} AS pname, program AS handle, severity, {WEAK_SQL} AS weakness, "
+                "bounty, substate, (body IS NOT NULL AND length(body) > 0) AS has_body "
+                "FROM reports"
+            )
+            agg: Dict[str, Dict[str, Any]] = {}
+            for r in rows:
+                pname = r["pname"]
+                if not pname:
+                    continue
+                entry = agg.get(pname)
+                if entry is None:
+                    p_handle, p_logo = logos.get(pname, (None, None))
+                    h = (r["handle"] or p_handle or "").strip().lower() or None
+                    entry = {
+                        "name": pname,
+                        "handle": h,
+                        "reports": 0,
+                        "full_writeups": 0,
+                        "total_bounty": 0.0,
+                        "bounties": [],
+                        "max_bounty": 0.0,
+                        "valid_n": 0,
+                        "known_substate_n": 0,
+                        "classes": {},
+                        "sev_counts": [0, 0, 0, 0, 0],
+                        "logo_file": p_logo,
+                    }
+                    agg[pname] = entry
+                elif not entry["handle"] and r["handle"]:
+                    entry["handle"] = str(r["handle"]).strip().lower()
+
+                entry["reports"] += 1
+                if r["has_body"]:
+                    entry["full_writeups"] += 1
+                b = float(r["bounty"] or 0.0)
+                if b > 0:
+                    entry["total_bounty"] += b
+                    entry["bounties"].append(b)
+                    if b > entry["max_bounty"]:
+                        entry["max_bounty"] = b
+                sub = r["substate"]
+                if sub:
+                    entry["known_substate_n"] += 1
+                    if sub == "resolved":
+                        entry["valid_n"] += 1
+                cid = class_of(r["weakness"]).id
+                entry["classes"][cid] = entry["classes"].get(cid, 0) + 1
+                sidx = sev_index(r["severity"])
+                entry["sev_counts"][sidx] += 1
+
+            all_progs = []
+            for pname, e in agg.items():
+                b_sorted = sorted(e["bounties"])
+                if b_sorted:
+                    mid = len(b_sorted) // 2
+                    med = (
+                        b_sorted[mid]
+                        if len(b_sorted) % 2 == 1
+                        else (b_sorted[mid - 1] + b_sorted[mid]) / 2.0
+                    )
+                else:
+                    med = 0.0
+                valid_rate = (
+                    round(100.0 * e["valid_n"] / e["known_substate_n"], 1)
+                    if e["known_substate_n"] > 0
+                    else 0.0
+                )
+                cls_sorted = sorted(e["classes"].items(), key=lambda kv: (-kv[1], kv[0]))
+                top_cls_id = cls_sorted[0][0] if cls_sorted else OTHER.id
+                handle_low = (e["handle"] or "").lower()
+                all_progs.append(
+                    {
+                        "name": pname,
+                        "handle": e["handle"],
+                        "reports": e["reports"],
+                        "full_writeups": e["full_writeups"],
+                        "total_bounty": round(e["total_bounty"], 2),
+                        "median_bounty": round(med, 2),
+                        "max_bounty": round(e["max_bounty"], 2),
+                        "valid_rate": valid_rate,
+                        "top_class": top_cls_id,
+                        "classes": [[k, v] for k, v in cls_sorted[:6]],
+                        "sev_counts": e["sev_counts"],
+                        "subdomains": sub_counts.get(handle_low, 0),
+                        "logo_file": e["logo_file"],
+                    }
+                )
+            all_progs.sort(key=lambda x: (-x["reports"], -x["total_bounty"], x["name"]))
+            with self._graph_lock:
+                self._program_matrix_cache = (version, all_progs)
+
+        return {
+            "total_programs": len(all_progs),
+            "limit": lim,
+            "severities": list(SEVERITIES),
+            "programs": all_progs[:lim],
+        }
+
+    def get_cve_matrix(self, limit: int = 6000) -> Dict[str, Any]:
+        """Return compact CVE points `[id, year, epss, cvss, kev, has_check, sev_idx, product, name_short]`."""
+        lim = min(max(int(limit) if limit is not None else 6000, 1), 20_000)
+        version = self.data_version()
+        with self._graph_lock:
+            cached = self._cve_matrix_cache
+        if cached is not None and cached[0] == version:
+            base = cached[1]
+        else:
+            rows = self.fetchall(
+                "SELECT c.id, c.name, c.severity, c.vendor, c.product, c.cvss, c.epss, c.kev, "
+                "(c.template IS NOT NULL) AS has_check, m.year AS map_year "
+                "FROM cves c LEFT JOIN cve_map m ON m.id = c.id "
+                "ORDER BY c.kev DESC, (c.template IS NOT NULL) DESC, c.epss DESC NULLS LAST, c.cvss DESC NULLS LAST, c.id DESC"
+            )
+            pts: List[List[Any]] = []
+            kev_n = 0
+            chk_n = 0
+            yr_min = 9999
+            yr_max = 0
+            for r in rows:
+                cid = str(r["id"])
+                yr = int(r["map_year"]) if r["map_year"] else 0
+                if yr == 0 and len(cid) >= 8 and cid[:4].upper() == "CVE-":
+                    try:
+                        yr = int(cid[4:8])
+                    except ValueError:
+                        yr = 0
+                if yr > 0:
+                    if yr < yr_min:
+                        yr_min = yr
+                    if yr > yr_max:
+                        yr_max = yr
+                epss_val = round(float(r["epss"]), 5) if r["epss"] is not None else 0.0
+                cvss_val = round(float(r["cvss"]), 1) if r["cvss"] is not None else None
+                kev_flag = 1 if r["kev"] else 0
+                chk_flag = 1 if r["has_check"] else 0
+                if kev_flag:
+                    kev_n += 1
+                if chk_flag:
+                    chk_n += 1
+                sidx = sev_index(r["severity"])
+                prod = " / ".join(p for p in (r["vendor"], r["product"]) if p)[:40]
+                name = (r["name"] or cid).strip()
+                name_short = (name[:70] + "...") if len(name) > 72 else name
+                pts.append([cid, yr, epss_val, cvss_val, kev_flag, chk_flag, sidx, prod, name_short])
+
+            base = {
+                "total": len(pts),
+                "kev_count": kev_n,
+                "with_check_count": chk_n,
+                "year_min": yr_min if yr_min < 9999 else 2000,
+                "year_max": yr_max if yr_max > 0 else 2026,
+                "fields": ["id", "year", "epss", "cvss", "kev", "has_check", "sev_idx", "product", "name_short"],
+                "severities": list(SEVERITIES),
+                "points": pts,
+            }
+            with self._graph_lock:
+                self._cve_matrix_cache = (version, base)
+
+        sliced = base["points"][:lim]
+        return {
+            "total": base["total"],
+            "returned": len(sliced),
+            "kev_count": base["kev_count"],
+            "with_check_count": base["with_check_count"],
+            "year_min": base["year_min"],
+            "year_max": base["year_max"],
+            "fields": base["fields"],
+            "severities": base["severities"],
+            "points": sliced,
+        }
 
     def get_report(self, report_id: int) -> Optional[Dict[str, Any]]:
         """Return one report strictly offline from SQLite (zero remote requests)."""

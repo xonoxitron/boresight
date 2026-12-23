@@ -80,7 +80,7 @@ with BoresightKB(db_path, readonly=True) as kb:
         sev = r.get("severity") or "-"
         print(
             f"         - #{r['id']} ({r.get('program')}) [{sev}] "
-            f"rrf={r.get('rrf_score', 0):.5f} cos={r.get('semantic_score', 0):.4f} — {r.get('title', '')[:56]}"
+            f"rrf={r.get('rrf_score', 0):.5f} cos={r.get('semantic_score', 0):.4f} - {r.get('title', '')[:56]}"
         )
 
     # 2. Source-filtered lateral infosec lookup
@@ -95,7 +95,7 @@ with BoresightKB(db_path, readonly=True) as kb:
     neighbors = sim.get("neighbors") or []
     print(f"      c) Similar reports to #341876 ({sim.get('method')}): {len(neighbors)} neighbors")
     for n in neighbors[:3]:
-        print(f"         - #{n['report_id']} ({n.get('program')}) cos={n.get('similarity', 0):.4f} — {n.get('title', '')[:56]}")
+        print(f"         - #{n['report_id']} ({n.get('program')}) cos={n.get('similarity', 0):.4f} - {n.get('title', '')[:56]}")
 
     # 4. Offline CVE lookup (per-technology matches)
     cves_resp = kb.find_cves(["grafana"], limit=3)
@@ -103,7 +103,7 @@ with BoresightKB(db_path, readonly=True) as kb:
     cve_hits = tech_bucket.get("cves") or []
     print(f"      d) Offline CVE lookup (grafana): {tech_bucket.get('found', len(cve_hits))} found (showing {len(cve_hits)})")
     for c in cve_hits[:3]:
-        print(f"         - {c['id']} ({c.get('severity')}, kev={bool(c.get('kev'))}) — {str(c.get('name', ''))[:58]}")
+        print(f"         - {c['id']} ({c.get('severity')}, kev={bool(c.get('kev'))}) - {str(c.get('name', ''))[:58]}")
 
 # Ensure read-only mode left zero sidecar files behind
 assert sorted(p.name for p in db_path.parent.iterdir()) == ["boresight.db"]

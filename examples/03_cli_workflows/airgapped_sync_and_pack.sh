@@ -94,7 +94,7 @@ run_or_echo() {
 }
 
 echo "================================================================================"
-echo "  BORESIGHT — Air-Gapped Sync & Portable Pack Workflow"
+echo "  BORESIGHT: Air-Gapped Sync & Portable Pack Workflow"
 echo "================================================================================"
 echo "  Mode    : $MODE (execute=$EXECUTE)"
 echo "  Pack    : $PACK_DIR"
@@ -102,7 +102,7 @@ echo "  Target  : $TARGET_DB"
 echo ""
 
 if [[ "$MODE" == "stage-online" || "$MODE" == "dry-run-all" ]]; then
-  echo "--- PHASE 1: Online Staging Box — Resumable Corpus Sync ---"
+  echo "--- PHASE 1: Online Staging Box: Resumable Corpus Sync ---"
   echo "  (External network traffic is strictly isolated to scripts/boresight_ingest.py)"
   run_or_echo "$PY" "$INGEST" phase-a
   run_or_echo "$PY" "$INGEST" lateral
@@ -110,7 +110,7 @@ if [[ "$MODE" == "stage-online" || "$MODE" == "dry-run-all" ]]; then
   run_or_echo "$PY" "$INGEST" verify
 
   echo ""
-  echo "--- PHASE 2: Offline Pipeline — Int8 Embeddings, 5-Track Trainsets & Portable Pack ---"
+  echo "--- PHASE 2: Offline Pipeline: Int8 Embeddings, 5-Track Trainsets & Portable Pack ---"
   PACK_PRIV_FLAG="--exclude-private"
   [[ "$INCLUDE_PRIVATE" -eq 1 ]] && PACK_PRIV_FLAG="--include-private"
   if [[ "$EXECUTE" -eq 1 ]]; then
@@ -130,7 +130,7 @@ if [[ "$MODE" == "stage-online" || "$MODE" == "dry-run-all" ]]; then
 fi
 
 if [[ "$MODE" == "import-airgap" || "$MODE" == "dry-run-all" ]]; then
-  echo "--- PHASE 4: Air-Gapped Workstation — Verify & Atomic Import (BORESIGHT_OFFLINE=1) ---"
+  echo "--- PHASE 4: Air-Gapped Workstation - Verify & Atomic Import (BORESIGHT_OFFLINE=1) ---"
   export BORESIGHT_OFFLINE=1
   run_or_echo "$CLI" pack verify "$PACK_DIR"
   run_or_echo "$CLI" pack import "$PACK_DIR" "$TARGET_DB" --overwrite

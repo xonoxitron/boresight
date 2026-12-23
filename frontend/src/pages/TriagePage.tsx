@@ -32,12 +32,12 @@ function riskColor(v: number): string {
 }
 
 function formatBountyRange(b: TriageResponse["estimated_bounty_usd"]): string {
-  if (b == null) return "—";
-  if (typeof b === "number") return money(b) || "—";
+  if (b == null) return "-";
+  if (typeof b === "number") return money(b) || "-";
   const lo = b.min ?? b.median;
   const hi = b.p75 ?? b.max ?? b.median;
-  if (lo && hi && lo !== hi) return `${money(lo)} – ${money(hi)}`;
-  return money(b.median ?? lo ?? hi) || "—";
+  if (lo && hi && lo !== hi) return `${money(lo)} - ${money(hi)}`;
+  return money(b.median ?? lo ?? hi) || "-";
 }
 
 export default function TriagePage() {

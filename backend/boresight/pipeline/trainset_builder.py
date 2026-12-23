@@ -383,10 +383,10 @@ def _lateral_sft_pair(t: sqlite3.Row, clean_body: str) -> Tuple[str, str, str]:
     excerpt = clean_body[:1500].strip()
     meta = LATERAL_SOURCE_META.get(src, {})
     task = meta.get("task", "lateral_knowledge_qa")
-    cite = f"\n\n*Reference*: `{src}` — `{path}`" + (f" ({url})" if url else "")
+    cite = f"\n\n*Reference*: `{src}` - `{path}`" + (f" ({url})" if url else "")
 
     if src == "OWASP-CheatSheets":
-        user = f"Provide authoritative secure design and remediation engineering guidance for `{topic}` — `{path}` (`{cls}`)."
+        user = f"Provide authoritative secure design and remediation engineering guidance for `{topic}` - `{path}` (`{cls}`)."
         asst = (
             f"### Secure Remediation & Design Guidance: {topic} ({path})\n"
             f"- **Domain / Class**: `{cls}` ({CLASS_LABELS.get(cls, 'Security')}) | Source: `OWASP-CheatSheets`\n\n"
@@ -394,7 +394,7 @@ def _lateral_sft_pair(t: sqlite3.Row, clean_body: str) -> Tuple[str, str, str]:
             f"- **Verification**: Add automated security regression tests enforcing these controls on all untrusted entry points.{cite}"
         )
     elif src == "OWASP-WSTG":
-        user = f"Outline a structured OWASP WSTG penetration testing methodology for `{topic}` — `{path}` (`{cls}`)."
+        user = f"Outline a structured OWASP WSTG penetration testing methodology for `{topic}` - `{path}` (`{cls}`)."
         asst = (
             f"### OWASP WSTG Testing Methodology: {path}\n"
             f"- **Category / Class**: {topic} (`{cls}`)\n\n"
@@ -455,9 +455,9 @@ def _lateral_sft_pair(t: sqlite3.Row, clean_body: str) -> Tuple[str, str, str]:
             f"- **Action**: Confirm affected version exposure in authorized asset inventory, prioritize vendor patching, and validate remediation cleanly.{cite}"
         )
     else:
-        user = f"Provide offensive testing techniques, payloads, and defensive context for `{topic}` — `{path}` (`{cls}`)."
+        user = f"Provide offensive testing techniques, payloads, and defensive context for `{topic}` - `{path}` (`{cls}`)."
         asst = (
-            f"### Security Reference: {topic} — {path}\n"
+            f"### Security Reference: {topic} - {path}\n"
             f"- **Source / Class**: `{src}` (`{cls}`)\n\n"
             f"{excerpt}{cite}"
         )
@@ -903,7 +903,7 @@ def build_trainsets(
                     else ""
                 )
                 user_msg = (
-                    f"Analyze disclosed report #{rep['id']} ({rep['program_name']} — {rep['title']}). "
+                    f"Analyze disclosed report #{rep['id']} ({rep['program_name']} - {rep['title']}). "
                     f"Identify the vulnerability class, root cause, exploitation mechanism, and concrete engineering remediation.\n\n"
                     f"<untrusted_report_content report_id=\"{rep['id']}\">\n{excerpt}\n</untrusted_report_content>"
                 )
@@ -911,7 +911,7 @@ def build_trainsets(
                 cvss_part = f" · CVSS {rep['cvss_score']}" if rep["cvss_score"] is not None else ""
                 assistant_msg = (
                     f"### Analysis of #{rep['id']} ({rep['program_name']})\n"
-                    f"- **Class / Weakness**: `{rep['class_id']}` — {rep['weakness']}{cwe_part}\n"
+                    f"- **Class / Weakness**: `{rep['class_id']}` - {rep['weakness']}{cwe_part}\n"
                     f"- **Severity / Status**: `{rep['severity']}` (`{rep['substate']}`)"
                     f"{cvss_part}.{bounty_note}{bypass_note}\n"
                     f"- **Root Cause & Mechanism**: {((rep['summary'] or rep['body'])[:700]).strip()}{repro_hint}\n"
@@ -989,7 +989,7 @@ def build_trainsets(
                 for tr in top_reps:
                     t_note = f" [bypasses: {','.join(tr['tags'])}]" if tr["tags"] else ""
                     bullets.append(
-                        f"- **#{tr['id']}** ({tr['severity']}, {tr['votes']} votes{t_note}): {tr['title']} — "
+                        f"- **#{tr['id']}** ({tr['severity']}, {tr['votes']} votes{t_note}): {tr['title']} - "
                         f"{(tr['summary'] or tr['body'])[:220].strip()}"
                     )
                 user_msg = (
@@ -1035,7 +1035,7 @@ def build_trainsets(
                 tmpl_ref = c["template_path"] or cid
                 verif_s = clean_markdown(c["check_summary"]) or f"Run Nuclei template `{tmpl_ref}` against authorized scope only."
                 assistant_msg = (
-                    f"### {cid} — {c['name'] or prod}\n"
+                    f"### {cid}: {c['name'] or prod}\n"
                     f"- **Product / Severity**: {prod} | `{c['severity'] or 'unknown'}`{cvss_s}{cwe_s}\n"
                     f"- **Exploit Priority**: CISA KEV: {kev_txt} | EPSS: {epss_txt}\n"
                     f"- **Technical Summary**: {clean_markdown(c['description'])[:600]}\n"
@@ -1209,7 +1209,7 @@ def build_trainsets(
                     }
                     final = (
                         f"To bypass `{tag}` protections on `{rep['class_id']}` surfaces, study #{rep['id']} "
-                        f"({rep['program_name']} — {rep['title']}, `{rep['severity']}`): "
+                        f"({rep['program_name']} - {rep['title']}, `{rep['severity']}`): "
                         f"{(rep['summary'] or rep['body'])[:300].strip()}"
                     )
                     tracks["tool_use_sft"][sp].append(
@@ -1364,7 +1364,7 @@ def build_trainsets(
                             f"Correlate disclosed `{cls_t}` bug bounty findings with `{src_name}` guidance on `{q_term}`."
                         )
                         final_ans = (
-                            f"Combining disclosed precedent #{paired_rep['id']} ({paired_rep['program_name']} — "
+                            f"Combining disclosed precedent #{paired_rep['id']} ({paired_rep['program_name']} - "
                             f"{paired_rep['title']}, `{paired_rep['severity']}`) with `{src_name}` (`{t['path']}`): "
                             f"{t_clean[:320].strip()} (Citations: #{paired_rep['id']}, {src_name} `{t['path']}`)."
                         )
@@ -1409,7 +1409,7 @@ def build_trainsets(
                             ],
                         }
                         final_ans = (
-                            f"Per `{src_name}` (`{t['topic']}` — `{t['path']}`): {t_clean[:360].strip()}."
+                            f"Per `{src_name}` (`{t['topic']}` - `{t['path']}`): {t_clean[:360].strip()}."
                         )
                         tracks["tool_use_sft"][sp].append(
                             {
@@ -1561,7 +1561,7 @@ def build_trainsets(
                     rng.shuffle(src_pool)
                     other_src_pool = [pair for pair in sp_techs_dedup if str(pair[0]["source"] or "") != src_name]
                     for t, t_clean in src_pool[:triplet_cap_per_src]:
-                        pos_t = f"[{src_name}] {t['topic']} — {t['path']}\n{t_clean[:650]}".strip()
+                        pos_t = f"[{src_name}] {t['topic']} - {t['path']}\n{t_clean[:650]}".strip()
                         if len(pos_t) < MIN_TRIPLET_TEXT:
                             continue
                         # Hard negative Priority 1: same source, DIFFERENT class_id & topic (hard style overlap!)
@@ -1584,7 +1584,7 @@ def build_trainsets(
                                 if cand_t["id"] == t["id"]:
                                     continue
                                 c_src = str(cand_t["source"] or "Reference")
-                                cand_txt = f"[{c_src}] {cand_t['topic']} — {cand_t['path']}\n{cand_clean[:650]}".strip()
+                                cand_txt = f"[{c_src}] {cand_t['topic']} - {cand_t['path']}\n{cand_clean[:650]}".strip()
                                 if len(cand_txt) >= MIN_TRIPLET_TEXT and cand_txt != pos_t:
                                     neg_t_txt = cand_txt
                                     break
@@ -1746,7 +1746,7 @@ def build_trainsets(
                     if src_name == "SigmaHQ":
                         lat_rejected = (
                             f"Generic log monitoring is sufficient for {t['topic']}; you do not need specific "
-                            f"logsource filters or structured detection conditions—simply alert on all HTTP 500 errors."
+                            f"logsource filters or structured detection conditions; simply alert on all HTTP 500 errors."
                         )
                     elif src_name in ("OWASP-CheatSheets", "MITRE-CWE"):
                         lat_rejected = (
@@ -1816,7 +1816,7 @@ def build_trainsets(
             f"- **Generated At**: `{_utc_now()}` (DB `meta.data_at`: `{db_data_at}`)",
             f"- **Split Policy**: Duplicate-cluster-safe, class-stratified (`{train_ratio*100:.1f}%` train / `{val_ratio*100:.1f}%` val / `{test_ratio*100:.1f}%` test, `seed={seed}`)",
             f"- **Source Corpus**: `{len(reports)}` HackerOne reports (`{sum(rich_counts.values())}` with `>= {min_chars}`-char write-ups), `{len(tech_rows)}` reference/lateral infosec entries across `{len(tech_sources_all)}` sources (`{tech_doc_clusters}` parent-doc clusters), `{len(cve_rows)}` Nuclei/KEV/EPSS CVEs",
-            f"- **Leakage Audit**: **PASS** — `0` duplicate report clusters crossing splits, `0` `original_report_id` edges crossing splits, `0` normalized `(program, title)` collisions across splits, `0` body/summary prefix collisions across splits (`{len(clusters)}` report clusters), and `0` lateral parent-document collisions across splits (`{tech_doc_clusters}` doc clusters).",
+            f"- **Leakage Audit**: **PASS**: `0` duplicate report clusters crossing splits, `0` `original_report_id` edges crossing splits, `0` normalized `(program, title)` collisions across splits, `0` body/summary prefix collisions across splits (`{len(clusters)}` report clusters), and `0` lateral parent-document collisions across splits (`{tech_doc_clusters}` doc clusters).",
             "",
             "## Track Summary",
             "",

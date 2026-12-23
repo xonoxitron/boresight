@@ -1,4 +1,4 @@
-# Boresight v0.1.0 — Hardened Offline systemd Service Unit
+# Boresight v0.2.0: Hardened Offline systemd Service Unit
 #
 # Installation:
 #   sudo useradd --system --home-dir /opt/boresight --shell /usr/sbin/nologin boresight

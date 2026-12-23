@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""60-Second Boresight Showcase — 100% Local Offensive-Security Intelligence.
+"""60-Second Boresight Showcase - 100% Local Offensive-Security Intelligence.
 
 Demonstrates Boresight's zero-server in-process Python SDK (`BoresightKB`) in a
 single self-contained script against `data/boresight.db` (`readonly=True`):
@@ -120,7 +120,7 @@ def main() -> int:
             src = h.get("source") or h.get("program") or h["scope"]
             print(
                 f"  {i}. [{h['scope']:<10}] {ident:<12} rrf={h['rrf_score']:.4f} "
-                f"cos={h['semantic_score'] or 0:.3f} | {src} — {h['title'][:64]}"
+                f"cos={h['semantic_score'] or 0:.3f} | {src} - {h['title'][:64]}"
             )
 
         # 3. Single Report Inspection
@@ -138,7 +138,7 @@ def main() -> int:
         # 4. Target Program History & Chaos Attack Surface
         banner("4/6", f"Program Intelligence & Attack Surface ({args.program})")
         hist = kb.get_program_history(args.program, limit=4)
-        print(f"  Program     : {hist['program']} — {hist['total_reports']} disclosed reports, ${hist['bounties_usd']:,} bounties")
+        print(f"  Program     : {hist['program']} - {hist['total_reports']} disclosed reports, ${hist['bounties_usd']:,} bounties")
         top_cls = ", ".join(f"{c['vuln_class']} ({c['reports']})" for c in hist["by_class"][:5])
         print(f"  Top classes : {top_cls}")
         if hist["more_than_usual"]:
@@ -149,7 +149,7 @@ def main() -> int:
             surf = kb.get_attack_surface(hist["program"], contains="api", limit=5)
             print(f"  Chaos hosts : {surf['total_subdomains']:,} total ({surf['matched']:,} matching 'api')")
             print(f"  Sample APIs : {', '.join(surf['hosts'][:5])}")
-            print("  Scope note  : Listed subdomains are NOT guaranteed in scope — verify policy first.")
+            print("  Scope note  : Listed subdomains are NOT guaranteed in scope - verify policy first.")
 
         # 5. CVE / CISA KEV / FIRST EPSS / Nuclei Audit
         banner("5/6", "CVE Stack Check (CISA KEV + FIRST EPSS + Nuclei)")

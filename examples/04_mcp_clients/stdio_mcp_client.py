@@ -181,7 +181,7 @@ def main() -> int:
         hist_res = mcp.call_tool("boresight_get_program_history", {"program": args.program, "limit": 3})
         hist = hist_res["structuredContent"]
         top_classes = ", ".join(f"{c['vuln_class']} ({c['reports']})" for c in hist["by_class"][:5])
-        print(f"Program: {hist['program']} — {hist['total_reports']} reports, ${hist['bounties_usd']:,} paid")
+        print(f"Program: {hist['program']} - {hist['total_reports']} reports, ${hist['bounties_usd']:,} paid")
         print(f"Top classes: {top_classes}")
         print(f"Known Chaos subdomains: {hist['known_subdomains']:,}")
         _print_receipt(hist_res)

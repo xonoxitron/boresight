@@ -1,4 +1,4 @@
-# 06 — Multi-Agent Frameworks & Custom Local Agents
+# 06: Multi-Agent Frameworks & Custom Local Agents
 
 Boresight plugs into **any** Python agent stack **100% locally** with zero cloud API keys. Depending on your architecture, choose one of three integration surfaces:
 
@@ -30,7 +30,7 @@ A complete, zero-server local ReAct agent built directly on `BoresightKB(readonl
 ```
 
 ### 2. Universal 14-Tool Framework Adapters (`02_framework_tool_adapters.py`)
-A clean, importable module exposing all **14 canonical `boresight_*` tools** for every major framework — **runnable standalone with zero optional framework dependencies installed**:
+A clean, importable module exposing all **14 canonical `boresight_*` tools** for every major framework - **runnable standalone with zero optional framework dependencies installed**:
 - **OpenAI Function Calling / OpenAI Agents SDK**: `export_openai_tools()` + `dispatch_openai_tool_call(kb, name, args)`
 - **LangChain / LangGraph**: `build_langchain_tools(kb)` (returns real `langchain_core.tools.StructuredTool` when installed, or a drop-in duck-typed shim with Pydantic v2 `args_schema` + `.invoke()`)
 - **CrewAI**: `build_crewai_tools(kb)` (returns real `crewai.tools.BaseTool` subclasses when installed, or drop-in shims with `._run()`)
@@ -114,7 +114,7 @@ with BoresightKB("data/boresight.db", readonly=True) as kb:
     assistant = AssistantAgent("boresight_analyst", model_client=model_client, tools=build_autogen_callables(kb))
 ```
 
-### OpenAI Agents SDK (via Stdio MCP — zero HTTP server)
+### OpenAI Agents SDK (via Stdio MCP: zero HTTP server)
 ```python
 from agents import Agent, OpenAIChatCompletionsModel
 from agents.mcp import MCPServerStdio

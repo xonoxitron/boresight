@@ -143,11 +143,9 @@ class AsmieRuntime:
                 )
 
                 lora = None
-                if self.settings.lora_path and self.settings.lora_path.exists():
-                    lora = asmie.AsmieLora(
-                        self.settings.lora_path,
-                        expected_sha256=self.settings.lora_sha256,
-                        lib_path=self.settings.asmie_lib_path,
+                if self.settings.lora_path:
+                    lora = self._load_lora_handle(
+                        asmie, self.settings.lora_path, self.settings.lora_sha256
                     )
 
                 pool_size = max(1, self.settings.ctx_pool_size)
@@ -179,6 +177,51 @@ class AsmieRuntime:
             except Exception as exc:
                 self._load_error = str(exc)
                 raise
+
+    def _load_lora_handle(
+        self,
+        asmie: Any,
+        lora_path: Path,
+        expected_sha256: Optional[str] = None,
+    ) -> Any:
+        path = Path(lora_path).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"Configured LoRA adapter not found: {path}")
+        clean_sha: Optional[str] = None
+        if expected_sha256 is not None and str(expected_sha256).strip():
+            clean_sha = str(expected_sha256).strip().lower()
+            if len(clean_sha) != 64 or any(c not in "0123456789abcdef" for c in clean_sha):
+                raise ValueError(
+                    f"Invalid LoRA SHA-256 digest {expected_sha256!r}: expected 64 lowercase hex characters."
+                )
+        try:
+            return asmie.AsmieLora(
+                path,
+                expected_sha256=clean_sha,
+                lib_path=self.settings.asmie_lib_path,
+            )
+        except Exception as exc:
+            if clean_sha:
+                raise ValueError(
+                    f"LoRA adapter SHA-256 verification or format check failed for {path.name} "
+                    f"(expected sha256={clean_sha[:16]}...): {exc}"
+                ) from exc
+            raise ValueError(f"Failed to load LoRA adapter {path.name}: {exc}") from exc
+
+    def verify_lora(self, lora_path: str | Path, expected_sha256: Optional[str] = None) -> Dict[str, Any]:
+        """Load, verify SHA-256 integrity, and immediately close an `.asml` LoRA adapter."""
+        asmie = self._import_asmie()
+        lora = self._load_lora_handle(asmie, Path(lora_path), expected_sha256=expected_sha256)
+        try:
+            return {
+                "path": str(Path(lora_path).expanduser().resolve()),
+                "rank": int(lora.rank),
+                "n_layers": int(lora.n_layers),
+                "sha256": str(lora.sha256_hex),
+                "verified": True,
+            }
+        finally:
+            lora.close()
 
     def close(self) -> None:
         with self._load_lock:

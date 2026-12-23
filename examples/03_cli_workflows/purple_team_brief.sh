@@ -55,33 +55,33 @@ echo "Generating Purple-Team Brief for: \"$TOPIC\" -> $OUT_FILE"
   echo ""
   echo "---"
   echo ""
-  echo "## Part 1 — Offensive Precedent (Disclosed HackerOne Reports)"
+  echo "## Part 1: Offensive Precedent (Disclosed HackerOne Reports)"
   echo ""
   "$CLI" search "$TOPIC" --db "$DB_PATH" --scope reports --mode hybrid --limit "$LIMIT" --format md
   echo ""
-  echo "## Part 2 — Exploitation Passages (HackerOne Write-Ups)"
+  echo "## Part 2: Exploitation Passages (HackerOne Write-Ups)"
   echo ""
   "$CLI" search "$TOPIC" --db "$DB_PATH" --scope sections --mode hybrid --limit "$LIMIT" --format md
   echo ""
-  echo "## Part 3 — Threat Modeling (MITRE ATT&CK)"
+  echo "## Part 3: Threat Modeling (MITRE ATT&CK)"
   echo ""
   "$CLI" search "$TOPIC" --db "$DB_PATH" --scope techniques --source MITRE-ATTACK --mode hybrid --limit "$LIMIT" --format md
   echo ""
-  echo "## Part 4 — Root Cause & Attack Patterns (MITRE CWE + CAPEC)"
+  echo "## Part 4: Root Cause & Attack Patterns (MITRE CWE + CAPEC)"
   echo ""
   "$CLI" search "$TOPIC" --db "$DB_PATH" --scope techniques --source MITRE-CWE --mode hybrid --limit "$LIMIT" --format md
   echo ""
   "$CLI" search "$TOPIC" --db "$DB_PATH" --scope techniques --source MITRE-CAPEC --mode hybrid --limit "$LIMIT" --format md
   echo ""
-  echo "## Part 5 — Defensive Engineering Remediation (OWASP CheatSheets)"
+  echo "## Part 5: Defensive Engineering Remediation (OWASP CheatSheets)"
   echo ""
   "$CLI" search "$TOPIC prevention allowlist" --db "$DB_PATH" --scope techniques --source OWASP-CheatSheets --mode hybrid --limit "$LIMIT" --format md
   echo ""
-  echo "## Part 6 — Verification & QA Testing (OWASP WSTG)"
+  echo "## Part 6: Verification & QA Testing (OWASP WSTG)"
   echo ""
   "$CLI" search "testing $TOPIC" --db "$DB_PATH" --scope techniques --source OWASP-WSTG --mode hybrid --limit "$LIMIT" --format md
   echo ""
-  echo "## Part 7 — SIEM Detection Rules (SigmaHQ)"
+  echo "## Part 7: SIEM Detection Rules (SigmaHQ)"
   echo ""
   "$CLI" search "$TOPIC web attack suspicious request" --db "$DB_PATH" --scope techniques --source SigmaHQ --mode hybrid --limit "$LIMIT" --format md
 } > "$OUT_FILE"

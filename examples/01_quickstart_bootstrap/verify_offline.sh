@@ -46,7 +46,7 @@ record_pass() { printf "[PASS] %s\n" "$1"; PASS=$((PASS + 1)); }
 record_fail() { printf "[FAIL] %s\n" "$1" >&2; FAIL=$((FAIL + 1)); }
 
 echo "================================================================================"
-echo "  BORESIGHT — Offline & Air-Gap Verification Audit"
+echo "  BORESIGHT: Offline & Air-Gap Verification Audit"
 echo "================================================================================"
 echo "  BORESIGHT_OFFLINE=$BORESIGHT_OFFLINE"
 echo "  Database : $DB_PATH"

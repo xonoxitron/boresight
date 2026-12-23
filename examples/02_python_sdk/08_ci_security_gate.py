@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""08 — Headless CI/CD Security & Finding Triage Gate (JSON + SARIF 2.1.0).
+"""08: Headless CI/CD Security & Finding Triage Gate (JSON + SARIF 2.1.0).
 
-Runs completely offline with zero HTTP server — ideal for GitHub Actions, GitLab CI,
+Runs completely offline with zero HTTP server - ideal for GitHub Actions, GitLab CI,
 Jenkins, or air-gapped build runners:
   1. Audits declared software dependencies (`--tech` or `--manifest`) against
      CISA KEV, FIRST EPSS, CVSS severity, Nuclei checks, and Exploit-DB
@@ -350,7 +350,7 @@ def main() -> int:
         for c in report["cves"][:6]:
             kev = "KEV" if c["kev"] else "   "
             epss = f"{c['epss_percent']:5.1f}%" if c["epss_percent"] is not None else "  n/a "
-            print(f"    - [{kev}] {c['cve_id']:<15} ({c['severity']:<8} EPSS {epss}) {c['technology']} — {(c['name'] or '')[:42]}")
+            print(f"    - [{kev}] {c['cve_id']:<15} ({c['severity']:<8} EPSS {epss}) {c['technology']} - {(c['name'] or '')[:42]}")
 
     if report["findings"]:
         print("\n  Triaged Application Findings:")

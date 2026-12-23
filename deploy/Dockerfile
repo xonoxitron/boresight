@@ -1,11 +1,11 @@
-# Boresight v0.1.0 — Multi-Stage Hardened Container Image
+# Boresight v0.2.0: Multi-Stage Hardened Container Image
 # 100% Local Offensive-Security Intelligence Engine powered by ASMIE v0.4.0
 #
 # Build:
-#   docker build -f deploy/Dockerfile -t boresight:0.1.0 .
+#   docker build -f deploy/Dockerfile -t boresight:0.2.0 .
 #
 # Run (mount local ./data containing boresight.db and provisioned models):
-#   docker run --rm -p 127.0.0.1:8787:8787 -v "$(pwd)/data:/data" boresight:0.1.0
+#   docker run --rm -p 127.0.0.1:8787:8787 -v "$(pwd)/data:/data" boresight:0.2.0
 
 # ============================================================================
 # Stage 1: Native ASMIE v0.4.0 Assembly & C99 Builder

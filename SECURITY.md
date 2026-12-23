@@ -10,7 +10,8 @@ prevention, cryptographic receipt integrity, and secret hygiene as first-class r
 
 | Version | Supported | Notes |
 | :--- | :---: | :--- |
-| `0.1.x` / `main` | Yes | Active flagship release; full CI & Security Gate |
+| `0.2.x` / `main` | Yes | Active flagship release; full CI & Security Gate |
+| `0.1.x` | Security fixes | Initial release; upgrade to `0.2.x` |
 
 ---
 
@@ -21,7 +22,7 @@ prevention, cryptographic receipt integrity, and secret hygiene as first-class r
   Radial Atlas web UI run with `BORESIGHT_OFFLINE=1` by default and make **zero** outbound
   network calls.
 - **Self-Hosted Frontend Assets**: Typography (`Recursive` variable WOFF2) and local program
-  logos are served strictly from local disk — zero Google Fonts, external CDNs, or telemetry
+  logos are served strictly from local disk: zero Google Fonts, external CDNs, or telemetry
   beacons. Both CI (`.github/workflows/security.yml`) and `scripts/check_repo.py` enforce this
   invariant automatically.
 - **Explicit Sync Separation**: Network fetches are confined strictly to explicit operator

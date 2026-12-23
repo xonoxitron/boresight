@@ -68,13 +68,13 @@ export default function CvesPage() {
       <h1>CVE Intelligence Library</h1>
       <p className={p.lede}>
         Sparse Nuclei CVE checks paired with CISA KEV exploitation status and FIRST EPSS 30-day
-        exploitation likelihood — 100% locally indexed. Always confirm with its check on an
+        exploitation likelihood, 100% locally indexed. Always confirm with its check on an
         authorized target before reporting.
       </p>
 
       <div className={p.acts}>
         <Link className={p.primary} to="/?view=cves">
-          Open 12-Month CVE Dial on Atlas
+          Open CVE Risk Matrix on Command Deck
         </Link>
         <Link
           className={p.signal}

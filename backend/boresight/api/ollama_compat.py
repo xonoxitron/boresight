@@ -1,0 +1,606 @@
+"""Ollama-compatible 100% local API (`/api/tags`, `/api/show`, `/api/embed`, `/api/embeddings`, `/api/generate`, `/api/chat`).
+
+Allows Ollama clients (Open WebUI, Continue.dev, Aider, Obsidian Copilot, LangChain
+`ChatOllama`, LlamaIndex) to connect directly to Boresight on `http://127.0.0.1:8787`
+with zero outbound network calls (`BORESIGHT_OFFLINE=1`).
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, Union
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+from .. import __version__
+from ..config import EMBEDDER_PRESETS, KNOWN_MODEL_SHA256
+from ..engine.agent import prepare_openai_messages, prepare_prompt_messages
+from ..engine.asmie_runtime import AsmieRuntime, GenerationResult
+from ..engine.embeddings import HybridSearchEngine, OnnxEmbedder
+
+_MAX_PROMPT_CHARS = 32_768
+_MAX_EMBED_ITEMS = 256
+_MAX_EMBED_CHARS = 8_192
+
+_QWEN_CHATML_TEMPLATE = (
+    "{{- if .System }}<|im_start|>system\n{{ .System }}<|im_end|>\n{{- end }}"
+    "<|im_start|>user\n{{ .Prompt }}<|im_end|>\n<|im_start|>assistant\n"
+)
+
+
+def _iso_mtime(path: Optional[Path]) -> str:
+    if path is not None and path.exists():
+        ts = path.stat().st_mtime
+    else:
+        ts = time.time()
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _file_size(path: Optional[Path], fallback: int) -> int:
+    if path is not None and path.exists():
+        try:
+            return int(path.stat().st_size)
+        except OSError:
+            pass
+    return fallback
+
+
+def _catalog_entries(settings: Any) -> List[Dict[str, Any]]:
+    llm_path = settings.llm_model_path
+    llm_size = _file_size(llm_path, 1_997_879_744)
+    llm_digest = KNOWN_MODEL_SHA256.get(
+        "qwen2.5-coder-3b-instruct-q4_0.gguf",
+        "282085f05511706c7b59b32ccabfc452f214771076298c29183e595c576417e0",
+    )
+    llm_mtime = _iso_mtime(llm_path)
+
+    minilm_path = settings.models_dir / "embedders" / "all-MiniLM-L6-v2" / "model_int8.onnx"
+    bge_path = settings.models_dir / "embedders" / "bge-small-en-v1.5" / "model_int8.onnx"
+
+    return [
+        {
+            "name": "boresight-analyst:latest",
+            "model": "boresight-analyst:latest",
+            "modified_at": llm_mtime,
+            "size": llm_size,
+            "digest": llm_digest,
+            "details": {
+                "parent_model": "qwen2.5-coder:3b-q4_0",
+                "format": "gguf",
+                "family": "qwen2",
+                "families": ["qwen2"],
+                "parameter_size": "3.1B",
+                "quantization_level": "Q4_0",
+            },
+            "_aliases": {"boresight-analyst:latest", "boresight-analyst", "boresight:latest", "boresight"},
+            "_rag": True,
+            "_kind": "llm",
+            "_param_count": 3_090_000_000,
+        },
+        {
+            "name": "qwen2.5-coder:3b-q4_0",
+            "model": "qwen2.5-coder:3b-q4_0",
+            "modified_at": llm_mtime,
+            "size": llm_size,
+            "digest": llm_digest,
+            "details": {
+                "parent_model": "",
+                "format": "gguf",
+                "family": "qwen2",
+                "families": ["qwen2"],
+                "parameter_size": "3.1B",
+                "quantization_level": "Q4_0",
+            },
+            "_aliases": {
+                "qwen2.5-coder:3b-q4_0",
+                "qwen2.5-coder:3b",
+                "qwen2.5-coder-3b-instruct",
+                "qwen2.5-coder-3b-instruct:latest",
+                settings.llm_model_id.lower(),
+            },
+            "_rag": False,
+            "_kind": "llm",
+            "_param_count": 3_090_000_000,
+        },
+        {
+            "name": "all-minilm-l6-v2:int8",
+            "model": "all-minilm-l6-v2:int8",
+            "modified_at": _iso_mtime(minilm_path),
+            "size": _file_size(minilm_path, 23_000_000),
+            "digest": KNOWN_MODEL_SHA256["all-MiniLM-L6-v2/model_int8.onnx"],
+            "details": {
+                "parent_model": "",
+                "format": "onnx",
+                "family": "bert",
+                "families": ["bert"],
+                "parameter_size": "22.7M",
+                "quantization_level": "INT8",
+            },
+            "_aliases": {
+                "all-minilm-l6-v2:int8",
+                "all-minilm-l6-v2:latest",
+                "all-minilm-l6-v2",
+                "all-minilm-l6-v2-int8",
+            },
+            "_rag": False,
+            "_kind": "embedder",
+            "_preset": "all-MiniLM-L6-v2",
+            "_param_count": 22_700_000,
+        },
+        {
+            "name": "bge-small-en-v1.5:int8",
+            "model": "bge-small-en-v1.5:int8",
+            "modified_at": _iso_mtime(bge_path),
+            "size": _file_size(bge_path, 34_000_000),
+            "digest": KNOWN_MODEL_SHA256["bge-small-en-v1.5/model_int8.onnx"],
+            "details": {
+                "parent_model": "",
+                "format": "onnx",
+                "family": "bert",
+                "families": ["bert"],
+                "parameter_size": "33.4M",
+                "quantization_level": "INT8",
+            },
+            "_aliases": {
+                "bge-small-en-v1.5:int8",
+                "bge-small-en-v1.5:latest",
+                "bge-small-en-v1.5",
+                "bge-small-en-v1.5-int8",
+            },
+            "_rag": False,
+            "_kind": "embedder",
+            "_preset": "bge-small-en-v1.5",
+            "_param_count": 33_400_000,
+        },
+    ]
+
+
+def _public_tag(entry: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: v for k, v in entry.items() if not k.startswith("_")}
+
+
+def _find_catalog_entry(settings: Any, name: str) -> Optional[Dict[str, Any]]:
+    needle = (name or "").strip().lower()
+    if not needle:
+        return None
+    for entry in _catalog_entries(settings):
+        if needle == entry["name"].lower() or needle in entry["_aliases"]:
+            return entry
+    return None
+
+
+def _resolve_embedder_preset(req_model: str) -> Optional[str]:
+    low = (req_model or "").strip().lower()
+    if not low:
+        return None
+    if low in ("all-minilm-l6-v2", "all-minilm-l6-v2:int8", "all-minilm-l6-v2:latest", "all-minilm-l6-v2-int8"):
+        return "all-MiniLM-L6-v2"
+    if low in ("bge-small-en-v1.5", "bge-small-en-v1.5:int8", "bge-small-en-v1.5:latest", "bge-small-en-v1.5-int8"):
+        return "bge-small-en-v1.5"
+    for preset_name, meta in EMBEDDER_PRESETS.items():
+        if low in (preset_name.lower(), str(meta["model_id"]).lower()):
+            return preset_name
+    return None
+
+
+def _extract_options(options: Optional[Dict[str, Any]], default_max_tokens: int = 512) -> Tuple[int, float, float, int, int]:
+    opts = options if isinstance(options, dict) else {}
+
+    def _f(key: str, dflt: float, lo: float, hi: float) -> float:
+        v = opts.get(key)
+        if v is None or isinstance(v, bool):
+            return dflt
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return dflt
+        return max(lo, min(hi, f))
+
+    def _i(key: str, dflt: int, lo: int, hi: int) -> int:
+        v = opts.get(key)
+        if v is None or isinstance(v, bool):
+            return dflt
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            return dflt
+        if n <= 0:
+            return dflt
+        return max(lo, min(hi, n))
+
+    max_tokens = _i("num_predict", default_max_tokens, 1, 4096)
+    temperature = _f("temperature", 0.15, 0.0, 2.0)
+    top_p = _f("top_p", 0.9, 0.05, 1.0)
+    top_k = _i("top_k", 40, 1, 200)
+    seed = _i("seed", 42, 0, 2_147_483_647)
+    return max_tokens, temperature, top_p, top_k, seed
+
+
+def _done_reason(finish_reason: str) -> str:
+    if finish_reason == "length":
+        return "length"
+    return "stop"
+
+
+class OllamaShowRequest(BaseModel):
+    name: Optional[str] = None
+    model: Optional[str] = None
+    verbose: bool = False
+
+
+class OllamaEmbedRequest(BaseModel):
+    model: str = "all-minilm-l6-v2:int8"
+    input: Union[str, List[str]]
+    truncate: bool = True
+
+
+class OllamaLegacyEmbeddingsRequest(BaseModel):
+    model: str = "all-minilm-l6-v2:int8"
+    prompt: str
+
+
+class OllamaGenerateRequest(BaseModel):
+    model: str = "boresight-analyst:latest"
+    prompt: str
+    system: Optional[str] = None
+    stream: bool = True
+    format: Optional[Union[str, Dict[str, Any]]] = None
+    options: Optional[Dict[str, Any]] = None
+
+
+class OllamaChatMessage(BaseModel):
+    role: str
+    content: Union[str, List[Dict[str, Any]]] = ""
+
+
+class OllamaChatRequest(BaseModel):
+    model: str = "boresight-analyst:latest"
+    messages: List[OllamaChatMessage]
+    stream: bool = True
+    format: Optional[Union[str, Dict[str, Any]]] = None
+    options: Optional[Dict[str, Any]] = None
+
+
+def build_ollama_router() -> APIRouter:
+    router = APIRouter(prefix="/api", tags=["ollama-compat"])
+    _extra_embedders: Dict[str, OnnxEmbedder] = {}
+
+    def _get_embedder(request: Request, req_model: str) -> Tuple[OnnxEmbedder, str]:
+        search_engine: HybridSearchEngine = request.app.state.search_engine
+        settings = request.app.state.settings
+        preset_name = _resolve_embedder_preset(req_model)
+        if preset_name is None:
+            # Default cleanly to active embedder if caller omitted or passed LLM alias; reject path traversal
+            if any(bad in (req_model or "") for bad in ("..", "/", "\\", "\x00")):
+                raise HTTPException(status_code=400, detail="Invalid embedding model name.")
+            preset_name = search_engine.embedder.name
+
+        embedder = search_engine.embedder
+        if preset_name != embedder.name:
+            embedders_root = (settings.models_dir / "embedders").resolve()
+            alt_dir = (embedders_root / preset_name).resolve()
+            try:
+                alt_dir.relative_to(embedders_root)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="Invalid embedding model name.") from exc
+            if alt_dir.exists():
+                if preset_name not in _extra_embedders:
+                    _extra_embedders[preset_name] = OnnxEmbedder(alt_dir, threads=min(6, settings.threads))
+                embedder = _extra_embedders[preset_name]
+        if not embedder.available:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Offline ONNX embedder not found at {embedder.embedder_dir}",
+            )
+        tag = f"{embedder.name.lower()}:int8"
+        return embedder, tag
+
+    @router.get("/version")
+    async def ollama_version() -> Dict[str, str]:
+        return {"version": __version__}
+
+    @router.get("/tags")
+    async def ollama_tags(request: Request) -> Dict[str, Any]:
+        settings = request.app.state.settings
+        return {"models": [_public_tag(e) for e in _catalog_entries(settings)]}
+
+    @router.get("/ps")
+    async def ollama_ps(request: Request) -> Dict[str, Any]:
+        llm: AsmieRuntime = request.app.state.llm
+        settings = request.app.state.settings
+        if not llm.loaded:
+            return {"models": []}
+        entry = _catalog_entries(settings)[0]
+        pub = _public_tag(entry)
+        return {
+            "models": [
+                {
+                    "name": pub["name"],
+                    "model": pub["model"],
+                    "size": pub["size"],
+                    "digest": pub["digest"],
+                    "details": pub["details"],
+                    "size_vram": 0,
+                }
+            ]
+        }
+
+    @router.post("/show")
+    async def ollama_show(body: OllamaShowRequest, request: Request) -> Dict[str, Any]:
+        settings = request.app.state.settings
+        target = (body.model or body.name or "").strip()
+        if not target:
+            raise HTTPException(status_code=400, detail="model or name is required.")
+        entry = _find_catalog_entry(settings, target)
+        if entry is None:
+            raise HTTPException(status_code=404, detail=f"model '{target}' not found")
+
+        is_embed = entry["_kind"] == "embedder"
+        if is_embed:
+            preset_name = entry["_preset"]
+            preset = EMBEDDER_PRESETS[preset_name]
+            return {
+                "modelfile": f"FROM {preset['onnx_file']}",
+                "parameters": f"dim {preset['dim']}\npooling {preset['pooling']}\nmax_length {preset['max_length']}",
+                "template": "",
+                "license": "Apache-2.0 / MIT (Boresight local ONNX INT8 embedder)",
+                "details": entry["details"],
+                "model_info": {
+                    "general.architecture": "bert",
+                    "general.parameter_count": entry["_param_count"],
+                    "bert.embedding_length": preset["dim"],
+                    "bert.context_length": preset["max_length"],
+                    "boresight.runtime": "ONNX Runtime INT8",
+                    "boresight.offline": settings.offline,
+                    "boresight.version": __version__,
+                },
+                "capabilities": ["embedding"],
+            }
+
+        return {
+            "modelfile": (
+                f"FROM {settings.llm_model_path.name}\n"
+                f'TEMPLATE """{_QWEN_CHATML_TEMPLATE}"""\n'
+                f"PARAMETER temperature 0.15\n"
+                f"PARAMETER top_p 0.9\n"
+                f"PARAMETER num_ctx {settings.max_seq_len}\n"
+                'PARAMETER stop "<|im_end|>"'
+            ),
+            "parameters": (
+                f"temperature 0.15\ntop_p 0.9\nnum_ctx {settings.max_seq_len}\n"
+                f'threads {settings.threads}\nkv_dtype {settings.kv_dtype}\nstop "<|im_end|>"'
+            ),
+            "template": _QWEN_CHATML_TEMPLATE,
+            "license": "Apache-2.0 / MIT (Qwen2.5-Coder-3B-Instruct via ASMIE v0.4.0 local runtime)",
+            "details": entry["details"],
+            "model_info": {
+                "general.architecture": "qwen2",
+                "general.parameter_count": entry["_param_count"],
+                "qwen2.context_length": settings.max_seq_len,
+                "boresight.runtime": "ASMIE v0.4.0",
+                "boresight.rag_grounded": bool(entry["_rag"]),
+                "boresight.offline": settings.offline,
+                "boresight.version": __version__,
+            },
+            "capabilities": ["completion", "chat"],
+        }
+
+    @router.post("/embed")
+    async def ollama_embed(body: OllamaEmbedRequest, request: Request) -> Dict[str, Any]:
+        t0 = time.perf_counter_ns()
+        texts = [body.input] if isinstance(body.input, str) else list(body.input)
+        if not texts or all(not (t or "").strip() for t in texts):
+            raise HTTPException(status_code=400, detail="input must be non-empty.")
+        if len(texts) > _MAX_EMBED_ITEMS:
+            raise HTTPException(status_code=400, detail=f"input batch exceeds maximum of {_MAX_EMBED_ITEMS} items.")
+        if any(len(t or "") > _MAX_EMBED_CHARS for t in texts):
+            raise HTTPException(status_code=400, detail=f"input text exceeds maximum of {_MAX_EMBED_CHARS} characters.")
+
+        embedder, model_tag = _get_embedder(request, body.model)
+        vecs = embedder.encode(texts, is_query=False)
+        embeddings = [[float(x) for x in vecs[i].tolist()] for i in range(len(texts))]
+        total_ns = max(1, time.perf_counter_ns() - t0)
+        approx_tokens = sum(max(1, len((t or "").split())) for t in texts)
+        return {
+            "model": model_tag,
+            "embeddings": embeddings,
+            "total_duration": total_ns,
+            "load_duration": 0,
+            "prompt_eval_count": approx_tokens,
+        }
+
+    @router.post("/embeddings")
+    async def ollama_embeddings_legacy(body: OllamaLegacyEmbeddingsRequest, request: Request) -> Dict[str, Any]:
+        if not (body.prompt or "").strip():
+            raise HTTPException(status_code=400, detail="prompt must be non-empty.")
+        if len(body.prompt) > _MAX_EMBED_CHARS:
+            raise HTTPException(status_code=400, detail=f"prompt exceeds maximum of {_MAX_EMBED_CHARS} characters.")
+        embedder, _tag = _get_embedder(request, body.model)
+        vec = embedder.encode([body.prompt], is_query=False)[0]
+        return {"embedding": [float(x) for x in vec.tolist()]}
+
+    @router.post("/generate")
+    async def ollama_generate(body: OllamaGenerateRequest, request: Request) -> Any:
+        llm: AsmieRuntime = request.app.state.llm
+        rt = request.app.state.tools
+        if not llm.available:
+            raise HTTPException(status_code=503, detail="Local ASMIE LLM model files are not available.")
+        prompt_text = (body.prompt or "").strip()
+        if not prompt_text:
+            raise HTTPException(status_code=400, detail="prompt must be non-empty.")
+        if len(prompt_text) > _MAX_PROMPT_CHARS:
+            raise HTTPException(status_code=400, detail=f"prompt exceeds maximum length of {_MAX_PROMPT_CHARS} characters.")
+
+        msgs = prepare_prompt_messages(rt, body.model, prompt_text, system=body.system)
+        max_tokens, temperature, top_p, top_k, seed = _extract_options(body.options)
+        json_mode = body.format == "json" or isinstance(body.format, dict)
+
+        if body.stream:
+            async def _ndjson() -> AsyncIterator[str]:
+                t0 = time.perf_counter_ns()
+                async for ev in llm.generate_stream(
+                    msgs,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    seed=seed,
+                    json_mode=json_mode,
+                ):
+                    if ev["type"] == "token":
+                        chunk = {
+                            "model": body.model,
+                            "created_at": _now_iso(),
+                            "response": ev["text"],
+                            "done": False,
+                        }
+                        yield json.dumps(chunk, ensure_ascii=False) + "\n"
+                    elif ev["type"] == "done":
+                        gen: GenerationResult = ev["result"]
+                        total_ns = max(1, time.perf_counter_ns() - t0)
+                        end = {
+                            "model": body.model,
+                            "created_at": _now_iso(),
+                            "response": "",
+                            "done": True,
+                            "done_reason": _done_reason(gen.finish_reason),
+                            "context": [],
+                            "total_duration": total_ns,
+                            "load_duration": 0,
+                            "prompt_eval_count": gen.prompt_tokens,
+                            "prompt_eval_duration": int(gen.prompt_tokens / max(gen.prefill_tok_per_sec, 0.1) * 1e9) if gen.prefill_tok_per_sec > 0 else 0,
+                            "eval_count": gen.completion_tokens,
+                            "eval_duration": int(gen.completion_tokens / max(gen.decode_tok_per_sec, 0.1) * 1e9) if gen.decode_tok_per_sec > 0 else total_ns,
+                        }
+                        yield json.dumps(end, ensure_ascii=False) + "\n"
+                    elif ev["type"] == "error":
+                        yield json.dumps({"error": ev["error"]}, ensure_ascii=False) + "\n"
+
+            return StreamingResponse(_ndjson(), media_type="application/x-ndjson")
+
+        t0 = time.perf_counter_ns()
+        gen = await llm.generate_async(
+            msgs,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            seed=seed,
+            json_mode=json_mode,
+        )
+        total_ns = max(1, time.perf_counter_ns() - t0)
+        return JSONResponse(
+            {
+                "model": body.model,
+                "created_at": _now_iso(),
+                "response": gen.text,
+                "done": True,
+                "done_reason": _done_reason(gen.finish_reason),
+                "context": [],
+                "total_duration": total_ns,
+                "load_duration": 0,
+                "prompt_eval_count": gen.prompt_tokens,
+                "prompt_eval_duration": int(gen.prompt_tokens / max(gen.prefill_tok_per_sec, 0.1) * 1e9) if gen.prefill_tok_per_sec > 0 else 0,
+                "eval_count": gen.completion_tokens,
+                "eval_duration": int(gen.completion_tokens / max(gen.decode_tok_per_sec, 0.1) * 1e9) if gen.decode_tok_per_sec > 0 else total_ns,
+            }
+        )
+
+    @router.post("/chat")
+    async def ollama_chat(body: OllamaChatRequest, request: Request) -> Any:
+        llm: AsmieRuntime = request.app.state.llm
+        rt = request.app.state.tools
+        if not llm.available:
+            raise HTTPException(status_code=503, detail="Local ASMIE LLM model files are not available.")
+        if not body.messages:
+            raise HTTPException(status_code=400, detail="messages must be non-empty.")
+
+        raw_msgs = [m.model_dump() for m in body.messages]
+        msgs = prepare_openai_messages(rt, body.model, raw_msgs)
+        if not any(m["content"].strip() for m in msgs):
+            raise HTTPException(status_code=400, detail="messages must contain non-empty content.")
+        if sum(len(m["content"]) for m in msgs) > _MAX_PROMPT_CHARS:
+            raise HTTPException(status_code=400, detail=f"messages exceed maximum length of {_MAX_PROMPT_CHARS} characters.")
+
+        max_tokens, temperature, top_p, top_k, seed = _extract_options(body.options)
+        json_mode = body.format == "json" or isinstance(body.format, dict)
+
+        if body.stream:
+            async def _ndjson() -> AsyncIterator[str]:
+                t0 = time.perf_counter_ns()
+                async for ev in llm.generate_stream(
+                    msgs,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    seed=seed,
+                    json_mode=json_mode,
+                ):
+                    if ev["type"] == "token":
+                        chunk = {
+                            "model": body.model,
+                            "created_at": _now_iso(),
+                            "message": {"role": "assistant", "content": ev["text"]},
+                            "done": False,
+                        }
+                        yield json.dumps(chunk, ensure_ascii=False) + "\n"
+                    elif ev["type"] == "done":
+                        gen: GenerationResult = ev["result"]
+                        total_ns = max(1, time.perf_counter_ns() - t0)
+                        end = {
+                            "model": body.model,
+                            "created_at": _now_iso(),
+                            "message": {"role": "assistant", "content": ""},
+                            "done": True,
+                            "done_reason": _done_reason(gen.finish_reason),
+                            "total_duration": total_ns,
+                            "load_duration": 0,
+                            "prompt_eval_count": gen.prompt_tokens,
+                            "prompt_eval_duration": int(gen.prompt_tokens / max(gen.prefill_tok_per_sec, 0.1) * 1e9) if gen.prefill_tok_per_sec > 0 else 0,
+                            "eval_count": gen.completion_tokens,
+                            "eval_duration": int(gen.completion_tokens / max(gen.decode_tok_per_sec, 0.1) * 1e9) if gen.decode_tok_per_sec > 0 else total_ns,
+                        }
+                        yield json.dumps(end, ensure_ascii=False) + "\n"
+                    elif ev["type"] == "error":
+                        yield json.dumps({"error": ev["error"]}, ensure_ascii=False) + "\n"
+
+            return StreamingResponse(_ndjson(), media_type="application/x-ndjson")
+
+        t0 = time.perf_counter_ns()
+        gen = await llm.generate_async(
+            msgs,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            seed=seed,
+            json_mode=json_mode,
+        )
+        total_ns = max(1, time.perf_counter_ns() - t0)
+        return JSONResponse(
+            {
+                "model": body.model,
+                "created_at": _now_iso(),
+                "message": {"role": "assistant", "content": gen.text},
+                "done": True,
+                "done_reason": _done_reason(gen.finish_reason),
+                "total_duration": total_ns,
+                "load_duration": 0,
+                "prompt_eval_count": gen.prompt_tokens,
+                "prompt_eval_duration": int(gen.prompt_tokens / max(gen.prefill_tok_per_sec, 0.1) * 1e9) if gen.prefill_tok_per_sec > 0 else 0,
+                "eval_count": gen.completion_tokens,
+                "eval_duration": int(gen.completion_tokens / max(gen.decode_tok_per_sec, 0.1) * 1e9) if gen.decode_tok_per_sec > 0 else total_ns,
+            }
+        )
+
+    return router

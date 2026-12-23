@@ -89,7 +89,7 @@ def _cmd_search(args: argparse.Namespace) -> int:
         for i, h in enumerate(res["results"], 1):
             ident = f"#{h.get('report_id', h['id'])}" if h["scope"] in ("reports", "sections") else str(h.get("slug") or h["id"])
             tag = h.get("source") if h["scope"] == "techniques" and h.get("source") else h["scope"]
-            print(f"{i}. **[{tag}] {ident}** — {h['title']} (rrf={h['rrf_score']:.4f})")
+            print(f"{i}. **[{tag}] {ident}** - {h['title']} (rrf={h['rrf_score']:.4f})")
             if h.get("snippet"):
                 print(f"   > {h['snippet'][:220].replace(chr(10), ' ')}\n")
         return 0
@@ -422,11 +422,11 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="boresight", description=f"{APP_NAME} — 100% local offensive-security intelligence engine")
+    p = argparse.ArgumentParser(prog="boresight", description=f"{APP_NAME}: 100% local offensive-security intelligence engine")
     p.add_argument("--version", action="version", version=f"{APP_NAME} {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
-    sp = sub.add_parser("serve", help="Start the local FastAPI server (Atlas UI + MCP + OpenAI + REST v1)")
+    sp = sub.add_parser("serve", help="Start the local FastAPI server (Command Deck UI + MCP + OpenAI + Ollama + Anthropic + REST v1)")
     sp.add_argument("--host", default=os.environ.get("BORESIGHT_HOST", "127.0.0.1"))
     sp.add_argument("--port", type=int, default=int(os.environ.get("BORESIGHT_PORT", "8787")))
     sp.add_argument("--db", default=None)

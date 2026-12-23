@@ -1,4 +1,4 @@
-"""Vulnerability taxonomy — exact HexBrainAI class, mention, and title-inference rules.
+"""Vulnerability taxonomy: exact HexBrainAI class, mention, and title-inference rules.
 
 NOTE: Both `CLASSES` order (SQLI/RCE before INJ) and `TITLE_RULES` order are load-bearing.
 `guess_weakness()` returns `""` (empty sentinel) on no match.

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -15,7 +17,7 @@ import numpy as np
 from ..config import BoresightSettings, EMBEDDER_PRESETS, get_settings
 from ..core.cves import find_cves
 from ..core.custom_docs import search_custom_docs_fts
-from ..core.taxonomy import SEVERITIES, STATUSES, class_of, status_label
+from ..core.taxonomy import CLASS_BY_ID, CLASS_ORDER, OTHER, SEVERITIES, STATUSES, class_of, guess_weakness, sev_index, status_label
 
 if TYPE_CHECKING:
     from ..core.db import Database
@@ -204,6 +206,10 @@ class HybridSearchEngine:
         self.embedder = OnnxEmbedder(emb_dir, threads=min(6, self.settings.threads))
         self._lock = threading.Lock()
         self._matrices: Dict[str, _ScopeMatrix] = {}
+        self._smap_lock = threading.Lock()
+        self._smap_cache: Optional[Tuple[Tuple[Any, ...], Dict[str, Any]]] = None
+        self._smap_payload_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+        self._smap_bytes_cache: Dict[Tuple[Any, ...], bytes] = {}
 
     def _active_model_id(self, table: str) -> Optional[str]:
         # Prefer DB default model matching our local embedder, else any populated model_id
@@ -306,6 +312,10 @@ class HybridSearchEngine:
                 self._matrices.pop(scope, None)
             else:
                 self._matrices.clear()
+        with self._smap_lock:
+            self._smap_cache = None
+            self._smap_payload_cache.clear()
+            self._smap_bytes_cache.clear()
 
     def ensure_embedding_meta(self) -> str:
         """Ensure `embedding_meta` has an entry for the active ONNX embedder."""
@@ -527,14 +537,53 @@ class HybridSearchEngine:
     ) -> Dict[str, Any]:
         """Search across one or all scopes with tunable Reciprocal Rank Fusion (RRF)."""
         t0 = time.perf_counter()
-        q = (query or "").strip()
-        lim = min(max(int(limit or 10), 1), 50)
-        k_val = max(1, int(rrf_k if rrf_k is not None else self.settings.rrf_k))
-        a_val = max(0.0, min(1.0, float(alpha if alpha is not None else self.settings.rrf_alpha)))
+        if query is not None and len(query) > 4096:
+            raise ValueError("query exceeds maximum length of 4096 characters")
+        q = (query or "").replace("\x00", " ").strip()
+        if limit is None:
+            lim = 10
+        else:
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+                raise ValueError("limit must be an integer >= 1")
+            lim = min(limit, 50)
+        if rrf_k is None:
+            k_val = self.settings.rrf_k
+        else:
+            if isinstance(rrf_k, bool) or not isinstance(rrf_k, int) or rrf_k < 1 or rrf_k > 500:
+                raise ValueError("rrf_k must be an integer between 1 and 500")
+            k_val = rrf_k
+        if alpha is None:
+            a_val = self.settings.rrf_alpha
+        else:
+            if isinstance(alpha, bool):
+                raise ValueError("alpha must be a finite float between 0.0 and 1.0")
+            try:
+                a_float = float(alpha)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("alpha must be a finite float between 0.0 and 1.0") from exc
+            if not math.isfinite(a_float) or a_float < 0.0 or a_float > 1.0:
+                raise ValueError("alpha must be a finite float between 0.0 and 1.0")
+            a_val = a_float
         req_mode = (mode or "hybrid").strip().lower()
         if req_mode not in ("hybrid", "semantic", "lexical"):
             req_mode = "hybrid"
-        src_filter = source.strip() if (source and source.strip()) else None
+        src_filter = source.replace("\x00", "").strip() if (source and source.strip()) else None
+
+        if not q:
+            return {
+                "query": "",
+                "scope": scope,
+                "source": src_filter,
+                "mode": req_mode,
+                "effective_mode": req_mode,
+                "degraded_to_lexical": False,
+                "rrf_k": k_val,
+                "alpha": a_val,
+                "embedder": self.embedder.model_id if self.embedder.available else None,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "total_candidates": 0,
+                "results": [],
+            }
 
         if src_filter and scope == "all":
             scopes = ["techniques"]
@@ -931,6 +980,590 @@ class HybridSearchEngine:
             "neighbors": neighbors,
             "duplicate_cluster": dup_cluster,
             "bypass_links": bypass_links,
+        }
+
+    def _semantic_map_sig(self) -> Tuple[Any, ...]:
+        em = self.db.fetchone(
+            "SELECT COALESCE(MAX(created_at), '') AS em_ts, COUNT(*) AS em_n FROM embedding_meta"
+        )
+        da = self.db.fetchone("SELECT COALESCE((SELECT v FROM meta WHERE k = 'data_at'), '') AS da")
+        return (
+            str(da["da"]) if da else "",
+            str(em["em_ts"]) if em else "",
+            int(em["em_n"]) if em else 0,
+            self._scope_version_sig("reports"),
+            self._scope_version_sig("techniques"),
+            self._scope_version_sig("cves"),
+        )
+
+    @staticmethod
+    def _project_coords(
+        vecs: np.ndarray,
+        mean: np.ndarray,
+        comps: np.ndarray,
+        cx: float,
+        sx: float,
+        cy: float,
+        sy: float,
+    ) -> np.ndarray:
+        raw = (vecs - mean) @ comps
+        xs = np.tanh((raw[:, 0] - cx) / (sx * 2.2))
+        ys = np.tanh((raw[:, 1] - cy) / (sy * 2.2))
+        return np.column_stack((xs, ys))
+
+    def _ensure_semantic_map_base(self) -> Dict[str, Any]:
+        sig = self._semantic_map_sig()
+        with self._smap_lock:
+            if self._smap_cache is not None and self._smap_cache[0] == sig:
+                return self._smap_cache[1]
+
+        t0 = time.perf_counter()
+        rep_sm = self._load_scope("reports")
+        tech_sm = self._load_scope("techniques")
+        cve_sm = self._load_scope("cves")
+
+        cls_to_idx = {cid: i for i, cid in enumerate(CLASS_ORDER)}
+        classes_lookup = [[cid, CLASS_BY_ID[cid].name] for cid in CLASS_ORDER]
+        severities_lookup = list(SEVERITIES)
+
+        # Build canonical sources lookup: 0=HackerOne, 1=CISA-KEV, 2..=lateral sources
+        tech_src_rows = self.db.fetchall(
+            "SELECT source, COUNT(*) AS n FROM techniques GROUP BY source ORDER BY n DESC, source ASC"
+        )
+        lateral_sources = [str(r["source"]) for r in tech_src_rows]
+        sources_lookup = ["HackerOne", "CISA-KEV"] + lateral_sources
+        src_to_idx = {s: i for i, s in enumerate(sources_lookup)}
+
+        dim_in = rep_sm.dim if rep_sm is not None else self.embedder.dim
+        variance_explained = [0.0, 0.0]
+        mean = np.zeros((dim_in,), dtype=np.float32)
+        comps = np.zeros((dim_in, 2), dtype=np.float32)
+        if dim_in >= 2:
+            comps[0, 0] = 1.0
+            comps[1, 1] = 1.0
+        cx, sx, cy, sy = 0.0, 1.0, 0.0, 1.0
+
+        report_points: List[List[Any]] = []
+        report_coords: Dict[int, Tuple[float, float]] = {}
+
+        # Per-class stats and 384d centroid accumulators
+        cls_counts = [0] * len(CLASS_ORDER)
+        cls_bounties = [0.0] * len(CLASS_ORDER)
+        cls_xs: List[List[float]] = [[] for _ in CLASS_ORDER]
+        cls_ys: List[List[float]] = [[] for _ in CLASS_ORDER]
+        cls_cwes: List[Dict[str, int]] = [{} for _ in CLASS_ORDER]
+        cls_vec_sum = np.zeros((len(CLASS_ORDER), dim_in), dtype=np.float64)
+
+        if rep_sm is not None and rep_sm.matrix.shape[0] > 0:
+            X = rep_sm.matrix.astype(np.float32) * rep_sm.scales[:, None]
+            mean = X.mean(axis=0, dtype=np.float64).astype(np.float32)
+            Xc = X - mean
+            n_rep = Xc.shape[0]
+            if n_rep >= 2 and dim_in >= 2:
+                cov = (Xc.T @ Xc) / float(n_rep)
+                eigvals, eigvecs = np.linalg.eigh(cov.astype(np.float64))
+                order = np.argsort(eigvals)[::-1]
+                eigvals = np.maximum(eigvals[order], 0.0)
+                comps = eigvecs[:, order[:2]].astype(np.float32)
+                # Deterministic sign canonicalization anchored with seed=42
+                rng = np.random.default_rng(42)
+                anchor = rng.standard_normal(dim_in).astype(np.float32)
+                for k in range(2):
+                    if float(np.dot(comps[:, k], anchor)) < 0.0:
+                        comps[:, k] *= -1.0
+                total_var = float(eigvals.sum())
+                if total_var > 1e-12:
+                    variance_explained = [
+                        round(float(eigvals[0] / total_var), 4),
+                        round(float(eigvals[1] / total_var), 4),
+                    ]
+                raw_proj = Xc @ comps
+                q25_x, med_x, q75_x = np.percentile(raw_proj[:, 0], [25.0, 50.0, 75.0])
+                q25_y, med_y, q75_y = np.percentile(raw_proj[:, 1], [25.0, 50.0, 75.0])
+                cx = float(med_x)
+                cy = float(med_y)
+                iqr_x = float(q75_x - q25_x) / 1.3489795
+                iqr_y = float(q75_y - q25_y) / 1.3489795
+                sx = max(iqr_x if iqr_x > 1e-6 else float(np.std(raw_proj[:, 0])), 1e-6)
+                sy = max(iqr_y if iqr_y > 1e-6 else float(np.std(raw_proj[:, 1])), 1e-6)
+                coords = np.column_stack(
+                    (
+                        np.tanh((raw_proj[:, 0] - cx) / (sx * 2.2)),
+                        np.tanh((raw_proj[:, 1] - cy) / (sy * 2.2)),
+                    )
+                )
+            else:
+                coords = np.zeros((n_rep, 2), dtype=np.float32)
+
+            rep_meta_rows = self.db.fetchall(
+                "SELECT id, title, COALESCE(program_name, program) AS prog, "
+                "COALESCE(weakness, NULLIF(weakness_guess, '')) AS eff_weak, "
+                "severity, bounty, votes, cwe_id FROM reports"
+            )
+            rep_meta = {int(r["id"]): r for r in rep_meta_rows}
+            h1_src_idx = src_to_idx["HackerOne"]
+            weak_to_cidx: Dict[Optional[str], int] = {}
+            coords_rounded = np.round(coords.astype(np.float64), 4).tolist()
+            matched_rows: List[int] = []
+            matched_cidx: List[int] = []
+
+            for row_i, raw_id in enumerate(rep_sm.ids):
+                rid = int(raw_id)
+                r = rep_meta.get(rid)
+                if r is None:
+                    continue
+                x_val, y_val = coords_rounded[row_i]
+                report_coords[rid] = (x_val, y_val)
+
+                ew = r["eff_weak"]
+                c_idx = weak_to_cidx.get(ew)
+                if c_idx is None:
+                    c_idx = cls_to_idx.get(class_of(ew).id, len(CLASS_ORDER) - 1)
+                    weak_to_cidx[ew] = c_idx
+                s_idx = sev_index(r["severity"])
+                bounty_f = float(r["bounty"] or 0.0)
+                bounty_val = int(round(bounty_f))
+                votes_val = int(r["votes"] or 0)
+                prog_str = (r["prog"] or "")[:36]
+                title_raw = (r["title"] or "").strip()
+                title_short = (title_raw[:70] + "...") if len(title_raw) > 72 else title_raw
+
+                cls_counts[c_idx] += 1
+                cls_bounties[c_idx] += bounty_f
+                cls_xs[c_idx].append(x_val)
+                cls_ys[c_idx].append(y_val)
+                matched_rows.append(row_i)
+                matched_cidx.append(c_idx)
+                cwe = r["cwe_id"]
+                if cwe:
+                    cls_cwes[c_idx][cwe] = cls_cwes[c_idx].get(cwe, 0) + 1
+
+                report_points.append(
+                    [rid, x_val, y_val, c_idx, s_idx, bounty_val, votes_val, 0, prog_str, title_short, h1_src_idx]
+                )
+
+            if matched_rows:
+                m_rows_arr = np.asarray(matched_rows, dtype=np.int64)
+                m_cidx_arr = np.asarray(matched_cidx, dtype=np.int64)
+                X_matched = X[m_rows_arr]
+                for ci in range(len(CLASS_ORDER)):
+                    mask = m_cidx_arr == ci
+                    if mask.any():
+                        cls_vec_sum[ci] = X_matched[mask].sum(axis=0, dtype=np.float64)
+
+        # Precompute L2-normalized class centroid matrix (18, dim) once
+        centroids = np.zeros((len(CLASS_ORDER), dim_in), dtype=np.float32)
+        for ci in range(len(CLASS_ORDER)):
+            v = cls_vec_sum[ci]
+            norm = float(np.linalg.norm(v))
+            if norm > 1e-12:
+                centroids[ci] = (v / norm).astype(np.float32)
+        has_centroids = bool(np.any(centroids[: len(CLASS_ORDER) - 1]))
+
+        # Load technique metadata once for both lateral overlay & class lateral_links
+        tech_meta_rows = self.db.fetchall(
+            "SELECT id, source, topic, class_id, path, url FROM techniques ORDER BY source, COALESCE(class_id, 'ZZZ'), topic, id"
+        )
+        tech_meta_by_id = {int(r["id"]): r for r in tech_meta_rows}
+
+        # Precompute red-to-blue lateral_links per class using 384d centroid cosine similarity
+        lateral_by_class: List[Dict[str, List[Dict[str, Any]]]] = [
+            {"attack": [], "owasp": [], "sigma": []} for _ in CLASS_ORDER
+        ]
+        target_link_sources = (
+            ("attack", "MITRE-ATTACK"),
+            ("owasp", "OWASP-CheatSheets"),
+            ("sigma", "SigmaHQ"),
+        )
+        src_rows_map: Dict[str, List[int]] = {}
+        if tech_sm is not None and tech_sm.matrix.shape[0] > 0:
+            # Partition technique row indices by source
+            tech_class_ids: List[Optional[str]] = []
+            for idx_t, tid_raw in enumerate(tech_sm.ids):
+                tm = tech_meta_by_id.get(int(tid_raw))
+                if tm is None:
+                    tech_class_ids.append(None)
+                    continue
+                src_name = str(tm["source"])
+                src_rows_map.setdefault(src_name, []).append(idx_t)
+                tech_class_ids.append(tm["class_id"])
+
+            for link_key, src_name in target_link_sources:
+                row_indices = src_rows_map.get(src_name, [])
+                if not row_indices:
+                    continue
+                r_arr = np.asarray(row_indices, dtype=np.int64)
+                sub_mat = tech_sm.matrix[r_arr].astype(np.float32) * tech_sm.scales[r_arr, None]
+                # Score all 18 classes at once: (18, M)
+                sim_mat = centroids @ sub_mat.T
+                for ci, cid in enumerate(CLASS_ORDER):
+                    scores_c = sim_mat[ci].copy()
+                    # Small class_id alignment boost when metadata matches explicitly
+                    for j_pos, orig_row in enumerate(row_indices):
+                        if tech_class_ids[orig_row] == cid:
+                            scores_c[j_pos] += 0.08
+                    k_top = min(3, len(row_indices))
+                    top_j = np.argpartition(scores_c, -k_top)[-k_top:] if k_top < len(row_indices) else np.arange(len(row_indices))
+                    top_j = top_j[np.argsort(scores_c[top_j])[::-1]]
+                    items: List[Dict[str, Any]] = []
+                    for j_pos in top_j:
+                        tid = int(tech_sm.ids[row_indices[int(j_pos)]])
+                        tm = tech_meta_by_id[tid]
+                        items.append(
+                            {
+                                "id": tid,
+                                "source": src_name,
+                                "topic": tm["topic"],
+                                "title": tm["path"],
+                                "url": tm["url"],
+                                "score": round(float(sim_mat[ci, int(j_pos)]), 3),
+                            }
+                        )
+                    lateral_by_class[ci][link_key] = items
+
+        # Build 18 cluster beacons
+        clusters: List[Dict[str, Any]] = []
+        for ci, cid in enumerate(CLASS_ORDER):
+            cdef = CLASS_BY_ID[cid]
+            cx_med = round(float(np.median(cls_xs[ci])), 4) if cls_xs[ci] else 0.0
+            cy_med = round(float(np.median(cls_ys[ci])), 4) if cls_ys[ci] else 0.0
+            top_cwe = None
+            if cls_cwes[ci]:
+                top_cwe = max(cls_cwes[ci].items(), key=lambda kv: (kv[1], kv[0]))[0]
+            clusters.append(
+                {
+                    "id": cid,
+                    "name": cdef.name,
+                    "count": cls_counts[ci],
+                    "bounty": round(cls_bounties[ci], 2),
+                    "x": cx_med,
+                    "y": cy_med,
+                    "top_cwe": top_cwe,
+                    "lateral_links": lateral_by_class[ci],
+                }
+            )
+
+        # Build balanced lateral overlay points (~1,800 max across all 11 sources)
+        lateral_points: List[List[Any]] = []
+        if tech_sm is not None and tech_sm.matrix.shape[0] > 0 and lateral_sources:
+            per_source = max(1, 1800 // len(lateral_sources))
+            by_src: Dict[str, List[Any]] = {}
+            for r in tech_meta_rows:
+                tid = int(r["id"])
+                if tid in tech_sm.id_to_row:
+                    by_src.setdefault(str(r["source"]), []).append(r)
+
+            sampled_rows: List[Any] = []
+            sampled_mat_idx: List[int] = []
+            for sname in lateral_sources:
+                group = by_src.get(sname, [])
+                if not group:
+                    continue
+                if len(group) <= per_source:
+                    chosen = group
+                else:
+                    picks = np.linspace(0, len(group) - 1, per_source, dtype=int)
+                    chosen = [group[int(p)] for p in picks]
+                for r in chosen:
+                    sampled_rows.append(r)
+                    sampled_mat_idx.append(tech_sm.id_to_row[int(r["id"])])
+
+            if sampled_mat_idx:
+                idx_arr = np.asarray(sampled_mat_idx, dtype=np.int64)
+                t_vecs = tech_sm.matrix[idx_arr].astype(np.float32) * tech_sm.scales[idx_arr, None]
+                t_coords = np.round(
+                    self._project_coords(t_vecs, mean, comps, cx, sx, cy, sy).astype(np.float64), 4
+                ).tolist()
+                t_nearest_cls = (
+                    np.argmax(t_vecs @ centroids[: len(CLASS_ORDER) - 1].T, axis=1).tolist()
+                    if has_centroids
+                    else [len(CLASS_ORDER) - 1] * len(sampled_rows)
+                )
+                sigma_sev_rx = re.compile(r"^\[(critical|high|medium|low)\]", re.I)
+                for i, r in enumerate(sampled_rows):
+                    tid = int(r["id"])
+                    cid = r["class_id"]
+                    c_idx = cls_to_idx[cid] if (cid and cid in cls_to_idx) else int(t_nearest_cls[i])
+                    path_str = (r["path"] or "").strip()
+                    sm_sev = sigma_sev_rx.match(path_str)
+                    s_idx = sev_index(sm_sev.group(1)) if sm_sev else 0
+                    topic_short = (r["topic"] or "")[:36]
+                    title_short = (path_str[:70] + "...") if len(path_str) > 72 else path_str
+                    src_i = src_to_idx.get(str(r["source"]), 0)
+                    tx, ty = t_coords[i]
+                    lateral_points.append(
+                        [tid, tx, ty, c_idx, s_idx, 0, 0, 1, topic_short, title_short, src_i]
+                    )
+
+        # Build KEV CVE overlay points (all embedded KEV CVEs, ~1,863)
+        kev_points: List[List[Any]] = []
+        if cve_sm is not None and cve_sm.matrix.shape[0] > 0:
+            kev_rows = self.db.fetchall(
+                "SELECT id, name, severity, vendor, product, cwe FROM cves WHERE kev = 1 ORDER BY epss DESC NULLS LAST, id DESC"
+            )
+            kev_chosen: List[Any] = []
+            kev_idx: List[int] = []
+            for r in kev_rows:
+                row_i = cve_sm.id_to_row.get(str(r["id"]))
+                if row_i is not None:
+                    kev_chosen.append(r)
+                    kev_idx.append(row_i)
+            if kev_idx:
+                k_arr = np.asarray(kev_idx, dtype=np.int64)
+                k_vecs = cve_sm.matrix[k_arr].astype(np.float32) * cve_sm.scales[k_arr, None]
+                k_coords = np.round(
+                    self._project_coords(k_vecs, mean, comps, cx, sx, cy, sy).astype(np.float64), 4
+                ).tolist()
+                k_nearest_cls = (
+                    np.argmax(k_vecs @ centroids[: len(CLASS_ORDER) - 1].T, axis=1).tolist()
+                    if has_centroids
+                    else [len(CLASS_ORDER) - 1] * len(kev_chosen)
+                )
+                kev_src_idx = src_to_idx["CISA-KEV"]
+                for i, r in enumerate(kev_chosen):
+                    cid_str = str(r["id"])
+                    name_raw = (r["name"] or cid_str).strip()
+                    c_idx = int(k_nearest_cls[i])
+                    s_idx = sev_index(r["severity"])
+                    prod_str = (" / ".join(p for p in (r["vendor"], r["product"]) if p) or "")[:36]
+                    title_short = (name_raw[:70] + "...") if len(name_raw) > 72 else name_raw
+                    kx, ky = k_coords[i]
+                    kev_points.append(
+                        [cid_str, kx, ky, c_idx, s_idx, 0, 0, 2, prod_str, title_short, kev_src_idx]
+                    )
+
+        computed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        base = {
+            "sig": sig,
+            "computed_ms": computed_ms,
+            "dim_in": dim_in,
+            "variance_explained": variance_explained,
+            "pca": (mean, comps, cx, sx, cy, sy),
+            "classes": classes_lookup,
+            "sources": sources_lookup,
+            "severities": severities_lookup,
+            "clusters": clusters,
+            "report_points": report_points,
+            "lateral_points": lateral_points,
+            "kev_points": kev_points,
+            "report_coords": report_coords,
+            "tech_src_rows": {k: np.asarray(v, dtype=np.int64) for k, v in src_rows_map.items()},
+        }
+        with self._smap_lock:
+            self._smap_cache = (sig, base)
+            self._smap_payload_cache.clear()
+            self._smap_bytes_cache.clear()
+        return base
+
+    def _build_semantic_map_payload(
+        self,
+        base: Dict[str, Any],
+        *,
+        include_lateral: bool,
+        include_kev: bool,
+    ) -> Dict[str, Any]:
+        cache_key = (base["sig"], bool(include_lateral), bool(include_kev))
+        with self._smap_lock:
+            cached_payload = self._smap_payload_cache.get(cache_key)
+        if cached_payload is not None:
+            return cached_payload
+
+        pts: List[List[Any]] = list(base["report_points"])
+        n_lat = 0
+        n_kev = 0
+        if include_lateral:
+            pts.extend(base["lateral_points"])
+            n_lat = len(base["lateral_points"])
+        if include_kev:
+            pts.extend(base["kev_points"])
+            n_kev = len(base["kev_points"])
+
+        payload: Dict[str, Any] = {
+            "meta": {
+                "total_reports": len(base["report_points"]),
+                "total_lateral": n_lat,
+                "total_kev": n_kev,
+                "projection": "pca-2d-int8",
+                "dim_in": base["dim_in"],
+                "variance_explained": base["variance_explained"],
+                "computed_ms": base["computed_ms"],
+            },
+            "fields": ["id", "x", "y", "cls_idx", "sev_idx", "bounty", "votes", "kind", "prog", "title_short", "src"],
+            "kinds": ["h1_report", "lateral_technique", "kev_cve"],
+            "classes": base["classes"],
+            "sources": base["sources"],
+            "severities": base["severities"],
+            "clusters": base["clusters"],
+            "points": pts,
+        }
+        with self._smap_lock:
+            self._smap_payload_cache[cache_key] = payload
+        return payload
+
+    def semantic_map(
+        self,
+        *,
+        include_lateral: bool = True,
+        include_kev: bool = True,
+    ) -> Dict[str, Any]:
+        """Return deterministic 2D PCA semantic vector map payload (cached in RAM)."""
+        base = self._ensure_semantic_map_base()
+        return self._build_semantic_map_payload(
+            base, include_lateral=include_lateral, include_kev=include_kev
+        )
+
+    def semantic_map_json_bytes(
+        self,
+        *,
+        include_lateral: bool = True,
+        include_kev: bool = True,
+    ) -> bytes:
+        """Return pre-serialized compact UTF-8 JSON bytes for <5ms warm HTTP delivery."""
+        base = self._ensure_semantic_map_base()
+        cache_key = (base["sig"], bool(include_lateral), bool(include_kev))
+        with self._smap_lock:
+            raw = self._smap_bytes_cache.get(cache_key)
+        if raw is not None:
+            return raw
+        payload = self._build_semantic_map_payload(
+            base, include_lateral=include_lateral, include_kev=include_kev
+        )
+        raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        with self._smap_lock:
+            self._smap_bytes_cache[cache_key] = raw
+        return raw
+
+    def semantic_neighbors(self, report_id: int, limit: int = 10) -> Dict[str, Any]:
+        """Return semantic H1 report neighbors with 2D (x, y) coords + 6 cross-domain lateral matches."""
+        lim = min(max(int(limit) if limit is not None else 10, 1), 30)
+        sim = self.similar_reports(int(report_id), limit=lim)
+        if not sim.get("found"):
+            return {"report_id": int(report_id), "found": False}
+
+        target = self.db.get_report(int(report_id))
+        assert target is not None
+        base = self._ensure_semantic_map_base()
+        rcoords: Dict[int, Tuple[float, float]] = base["report_coords"]
+        mean, comps, cx, sx, cy, sy = base["pca"]
+
+        src_x, src_y = rcoords.get(int(report_id), (0.0, 0.0))
+        eff_weak = target.get("weakness") or target.get("weakness_guess")
+        cdef = class_of(eff_weak)
+        source_info = {
+            "id": int(target["id"]),
+            "title": target["title"],
+            "program": target.get("program_name") or target.get("program"),
+            "weakness": eff_weak,
+            "class_id": cdef.id,
+            "class_name": cdef.name,
+            "severity": target.get("severity") if target.get("severity") != "none" else None,
+            "sev_idx": sev_index(target.get("severity")),
+            "bounty_usd": target.get("bounty") or None,
+            "votes": int(target.get("votes") or 0),
+            "cvss_score": target.get("cvss_score"),
+            "cwe_id": target.get("cwe_id"),
+            "summary": (target.get("summary") or (target.get("body") or "")[:360]).strip(),
+            "x": src_x,
+            "y": src_y,
+            "url": f"https://hackerone.com/reports/{target['id']}",
+        }
+
+        neighbors_out: List[Dict[str, Any]] = []
+        for n in sim.get("neighbors", []):
+            nid = int(n["id"])
+            nx, ny = rcoords.get(nid, (0.0, 0.0))
+            neighbors_out.append(
+                {
+                    **n,
+                    "sev_idx": sev_index(n.get("severity")),
+                    "x": nx,
+                    "y": ny,
+                }
+            )
+
+        # Top 6 cross-domain lateral matches (1 best match from each key lateral corpus)
+        cross_sources = (
+            "MITRE-ATTACK",
+            "OWASP-CheatSheets",
+            "SigmaHQ",
+            "HackTricks",
+            "Exploit-DB",
+            "PayloadsAllTheThings",
+        )
+        lateral_matches: List[Dict[str, Any]] = []
+        rep_sm = self._load_scope("reports")
+        tech_sm = self._load_scope("techniques")
+        q_vec: Optional[np.ndarray] = None
+        if rep_sm is not None:
+            q_vec = rep_sm.vector_for_id(int(report_id))
+        if q_vec is None and self.embedder.available:
+            try:
+                q_vec = self.embedder.encode([f"{target['title']} {eff_weak or ''}"], is_query=False)[0]
+            except Exception:
+                q_vec = None
+
+        if q_vec is not None and tech_sm is not None and tech_sm.matrix.shape[0] > 0:
+            all_scores = tech_sm.score_query(q_vec)
+            tech_src_rows: Dict[str, np.ndarray] = base.get("tech_src_rows", {})
+            chosen_rows: List[int] = []
+            chosen_ids: List[int] = []
+            chosen_scores: Dict[int, float] = {}
+            chosen_row_by_id: Dict[int, int] = {}
+
+            for s_name in cross_sources:
+                r_arr = tech_src_rows.get(s_name)
+                if r_arr is None or r_arr.size == 0:
+                    continue
+                sub_scores = all_scores[r_arr]
+                best_pos = int(np.argmax(sub_scores))
+                best_row = int(r_arr[best_pos])
+                tid = int(tech_sm.ids[best_row])
+                chosen_rows.append(best_row)
+                chosen_ids.append(tid)
+                chosen_scores[tid] = float(sub_scores[best_pos])
+                chosen_row_by_id[tid] = best_row
+
+            if chosen_ids:
+                ph = ",".join("?" for _ in chosen_ids)
+                meta_map = {
+                    int(r["id"]): r
+                    for r in self.db.fetchall(
+                        f"SELECT id, source, topic, class_id, path, substr(text, 1, 280) AS snippet, url "
+                        f"FROM techniques WHERE id IN ({ph})",
+                        tuple(chosen_ids),
+                    )
+                }
+                row_arr = np.asarray(chosen_rows, dtype=np.int64)
+                l_vecs = tech_sm.matrix[row_arr].astype(np.float32) * tech_sm.scales[row_arr, None]
+                l_coords = self._project_coords(l_vecs, mean, comps, cx, sx, cy, sy)
+                for i, tid in enumerate(chosen_ids):
+                    r = meta_map.get(tid)
+                    if r is None:
+                        continue
+                    lateral_matches.append(
+                        {
+                            "id": tid,
+                            "source": r["source"],
+                            "topic": r["topic"],
+                            "title": r["path"],
+                            "class_id": r["class_id"],
+                            "similarity": round(chosen_scores[tid], 4),
+                            "snippet": (r["snippet"] or "").strip(),
+                            "url": r["url"],
+                            "x": round(float(l_coords[i, 0]), 4),
+                            "y": round(float(l_coords[i, 1]), 4),
+                        }
+                    )
+
+        return {
+            "report_id": int(report_id),
+            "found": True,
+            "method": sim.get("method", "lexical_fallback"),
+            "source": source_info,
+            "neighbors": neighbors_out,
+            "lateral_matches": lateral_matches,
+            "duplicate_cluster": sim.get("duplicate_cluster", []),
+            "bypass_links": sim.get("bypass_links", []),
         }
 
     def stats(self) -> Dict[str, Any]:

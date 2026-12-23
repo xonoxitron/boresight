@@ -160,7 +160,7 @@ def run_agent(
             elif event == "tool_call":
                 print(
                     f"[tool_call #{data.get('step')}] {data.get('tool')}({json.dumps(data.get('arguments', {}))}) "
-                    f"— rationale: {data.get('rationale')}"
+                    f" -  rationale: {data.get('rationale')}"
                 )
             elif event == "tool_result":
                 rcpt = data.get("receipt") or {}

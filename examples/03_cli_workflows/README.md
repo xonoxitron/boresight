@@ -1,4 +1,4 @@
-# 03 — CLI & Shell Automation Workflows (`.venv/bin/boresight`)
+# 03: CLI & Shell Automation Workflows (`.venv/bin/boresight`)
 
 Composable, 100% offline shell workflows built around `.venv/bin/boresight` (`search`, `doctor`, `pack`, `ask`, `triage`), `jq`, and `python3`.
 
@@ -34,7 +34,7 @@ Run from the repository root (`/home/matteo/Development/cyber-asmie`):
 
 `.venv/bin/boresight search` supports four output modes out of the box:
 
-- `--format table` (default) — compact human-readable terminal table
-- `--format md` — Markdown report blocks ideal for appending into briefs/wikis
-- `--format json` — structured envelope (`query`, `effective_mode`, `elapsed_ms`, `results[]`)
-- `--format jsonl` — newline-delimited JSON objects ideal for `jq`, `awk`, `xargs`, and streaming pipelines
+- `--format table` (default): compact human-readable terminal table
+- `--format md`: Markdown report blocks ideal for appending into briefs/wikis
+- `--format json`: structured envelope (`query`, `effective_mode`, `elapsed_ms`, `results[]`)
+- `--format jsonl`: newline-delimited JSON objects ideal for `jq`, `awk`, `xargs`, and streaming pipelines

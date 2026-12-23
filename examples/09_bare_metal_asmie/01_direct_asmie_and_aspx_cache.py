@@ -5,7 +5,7 @@ Talks directly to `asmie/build/libasmie.so` + `Qwen2.5-Coder-3B-Instruct Q4_0` +
 HF Rust `tokenizers` (zero HTTP server, zero cloud calls):
   1. Queries CPU architecture, AVX2/FMA ISA mask, and active assembly backend
   2. Tokenizes a realistic multi-paragraph Boresight security analyst system prompt
-     with HF Rust `tokenizers` (~0.6 ms — NEVER calls `ctx.generate(str)`)
+     with HF Rust `tokenizers` (~0.6 ms - NEVER calls `ctx.generate(str)`)
   3. Measures **Cold Prefill TTFT** (full prompt prefill + first token)
   4. Snapshots the evaluated system-prompt KV state via `ctx.prefix_save()` (`ASPX`)
   5. Measures **Warm ASPX TTFT** (`ctx.prefix_restore(blob)` + tiny user suffix +

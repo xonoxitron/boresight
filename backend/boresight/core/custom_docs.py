@@ -20,8 +20,11 @@ def _now_iso() -> str:
 
 
 def normalize_slug(raw: str) -> str:
-    s = _SLUG_CLEAN_RE.sub("-", (raw or "").strip().lower()).strip("-")
-    if not s:
+    cleaned = (raw or "").replace("\x00", "").strip().lower()
+    if ".." in cleaned or "/" in cleaned or "\\" in cleaned:
+        raise ValueError("slug must not contain path separators or '..'")
+    s = _SLUG_CLEAN_RE.sub("-", cleaned).strip("-")
+    if not s or not any(ch.isalnum() for ch in s):
         raise ValueError("slug must contain alphanumeric characters")
     return s[:128]
 
@@ -47,8 +50,8 @@ def list_custom_docs(
     limit: int = 50,
     offset: int = 0,
 ) -> Dict[str, Any]:
-    lim = min(max(int(limit or 50), 1), 200)
-    off = max(int(offset or 0), 0)
+    lim = min(max(int(limit) if limit is not None else 50, 1), 200)
+    off = max(int(offset) if offset is not None else 0, 0)
     where: List[str] = []
     args: List[Any] = []
     if program and program.strip():
@@ -157,8 +160,8 @@ def search_custom_docs_fts(
     vuln_class: Optional[str] = None,
     limit: int = 10,
 ) -> List[Dict[str, Any]]:
-    lim = min(max(int(limit or 10), 1), 100)
-    words = [w for w in _WORD_RE.findall((query or "").lower()) if len(w) > 1][:10]
+    lim = min(max(int(limit) if limit is not None else 10, 1), 100)
+    words = [w[:64] for w in _WORD_RE.findall((query or "").replace("\x00", " ").lower()[:4096]) if len(w) > 1][:10]
     where: List[str] = []
     args: List[Any] = []
     if program and program.strip():

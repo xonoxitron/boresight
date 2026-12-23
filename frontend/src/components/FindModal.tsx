@@ -2,13 +2,18 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { findCvesQuick, getReports, semanticSearch } from "@/lib/api";
 import { money, plural } from "@/lib/format";
-import type { Model, Node } from "./map/layout";
-import type { ReceiptRecord, SemanticHit } from "@/lib/types";
+import type { Graph, ReceiptRecord, SemanticHit } from "@/lib/types";
 import ReceiptChip from "./ReceiptChip";
 import s from "./FindModal.module.css";
 
 type SearchMode = "hybrid" | "semantic" | "lexical";
-type Place = { node: Node; title: string; kind: string; meta: string };
+
+export type FindPickTarget =
+  | { kind: "class"; id: string; name: string }
+  | { kind: "weakness"; classId: string; name: string }
+  | { kind: "program"; name: string };
+
+type Place = { target: FindPickTarget; title: string; kind: string; meta: string };
 
 const TRY = [
   "bypass SSRF IPv4 allowlist via redirect",
@@ -28,12 +33,12 @@ function hitHref(h: SemanticHit): string {
 }
 
 export default function FindModal({
-  model,
+  graph,
   onPick,
   onClose,
 }: {
-  model: Model;
-  onPick: (n: Node) => void;
+  graph: Graph;
+  onPick: (target: FindPickTarget) => void;
   onClose: () => void;
 }) {
   const navigate = useNavigate();
@@ -63,27 +68,48 @@ export default function FindModal({
     const t = q.toLowerCase();
     const hit = (name: string, id = "") =>
       name.toLowerCase().includes(t) || id.toLowerCase() === t;
+
+    const weakMatches: Place[] = [];
+    for (const c of graph.classes) {
+      for (const w of c.weaknesses) {
+        if (hit(w.name)) {
+          weakMatches.push({
+            target: { kind: "weakness", classId: c.id, name: w.name },
+            title: w.name,
+            kind: "Weakness",
+            meta: `${plural(w.count, "report")} in ${c.name}`,
+          });
+        }
+      }
+    }
+    weakMatches.sort((a, b) => {
+      const ca = parseInt(a.meta.replace(/,/g, ""), 10) || 0;
+      const cb = parseInt(b.meta.replace(/,/g, ""), 10) || 0;
+      return cb - ca;
+    });
+
     return [
-      ...model.classes
+      ...graph.classes
         .filter((c) => hit(c.name, c.id))
-        .slice(0, 2)
-        .map((c) => ({ node: c, title: c.name, kind: "Class", meta: plural(c.count, "report") })),
-      ...model.weaks
-        .filter((w) => hit(w.name))
-        .sort((a, b) => b.count - a.count)
         .slice(0, 3)
-        .map((w) => ({
-          node: w,
-          title: w.name,
-          kind: "Weakness",
-          meta: `${plural(w.count, "report")} in ${w.cls.name}`,
+        .map((c) => ({
+          target: { kind: "class", id: c.id, name: c.name } as FindPickTarget,
+          title: c.name,
+          kind: "Class",
+          meta: plural(c.count, "report"),
         })),
-      ...model.progs
+      ...weakMatches.slice(0, 3),
+      ...graph.topPrograms
         .filter((p) => hit(p.name))
         .slice(0, 3)
-        .map((p) => ({ node: p, title: p.name, kind: "Program", meta: plural(p.count, "report") })),
+        .map((p) => ({
+          target: { kind: "program", name: p.name } as FindPickTarget,
+          title: p.name,
+          kind: "Program",
+          meta: plural(p.count, "report"),
+        })),
     ];
-  }, [q, ready, model]);
+  }, [q, ready, graph]);
 
   useEffect(() => {
     if (!ready) {
@@ -148,7 +174,7 @@ export default function FindModal({
 
   const openIndex = (i: number) => {
     if (i < places.length) {
-      onPick(places[i].node);
+      onPick(places[i].target);
       onClose();
       return;
     }
@@ -212,7 +238,7 @@ export default function FindModal({
               setAt(0);
             }}
             onKeyDown={onKey}
-            placeholder="Hybrid vector + FTS5 search across reports, ATT&CK, CWE, OWASP, HackTricks, SigmaHQ, CVEs, notes…"
+            placeholder="Hybrid vector + FTS5 search across reports, ATT&CK, CWE, OWASP, HackTricks, SigmaHQ, CVEs, notes..."
             aria-label="Search Boresight knowledge base"
           />
           <div className={s.modes} role="group" aria-label="Search mode">
@@ -236,10 +262,10 @@ export default function FindModal({
           {!ready && (
             <div className={s.hint}>
               <p>
-                Jump directly to any class, weakness, or program on the radial dial, or run 100% local
-                Int8-vector + FTS5 BM25 RRF search across disclosed reports, write-up passages, MITRE
-                ATT&amp;CK/CWE/CAPEC, OWASP WSTG/CheatSheets, HackTricks, GTFOBins/LOLBAS, SigmaHQ,
-                Exploit-DB, PayloadsAllTheThings, CVEs, and custom notes.
+                Jump directly to any class, weakness, or program on the Command Deck, or run 100%
+                local Int8-vector + FTS5 BM25 RRF search across disclosed reports, write-up passages,
+                MITRE ATT&amp;CK/CWE/CAPEC, OWASP WSTG/CheatSheets, HackTricks, GTFOBins/LOLBAS,
+                SigmaHQ, Exploit-DB, PayloadsAllTheThings, CVEs, and custom notes.
               </p>
               <div>
                 {TRY.map((t) => (
@@ -251,7 +277,7 @@ export default function FindModal({
             </div>
           )}
 
-          {places.length > 0 && <h3>On the Atlas Dial</h3>}
+          {places.length > 0 && <h3>On the Command Deck</h3>}
           {places.map((p, i) => (
             <button
               key={p.kind + p.title}
@@ -275,7 +301,7 @@ export default function FindModal({
             <h3>
               <span>
                 {loading
-                  ? `Searching (${mode})…`
+                  ? `Searching (${mode})...`
                   : hits?.q === q
                     ? `${plural(hits.total, "match")} · ${hits.effectiveMode || mode}`
                     : "Corpus"}
@@ -375,7 +401,8 @@ export default function FindModal({
 
           {ready && !loading && totalItems === 0 && (
             <p className={s.none}>
-              No local matches for “{q}”. Try switching mode (Hybrid / Lexical) or fewer keywords.
+              No local matches for &ldquo;{q}&rdquo;. Try switching mode (Hybrid / Lexical) or fewer
+              keywords.
             </p>
           )}
         </div>

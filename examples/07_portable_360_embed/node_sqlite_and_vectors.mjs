@@ -3,7 +3,7 @@
  * 07 / Node.js 25 Zero-Dependency Portable Pack Consumer
  *
  * Uses ONLY Node.js built-ins (`node:sqlite`, `node:fs`, `node:crypto`,
- * `node:path`, `node:perf_hooks`) — ZERO npm dependencies!
+ * `node:path`, `node:perf_hooks`) - ZERO npm dependencies!
  *
  * Demonstrates:
  *   1. Reading `manifest.json` and verifying SHA-256 checksums of pack files
@@ -112,7 +112,7 @@ function main() {
     throw new Error(`manifest.json not found under ${opts.packDir}`);
   }
 
-  console.log("=== Boresight 360° Portable Pack — Node.js 25 Zero-Dep Demo ===");
+  console.log("=== Boresight 360° Portable Pack: Node.js 25 Zero-Dep Demo ===");
   console.log(`Node runtime : ${process.version} (built-in node:sqlite, 0 npm deps)`);
   console.log(`Pack path    : ${opts.packDir}`);
 
@@ -198,7 +198,7 @@ function main() {
       .all(ftsExpr);
     const ftsMs = (performance.now() - tFts0).toFixed(2);
 
-    console.log(`\n  FTS5 BM25 search (${ftsExpr}) — ${ftsHits.length} hits in ${ftsMs} ms:`);
+    console.log(`\n  FTS5 BM25 search (${ftsExpr}) - ${ftsHits.length} hits in ${ftsMs} ms:`);
     for (const h of ftsHits) {
       const bountyStr = h.bounty > 0 ? `$${Number(h.bounty).toLocaleString("en-US")}` : "-";
       console.log(
@@ -238,7 +238,7 @@ function main() {
       .all(techExpr, opts.source);
 
     console.log(
-      `\n  Lateral FTS5 search (source=${opts.source}, query=${techExpr}) — ${techHits.length} hits:`
+      `\n  Lateral FTS5 search (source=${opts.source}, query=${techExpr}) - ${techHits.length} hits:`
     );
     for (const t of techHits) {
       console.log(
@@ -351,7 +351,7 @@ function main() {
       `\n[3/3] Native JS Int8 Cosine Search (${count.toLocaleString("en-US")} x ${dim}d reports.i8.bin):`
     );
     console.log(
-      `      Anchor report : #${resolvedReportId} (${anchor?.program}) — ${trunc(anchor?.title, 66)}`
+      `      Anchor report : #${resolvedReportId} (${anchor?.program}) - ${trunc(anchor?.title, 66)}`
     );
     console.log(
       `      Latency       : ${avgMs.toFixed(2)} ms/query (${Math.round((count / avgMs) * 1000).toLocaleString("en-US")} vec/s) | max |cos_norm - cos_scale| = ${maxQuantDelta.toFixed(5)}`

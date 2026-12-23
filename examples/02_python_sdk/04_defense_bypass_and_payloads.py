@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""04 — Defense Bypass Research & Offensive Payloads / Living-Off-The-Land (Python SDK).
+"""04: Defense Bypass Research & Offensive Payloads / Living-Off-The-Land (Python SDK).
 
 Demonstrates Boresight's 18-category defense-bypass index combined with ready-to-use
 payloads and post-exploitation references across 4 offensive lateral corpora:
@@ -54,7 +54,7 @@ def main() -> int:
         total_tags = sum(p["reports"] for p in prots)
         print(f"  {len(prots)} defense categories | {total_tags:,} total protection-bypass tags:\n")
         for p in prots:
-            print(f"    {p['protection']:<10} ({p['reports']:>3} reports) — {p['name']}: {p['covers']}")
+            print(f"    {p['protection']:<10} ({p['reports']:>3} reports) - {p['name']}: {p['covers']}")
 
         # 2. Primary protection deep-dive + secondary WAF & 2FA examples
         queries = [

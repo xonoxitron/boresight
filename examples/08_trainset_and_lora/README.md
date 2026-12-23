@@ -1,4 +1,4 @@
-# 08 — 5-Track ML Trainset, Embedder Fine-Tuning & PEFT-to-`.asml` LoRA Examples
+# 08: 5-Track ML Trainset, Embedder Fine-Tuning & PEFT-to-`.asml` LoRA Examples
 
 > Go end-to-end from Boresight's **leakage-free `60,380`-record 5-track offensive-security trainset** (`data/trainset/`, `111 MiB`) to fine-tuned security LLMs (Axolotl / Unsloth / TRL SFT+DPO), domain-adapted ONNX INT8 embedders, and **zero-malloc hot-swappable ASMIE v0.4.0 `.asml` LoRA adapters** (`<1 µs/swap`).
 

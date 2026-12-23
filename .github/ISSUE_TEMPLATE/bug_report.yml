@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         Thank you for reporting a bug in **Boresight**.
-        **Security vulnerabilities must NOT be filed publicly** — please use Private Vulnerability Reporting per `SECURITY.md`.
+        **Security vulnerabilities must NOT be filed publicly**: please use Private Vulnerability Reporting per `SECURITY.md`.
 
   - type: textarea
     id: summary

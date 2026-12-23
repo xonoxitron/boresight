@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""05 — Technology Stack CVE Audit (CISA KEV + FIRST EPSS + Nuclei + Exploit-DB).
+"""05: Technology Stack CVE Audit (CISA KEV + FIRST EPSS + Nuclei + Exploit-DB).
 
 Audits a detected software / service inventory completely offline against:
   1. Boresight's CVE store (`kb.find_cves`) with CISA KEV active-exploitation flags,
@@ -119,7 +119,7 @@ def main() -> int:
         if top_priority_cve:
             section(f"2. Deep CVE Inspection & Embedded Nuclei Check ({top_priority_cve})")
             detail = kb.get_cve(top_priority_cve)
-            print(f"  ID          : {detail['id']} — {detail.get('name')}")
+            print(f"  ID          : {detail['id']} - {detail.get('name')}")
             print(
                 f"  Severity    : {detail.get('severity')} | CVSS {detail.get('cvss')} | "
                 f"Weakness: {detail.get('weakness') or 'n/a'}"

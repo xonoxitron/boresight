@@ -85,8 +85,8 @@ export default function ProgramPage() {
       </div>
 
       <div className={p.acts}>
-        <Link className={p.primary} to={`/?program=${encodeURIComponent(displayName)}`}>
-          Overlay Footprint on Atlas
+        <Link className={p.primary} to={`/?view=programs&program=${encodeURIComponent(displayName)}`}>
+          Inspect in Program Matrix
         </Link>
         <Link
           className={p.signal}
@@ -94,8 +94,8 @@ export default function ProgramPage() {
         >
           Hunt {displayName} in Workbench →
         </Link>
-        <Link to={`/?view=programs&program=${encodeURIComponent(displayName)}`}>
-          Open in Programs Dial
+        <Link to={`/?view=semantic&program=${encodeURIComponent(displayName)}`}>
+          Locate on Semantic Map
         </Link>
       </div>
 

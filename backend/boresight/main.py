@@ -13,8 +13,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
 from . import APP_NAME, TAGLINE, __version__
+from .api.anthropic_compat import build_anthropic_router
 from .api.atlas import build_atlas_router
 from .api.mcp import build_mcp_router
+from .api.ollama_compat import build_ollama_router
 from .api.openai_compat import build_openai_router
 from .api.v1 import build_v1_router
 from .config import BoresightSettings, get_settings
@@ -93,18 +95,30 @@ def create_app(
 
         @app.middleware("http")
         async def _bearer_auth(request: Request, call_next: Any) -> Response:
+            if request.method == "OPTIONS":
+                return await call_next(request)
             path = request.url.path
             if (path.startswith("/api/") or path.startswith("/v1/")) and path != "/api/v1/system/health":
                 auth = request.headers.get("authorization") or ""
-                if not auth.lower().startswith("bearer "):
-                    return JSONResponse({"error": "Missing Bearer token."}, status_code=401)
-                token = auth[7:].strip()
+                x_api_key = (request.headers.get("x-api-key") or "").strip()
+                token: Optional[str] = None
+                if auth.lower().startswith("bearer "):
+                    token = auth[7:].strip()
+                elif x_api_key:
+                    token = x_api_key
+                if not token:
+                    return JSONResponse(
+                        {"error": "Missing Bearer token or x-api-key header."},
+                        status_code=401,
+                    )
                 if not hmac.compare_digest(token, expected):
-                    return JSONResponse({"error": "Invalid Bearer token."}, status_code=403)
+                    return JSONResponse({"error": "Invalid API token."}, status_code=403)
             return await call_next(request)
 
     app.include_router(build_mcp_router())
     app.include_router(build_openai_router())
+    app.include_router(build_anthropic_router())
+    app.include_router(build_ollama_router())
     app.include_router(build_v1_router())
     app.include_router(build_atlas_router())
 
@@ -128,6 +142,11 @@ def create_app(
                         "openapi": "/api/v1/openapi.json",
                         "mcp": "/api/mcp",
                         "openai_models": "/v1/models",
+                        "anthropic_messages": "/v1/messages",
+                        "ollama_tags": "/api/tags",
+                        "semantic_map": "/api/semantic-map",
+                        "program_matrix": "/api/program-matrix",
+                        "cve_matrix": "/api/cve-matrix",
                         "graph": "/api/graph",
                     },
                 }

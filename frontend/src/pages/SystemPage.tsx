@@ -166,7 +166,7 @@ export default function SystemPage() {
                   {health?.database?.fts_ok !== false ? "OK" : "Degraded"}
                 </dd>
                 <dt>Corpus Stamp</dt>
-                <dd>{ingest?.data_at || health?.database?.data_at || "—"}</dd>
+                <dd>{ingest?.data_at || health?.database?.data_at || "-"}</dd>
               </dl>
             </div>
           </div>
@@ -395,7 +395,7 @@ export default function SystemPage() {
                         <td>{num(fr.items_not_found)}</td>
                         <td>{num(fr.items_failed)}</td>
                         <td>{fr.started_at?.replace("T", " ").slice(0, 19)}</td>
-                        <td className={s.wrap}>{fr.error_summary || "—"}</td>
+                        <td className={s.wrap}>{fr.error_summary || "-"}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -442,11 +442,11 @@ export default function SystemPage() {
                       <td>
                         <ReceiptChip receipt={rc} />
                       </td>
-                      <td>{rc.caller || "—"}</td>
+                      <td>{rc.caller || "-"}</td>
                       <td style={{ color: "var(--signal)" }}>{rc.tool_name}</td>
-                      <td>{typeof rc.duration_ms === "number" ? `${rc.duration_ms}ms` : "—"}</td>
-                      <td className={s.wrap}>{rc.result_summary || "—"}</td>
-                      <td>{rc.created_at?.replace("T", " ").slice(0, 19) || "—"}</td>
+                      <td>{typeof rc.duration_ms === "number" ? `${rc.duration_ms}ms` : "-"}</td>
+                      <td className={s.wrap}>{rc.result_summary || "-"}</td>
+                      <td>{rc.created_at?.replace("T", " ").slice(0, 19) || "-"}</td>
                     </tr>
                   ))}
                 </tbody>

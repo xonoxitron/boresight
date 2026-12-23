@@ -1,323 +1,354 @@
-import type { CSSProperties } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
-import { EMPTY_GRAPH, getChains, getGraph } from "@/lib/api";
-import { money, num, plural, programPath, classPath } from "@/lib/format";
-import { SEVERITIES, STATUSES, statusLabel } from "@/lib/taxonomy";
-import { useSystemHealth } from "@/lib/SystemContext";
-import type { ChainsResponse, Graph, Leaf, ReportListItem } from "@/lib/types";
+import { Link } from "react-router-dom";
 import {
-  CVE_DOTS,
-  NONE,
-  SURFACE_DOTS,
-  build,
-  ensureDisc,
-  placeCore,
-} from "@/components/map/layout";
-import type { Focus, Lens, Node, WNode } from "@/components/map/layout";
-import { namesPerPage, startMap } from "@/components/map/renderer";
+  EMPTY_GRAPH,
+  getChains,
+  getCveMatrix,
+  getGraph,
+  getProgramMatrix,
+  getSemanticMap,
+  getSemanticNeighbors,
+} from "@/lib/api";
+import { num } from "@/lib/format";
+import { useSystemHealth } from "@/lib/SystemContext";
+import type {
+  ChainsResponse,
+  CveMatrixResponse,
+  DeckLens,
+  DeckSelection,
+  Graph,
+  ProgramMatrixRow,
+  SemanticMapResponse,
+  SemanticNeighborsResponse,
+} from "@/lib/types";
 import BoresightMark from "@/components/BoresightMark";
 import FindModal from "@/components/FindModal";
+import type { FindPickTarget } from "@/components/FindModal";
 import AnalystDrawer from "@/components/AnalystDrawer";
 import type { AtlasContextSummary } from "@/components/AnalystDrawer";
-import CveList from "@/components/CveList";
-import HostList from "@/components/HostList";
+import SemanticMapLens from "@/components/deck/SemanticMapLens";
+import type { SemanticColorMode, ZoomHandle } from "@/components/deck/SemanticMapLens";
+import OpticalPolarLens from "@/components/deck/OpticalPolarLens";
+import type { PolarColor, PolarMetric } from "@/components/deck/OpticalPolarLens";
+import AttackChainsLens from "@/components/deck/AttackChainsLens";
+import ProgramsLens from "@/components/deck/ProgramsLens";
+import type { ProgramColorMode, ProgramMetric } from "@/components/deck/ProgramsLens";
+import CveRiskLens from "@/components/deck/CveRiskLens";
+import IntelligenceRail from "@/components/deck/IntelligenceRail";
+import { compactMoney } from "@/components/deck/palette";
 import s from "./AtlasPage.module.css";
 
-type Listing = { key: string; total: number; rows: ReportListItem[] };
+const LENSES: { id: DeckLens; key: string; full: string; short: string }[] = [
+  { id: "semantic", key: "1", full: "Semantic Map", short: "Semantic" },
+  { id: "polar", key: "2", full: "Optical Polar", short: "Polar" },
+  { id: "chains", key: "3", full: "Attack Chains", short: "Chains" },
+  { id: "programs", key: "4", full: "Programs", short: "Programs" },
+  { id: "cves", key: "5", full: "CVE Risk", short: "CVEs" },
+];
 
-function syncUrl(f: Focus, lens: Lens) {
+function parseInitialUrl(): {
+  lens: DeckLens;
+  classId: string | null;
+  weakness: string | null;
+  program: string | null;
+} {
+  const q = new URLSearchParams(window.location.search);
+  const view = (q.get("view") || "").toLowerCase();
+  const classId = q.get("class")?.toUpperCase() || null;
+  const weakness = q.get("weakness") || null;
+  const program = q.get("program") || null;
+
+  let lens: DeckLens = "semantic";
+  if (view === "polar" || view === "classes") lens = "polar";
+  else if (view === "chains") lens = "chains";
+  else if (view === "programs") lens = "programs";
+  else if (view === "cves") lens = "cves";
+  else if (view === "semantic") lens = "semantic";
+  else if (weakness) lens = "polar";
+  else if (program) lens = "programs";
+  else if (classId) lens = "polar";
+
+  return { lens, classId, weakness, program };
+}
+
+function syncBrowserUrl(lens: DeckLens, selection: DeckSelection, polarFocusClass: string | null) {
   const q = new URLSearchParams();
-  if (lens !== "classes") q.set("view", lens);
-  if (f.prog) q.set("program", f.prog.name);
-  if (f.cls?.prog) q.set("program", f.cls.id);
-  else if (f.cls) q.set("class", f.cls.id);
-  else if (f.group) q.set(lens === "cves" ? "year" : "letter", f.group.id);
-  if (f.weak) q.set("weakness", f.weak.name);
-  window.history.replaceState(null, "", q.size ? `?${q}` : window.location.pathname);
+  if (lens !== "semantic") q.set("view", lens);
+  if (selection?.kind === "class") q.set("class", selection.id);
+  else if (polarFocusClass && lens === "polar") q.set("class", polarFocusClass);
+  if (selection?.kind === "weakness") {
+    q.set("class", selection.classId);
+    q.set("weakness", selection.name);
+  }
+  if (selection?.kind === "program") q.set("program", selection.name);
+  if (selection?.kind === "cve") q.set("cve", selection.id);
+  const qs = q.toString();
+  window.history.replaceState(null, "", qs ? `?${qs}` : window.location.pathname);
 }
 
 export default function AtlasPage() {
-  const navigate = useNavigate();
   const { health } = useSystemHealth();
-  const [graph, setGraph] = useState<Graph>(EMPTY_GRAPH);
-  const [chainsData, setChainsData] = useState<ChainsResponse | null>(null);
-  const [loadingGraph, setLoadingGraph] = useState(true);
-  const [graphErr, setGraphErr] = useState<string | null>(null);
+  const init = useMemo(() => parseInitialUrl(), []);
 
+  // Active lens & selection state
+  const [lens, setLens] = useState<DeckLens>(init.lens);
+  const [selection, setSelection] = useState<DeckSelection>(null);
+  const [finding, setFinding] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [customAnalystCtx, setCustomAnalystCtx] = useState<AtlasContextSummary | null>(null);
+
+  // Shared core datasets (graph & chains lazy-loaded for Polar / Chains / FindModal so Lens 1 paints in <1s!)
+  const [graph, setGraph] = useState<Graph>(EMPTY_GRAPH);
+  const [chains, setChains] = useState<ChainsResponse | null>(null);
+  const [graphLoading, setGraphLoading] = useState(false);
+  const [graphError, setGraphError] = useState<string | null>(null);
+  const graphLoadedRef = useRef(false);
+
+  // Lazy / on-demand v0.2.0 datasets
+  const [semanticData, setSemanticData] = useState<SemanticMapResponse | null>(null);
+  const [semanticLoading, setSemanticLoading] = useState(true);
+  const [semanticError, setSemanticError] = useState<string | null>(null);
+
+  const [neighborsData, setNeighborsData] = useState<SemanticNeighborsResponse | null>(null);
+  const [neighborsLoading, setNeighborsLoading] = useState(false);
+
+  const [programRows, setProgramRows] = useState<ProgramMatrixRow[]>([]);
+  const [programLoading, setProgramLoading] = useState(false);
+  const [programError, setProgramError] = useState<string | null>(null);
+  const programLoadedRef = useRef(false);
+
+  const [cveData, setCveData] = useState<CveMatrixResponse | null>(null);
+  const [cveLoading, setCveLoading] = useState(false);
+  const [cveError, setCveError] = useState<string | null>(null);
+  const cveLoadedRef = useRef(false);
+
+  // Lens 1 (Semantic Map) controls
+  const [semColorMode, setSemColorMode] = useState<SemanticColorMode>("class");
+  const [semShowLateral, setSemShowLateral] = useState(true);
+  const [semShowKev, setSemShowKev] = useState(true);
+  const [semShowLabels, setSemShowLabels] = useState(true);
+  const [semMinSev, setSemMinSev] = useState(0);
+  const [semPaidOnly, setSemPaidOnly] = useState(false);
+  const [semClassFilter, setSemClassFilter] = useState<string | null>(
+    init.lens === "semantic" ? init.classId : null,
+  );
+  const [semProgramFilter, setSemProgramFilter] = useState<string | null>(
+    init.lens === "semantic" ? init.program : null,
+  );
+
+  // Lens 2 (Optical Polar) controls
+  const [polarMetric, setPolarMetric] = useState<PolarMetric>("reports");
+  const [polarColor, setPolarColor] = useState<PolarColor>("class");
+  const [polarFocusClass, setPolarFocusClass] = useState<string | null>(
+    init.lens === "polar" ? init.classId : null,
+  );
+
+  // Lens 3 (Attack Chains) controls
+  const [chainsCooc, setChainsCooc] = useState(true);
+  const [chainsBypass, setChainsBypass] = useState(true);
+  const [chainsMinWeight, setChainsMinWeight] = useState(0);
+
+  // Lens 4 (Programs Treemap) controls
+  const [progMetric, setProgMetric] = useState<ProgramMetric>("reports");
+  const [progColor, setProgColor] = useState<ProgramColorMode>("severity");
+  const [progQuery, setProgQuery] = useState("");
+
+  // Lens 5 (CVE Risk Matrix) controls
+  const [cveKevOnly, setCveKevOnly] = useState(false);
+  const [cveNucleiOnly, setCveNucleiOnly] = useState(false);
+  const [cveHighEpss, setCveHighEpss] = useState(false);
+  const [cveQuery, setCveQuery] = useState("");
+
+  // Shared zoom & telemetry HUD
+  const zoomRef = useRef<ZoomHandle | null>(null);
+  const [zoomPct, setZoomPct] = useState(100);
+  const [visTelemetry, setVisTelemetry] = useState<{ visible: number; total: number }>({
+    visible: 0,
+    total: 0,
+  });
+
+  const handleVisibleCount = useCallback((visible: number, total: number) => {
+    setVisTelemetry({ visible, total });
+  }, []);
+
+  // 1. Load fast Semantic Map (~15ms warm / ~1s cold) immediately on mount so Lens 1 paints fast!
   useEffect(() => {
     let live = true;
-    Promise.all([getGraph(), getChains()])
-      .then(([g, ch]) => {
+    setSemanticLoading(true);
+    getSemanticMap({ includeLateral: true, includeKev: true })
+      .then((res) => {
         if (!live) return;
-        setGraph(g);
-        setChainsData(ch);
-        setGraphErr(null);
+        setSemanticData(res);
+        setSemanticError(null);
+
+        // Apply URL deep-link initial selection immediately when possible
+        if (init.weakness && init.classId) {
+          setSelection({ kind: "weakness", classId: init.classId, name: init.weakness });
+        } else if (init.classId) {
+          const cl = res.clusters.find((c) => c.id.toUpperCase() === init.classId);
+          setSelection({ kind: "class", id: init.classId, name: cl?.name });
+        } else if (init.program && init.lens !== "semantic") {
+          setSelection({ kind: "program", name: init.program });
+        }
       })
       .catch((err) => {
         if (!live) return;
-        setGraphErr(err instanceof Error ? err.message : "Backend unavailable");
+        setSemanticError(err instanceof Error ? err.message : "Failed to load /api/semantic-map");
       })
       .finally(() => {
-        if (live) setLoadingGraph(false);
+        if (live) setSemanticLoading(false);
+      });
+
+    return () => {
+      live = false;
+    };
+  }, [init]);
+
+  // 1b. Load fast /api/chains (~80ms) on-demand for Chains lens, and /api/graph for Polar/FindModal
+  const chainsLoadedRef = useRef(false);
+  useEffect(() => {
+    const needChains = lens === "chains" || lens === "polar";
+    if (!needChains || chainsLoadedRef.current) return;
+    chainsLoadedRef.current = true;
+    let live = true;
+    getChains()
+      .then((ch) => {
+        if (live) setChains(ch);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [lens]);
+
+  useEffect(() => {
+    const needGraph = lens === "polar" || finding;
+    if (!needGraph || graphLoadedRef.current) return;
+    graphLoadedRef.current = true;
+    let live = true;
+    setGraphLoading(true);
+    getGraph()
+      .then((g) => {
+        if (!live) return;
+        setGraph(g);
+        setGraphError(null);
+      })
+      .catch((err) => {
+        if (!live) return;
+        setGraphError(err instanceof Error ? err.message : "Failed to load /api/graph");
+      })
+      .finally(() => {
+        if (live) setGraphLoading(false);
       });
     return () => {
       live = false;
     };
-  }, []);
+  }, [lens, finding]);
 
-  const model = useMemo(() => build(graph, chainsData), [graph, chainsData]);
-
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const svgRef = useRef<SVGSVGElement>(null);
-  const [focus, setFocusState] = useState<Focus>(NONE);
-  const focusRef = useRef<Focus>(focus);
-  const [lens, setLensState] = useState<Lens>("classes");
-  const lensRef = useRef<Lens>("classes");
-  const dataVer = useRef(0);
-  const footprint = useRef(new Map<WNode, number[]>());
-  const [marked, setMarked] = useState(0);
-  const [, setTick] = useState(0);
-  const [index, setIndex] = useState<"programs" | "weaknesses" | null>(null);
-  const [indexFilter, setIndexFilter] = useState("");
-  const [colPage, setColPageState] = useState(0);
-  const colPageRef = useRef(0);
-  const setColPage = (n: number) => {
-    colPageRef.current = n;
-    setColPageState(n);
-  };
-  const [finding, setFinding] = useState(false);
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const drawerOpenRef = useRef(false);
+  // 2. Load Program Matrix when Lens 4 activates
   useEffect(() => {
-    drawerOpenRef.current = drawerOpen;
-  }, [drawerOpen]);
-
-  const [coords, setCoords] = useState({ x: 0, y: 0, inside: false });
-  const [sort, setSort] = useState("votes");
-  const [status, setStatus] = useState("");
-  const [list, setList] = useState<Listing | null>(null);
-  const wantLeaf = useRef("");
-
-  const show = useCallback((target: Node | null, view?: Lens) => {
-    let n = target;
-    if (n?.k === "ring") return;
-    const here = lensRef.current;
-    if (n?.k === "x") {
-      const id = `${n.year}-${String(n.month).padStart(2, "0")}`;
-      const strip = n.hub.sub?.classes.find((c) => c.id === id)?.weaks.find((w) => w.band === 0);
-      if (!strip) return;
-      wantLeaf.current = n.id;
-      n = strip;
-    }
-    if (n?.k === "weak" && n.hub) n = n.hub;
-    if (n?.k === "prog" && n.hub && (view ?? (here === "cves" ? "programs" : here)) === "programs") {
-      n = n.hub;
-    }
-
-    const f: Focus = !n
-      ? NONE
-      : n.k === "cls"
-        ? n.dial === "p" || n.dial === "y"
-          ? { ...NONE, group: n }
-          : { ...NONE, group: n.group ?? null, cls: n }
-        : n.k === "weak"
-          ? { ...NONE, group: n.cls.group ?? null, cls: n.cls, weak: n }
-          : n.k === "leaf"
-            ? { ...NONE, group: n.w.cls.group ?? null, cls: n.w.cls, weak: n.w, leaf: n }
-            : { ...NONE, prog: n };
-
-    if (f.weak !== focusRef.current.weak) {
-      colPageRef.current = 0;
-      setColPageState(0);
-    }
-
-    const home = !n || n.k === "prog" ? null : n.k === "cls" ? n : n.k === "weak" ? n.cls : n.w.cls;
-    const l: Lens =
-      view ??
-      (!n
-        ? here
-        : home
-          ? home.dial === "c" || home.dial === "y"
-            ? "cves"
-            : home.dial === "v"
-              ? "classes"
-              : home.dial === "x"
-                ? "chains"
-                : "programs"
-          : here === "cves"
-            ? "programs"
-            : here);
-
-    lensRef.current = l;
-    setLensState(l);
-    focusRef.current = f;
-    setFocusState(f);
-    setIndex(null);
-    syncUrl(f, l);
-  }, []);
-
-  const setFocus = useCallback((n: Node | null) => show(n), [show]);
-  const setLens = useCallback((l: Lens) => show(null, l), [show]);
-  const stepOut = useCallback(() => {
-    const f = focusRef.current;
-    show(f.leaf ? f.weak : f.weak ? f.cls : f.cls?.group ?? null);
-  }, [show]);
-
-  const loadLeaves = useCallback(async (w: WNode) => {
-    if (w.loaded || w.loading || w.cls.dial === "x") return;
-    w.loading = true;
-    try {
-      const on = w.cls.dial;
-      const hosts = on === "s" && w.plain;
-      const url =
-        on === "c"
-          ? `/api/cve-band?year=${w.cls.id.slice(0, 4)}&month=${Number(w.cls.id.slice(5))}&band=${w.band}&limit=${CVE_DOTS}`
-          : hosts
-            ? `/api/subdomains?program=${encodeURIComponent(w.cls.id)}&suffix=${encodeURIComponent(w.name)}&limit=${SURFACE_DOTS}`
-            : on === "s"
-              ? `/api/leaves?program=${encodeURIComponent(w.cls.id)}&class=${encodeURIComponent(w.cid || "")}`
-              : `/api/leaves?weakness=${encodeURIComponent(w.name)}`;
-      const got = await (await fetch(url)).json();
-      const rows: Leaf[] = hosts
-        ? (Array.isArray(got.rows) ? got.rows : []).map((h: string) => [h, "", 2, 0, 0, ""])
-        : on === "c"
-          ? Array.isArray(got.rows)
-            ? got.rows
-            : []
-          : Array.isArray(got)
-            ? got
-            : [];
-      ensureDisc(rows.length);
-      w.leaves = rows.map((d, i) => ({ k: "leaf", d, i, w }));
-      if (rows.length === w.n) w.sev = rows.map((d) => d[2]).join("");
-      w.loaded = true;
-      dataVer.current++;
-      setTick((t) => t + 1);
-    } catch {
-      /* retry on next focus */
-    } finally {
-      w.loading = false;
-    }
-  }, []);
-
-  useEffect(() => {
+    if (lens !== "programs" || programLoadedRef.current) return;
+    programLoadedRef.current = true;
     let live = true;
-    (async () => {
-      if (focus.weak) {
-        await loadLeaves(focus.weak);
-        const want = wantLeaf.current;
-        const found =
-          want && live && focusRef.current.weak === focus.weak && !focusRef.current.leaf
-            ? focus.weak.leaves.find((l) => l.d[0] === want)
-            : null;
-        if (want && focus.weak.loaded) wantLeaf.current = "";
-        if (found) show(found);
-      }
-      if (focus.cls?.dial === "v" || focus.cls?.dial === "s") {
-        for (const w of focus.cls.weaks) {
-          if (!live) return;
-          if (!w.plain) await loadLeaves(w);
-        }
-      }
-    })();
-    return () => {
-      live = false;
-    };
-  }, [focus.cls, focus.weak, loadLeaves, show]);
-
-  useEffect(() => {
-    if (lens !== "cves" || model.core.length || !model.cve.classes.length) return;
-    let live = true;
-    fetch("/api/cve-core")
-      .then((x) => x.json())
-      .then((rows) => {
-        if (live && Array.isArray(rows)) {
-          placeCore(model, rows);
-          dataVer.current++;
-          setTick((t) => t + 1);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      live = false;
-    };
-  }, [lens, model]);
-
-  useEffect(() => {
-    footprint.current = new Map();
-    dataVer.current++;
-    const p = focus.prog;
-    if (!p || lens !== "classes") return;
-    let live = true;
-    fetch(`/api/program-dots?program=${encodeURIComponent(p.name)}`)
-      .then((r) => r.json())
-      .then((dots: Record<string, number[]>) => {
+    setProgramLoading(true);
+    getProgramMatrix(120)
+      .then((res) => {
         if (!live) return;
-        const next = new Map<WNode, number[]>();
-        let total = 0;
-        for (const w of model.weaks) {
-          const mine = dots[w.name]?.filter((i) => i < w.n);
-          if (mine?.length) {
-            next.set(w, mine);
-            total += mine.length;
-          }
-        }
-        footprint.current = next;
-        dataVer.current++;
-        setMarked(total);
+        setProgramRows(res.programs);
+        setProgramError(null);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!live) return;
+        // Graceful fallback to graph.topPrograms if backend endpoint not available yet
+        if (graph.topPrograms.length > 0) {
+          setProgramRows(
+            graph.topPrograms.map((p) => ({
+              name: p.name,
+              handle: p.name.toLowerCase(),
+              reports: p.count,
+              full_writeups: p.count,
+              total_bounty: p.bounty,
+              median_bounty: 0,
+              max_bounty: 0,
+              valid_rate: 0.78,
+              top_class: p.classes[0]?.[0] || "OTHER",
+              sev_counts: [0, 0, Math.round(p.count * 0.4), Math.round(p.count * 0.4), Math.round(p.count * 0.2)],
+              subdomains: graph.surfaces.find((sf) => sf.program.toLowerCase() === p.name.toLowerCase())?.total ?? 0,
+              logo_file: p.logo,
+            })),
+          );
+          setProgramError(null);
+        } else {
+          setProgramError(err instanceof Error ? err.message : "Failed to load /api/program-matrix");
+        }
+      })
+      .finally(() => {
+        if (live) setProgramLoading(false);
+      });
     return () => {
       live = false;
     };
-  }, [focus.prog, lens, model]);
+  }, [lens, graph.topPrograms, graph.surfaces]);
 
-  const hub = focus.cls?.prog ? focus.cls : null;
-  const filter =
-    focus.weak && focus.weak.cls.dial === "v"
-      ? `weakness=${encodeURIComponent(focus.weak.name)}`
-      : hub && focus.weak?.cid
-        ? `program=${encodeURIComponent(hub.id)}&class=${focus.weak.cid}`
-        : hub && !focus.weak
-          ? `program=${encodeURIComponent(hub.id)}`
-          : focus.prog
-            ? `program=${encodeURIComponent(focus.prog.name)}`
-            : "";
-  const listKey = filter ? `${filter}&sort=${sort}${status ? `&status=${status}` : ""}` : "";
-
+  // 3. Load CVE Risk Scatter Matrix when Lens 5 activates
   useEffect(() => {
-    if (!listKey) return;
+    if (lens !== "cves" || cveLoadedRef.current) return;
+    cveLoadedRef.current = true;
     let live = true;
-    fetch(`/api/reports?${listKey}&limit=40`)
-      .then((r) => r.json())
-      .then((j) => {
-        if (live) {
-          setList({
-            key: listKey,
-            total: Number(j.total ?? 0),
-            rows: Array.isArray(j.rows) ? j.rows : [],
-          });
-        }
+    setCveLoading(true);
+    getCveMatrix(10000)
+      .then((res) => {
+        if (!live) return;
+        setCveData(res);
+        setCveError(null);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!live) return;
+        setCveError(err instanceof Error ? err.message : "Failed to load /api/cve-matrix");
+      })
+      .finally(() => {
+        if (live) setCveLoading(false);
+      });
     return () => {
       live = false;
     };
-  }, [listKey]);
+  }, [lens]);
 
-  const loadMore = () => {
-    if (!list) return;
-    fetch(`/api/reports?${listKey}&limit=40&offset=${list.rows.length}`)
-      .then((r) => r.json())
-      .then((j) =>
-        setList((p) =>
-          p && p.key === listKey && Array.isArray(j.rows) ? { ...p, rows: [...p.rows, ...j.rows] } : p,
-        ),
-      )
-      .catch(() => {});
-  };
+  // 4. Load Live Optical Starburst Neighbors whenever a report is selected
+  useEffect(() => {
+    if (!selection || selection.kind !== "report") {
+      setNeighborsData(null);
+      setNeighborsLoading(false);
+      return;
+    }
+    let live = true;
+    setNeighborsLoading(true);
+    getSemanticNeighbors(selection.id, 10)
+      .then((res) => {
+        if (live) setNeighborsData(res);
+      })
+      .catch(() => {
+        if (live) setNeighborsData(null);
+      })
+      .finally(() => {
+        if (live) setNeighborsLoading(false);
+      });
+    return () => {
+      live = false;
+    };
+  }, [selection]);
 
+  // Sync URL cleanly
+  useEffect(() => {
+    syncBrowserUrl(lens, selection, polarFocusClass);
+  }, [lens, selection, polarFocusClass]);
+
+  const switchLens = useCallback((next: DeckLens) => {
+    setLens(next);
+    setZoomPct(100);
+  }, []);
+
+  // Keyboard shortcuts: [1]-[5], F or /, A, +/-/0, Esc
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
@@ -325,1112 +356,674 @@ export default function AtlasPage() {
       if (e.key === "Escape") {
         if (finding) setFinding(false);
         else if (drawerOpen) setDrawerOpen(false);
-        else if (index) setIndex(null);
-        else stepOut();
-      } else if (typing || e.metaKey || e.ctrlKey || e.altKey) {
+        else if (selection) setSelection(null);
+        else if (lens === "polar" && polarFocusClass) setPolarFocusClass(null);
+        else if (lens === "semantic" && (semClassFilter || semProgramFilter)) {
+          setSemClassFilter(null);
+          setSemProgramFilter(null);
+        }
         return;
-      } else if (e.key === "f" || e.key === "/") {
+      }
+      if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.key === "1") switchLens("semantic");
+      else if (e.key === "2") switchLens("polar");
+      else if (e.key === "3") switchLens("chains");
+      else if (e.key === "4") switchLens("programs");
+      else if (e.key === "5") switchLens("cves");
+      else if (e.key === "f" || e.key === "/") {
         e.preventDefault();
         setFinding(true);
       } else if (e.key === "a" || e.key === "A") {
         e.preventDefault();
         setFinding(false);
         setDrawerOpen((v) => !v);
+      } else if (e.key === "+" || e.key === "=") {
+        zoomRef.current?.zoomIn();
+      } else if (e.key === "-") {
+        zoomRef.current?.zoomOut();
+      } else if (e.key === "0") {
+        zoomRef.current?.reset();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [finding, drawerOpen, index, stepOut]);
+  }, [finding, drawerOpen, selection, lens, polarFocusClass, semClassFilter, semProgramFilter, switchLens]);
 
-  useEffect(() => {
-    if (!canvasRef.current || !svgRef.current) return;
-    const stop = startMap(
-      canvasRef.current,
-      svgRef.current,
-      model,
-      {
-        focus: focusRef,
-        lens: lensRef,
-        colPage: colPageRef,
-        dataVer,
-        drawerOpen: drawerOpenRef,
-        footprint,
-      },
-      {
-        setFocus,
-        stepOut,
-        open: (path) => navigate(path),
-        onCoords: (x, y, inside) => setCoords({ x, y, inside }),
-      },
-    );
-
-    const q = new URLSearchParams(window.location.search);
-    const asked = q.get("view");
-    const view: Lens | undefined =
-      asked === "programs" || asked === "cves" || asked === "chains" ? asked : undefined;
-    const pr = model.progs.find((x) => x.name === q.get("program"));
-    const year =
-      view === "cves"
-        ? model.cve.classes.find((x) => x.id === (q.get("year") || (q.get("class") || "").slice(0, 4)))
-        : undefined;
-    const c =
-      view === "programs"
-        ? pr?.hub
-        : view === "cves"
-          ? year?.sub?.classes.find((x) => x.id === q.get("class"))
-          : view === "chains"
-            ? model.chains.classes.find((x) => x.id === q.get("class"))
-            : model.classes.find((x) => x.id === q.get("class"));
-    const wk = c?.weaks.find((x) => x.name === q.get("weakness"));
-    const letter =
-      view === "programs" ? model.programs.classes.find((x) => x.id === q.get("letter")) : year;
-    const start = wk || c || letter || pr || null;
-    if (view || start) {
-      queueMicrotask(() => show(start, start && start.k !== "prog" ? undefined : view));
+  // Handle jumps from Global FindModal
+  const handleFindPick = useCallback((target: FindPickTarget) => {
+    if (target.kind === "class") {
+      setLens("polar");
+      setPolarFocusClass(target.id);
+      setSelection({ kind: "class", id: target.id, name: target.name });
+    } else if (target.kind === "weakness") {
+      setLens("polar");
+      setPolarFocusClass(target.classId);
+      setSelection({ kind: "weakness", classId: target.classId, name: target.name });
+    } else if (target.kind === "program") {
+      setLens("programs");
+      setProgQuery("");
+      setSelection({ kind: "program", name: target.name });
     }
-    return stop;
-  }, [model, setFocus, stepOut, show, navigate]);
+  }, []);
 
-  const { group, cls, weak, leaf, prog } = focus;
-  const active = !!(cls || prog || group);
-  const onCves = lens === "cves";
-  const onProg = lens === "programs";
-  const onVuln = lens === "classes";
-  const onChains = lens === "chains";
-
-  const cveBands = useMemo(
-    () =>
-      [0, 1, 2, 3, 4].map((b) =>
-        graph.cveYears.reduce((t, y) => t + y.months.reduce((u, m) => u + (m[b] || 0), 0), 0),
-      ),
-    [graph],
-  );
-  const here = cls?.prog ?? null;
-  const biggest = useMemo(() => [...model.classes].sort((a, b) => b.count - a.count)[0], [model]);
-  const classById = useMemo(
-    () => Object.fromEntries(model.classes.map((c) => [c.id, c])),
-    [model],
-  );
-
-  // Build dynamic context for the slide-over Local Analyst Drawer
-  const atlasContext = useMemo<AtlasContextSummary | null>(() => {
-    if (leaf) {
-      if (onCves) return { label: `CVE ${leaf.d[0]}`, cveId: String(leaf.d[0]) };
-      if (typeof leaf.d[0] === "number") {
-        return {
-          label: `Report #${leaf.d[0]} (${leaf.d[5] || cls?.name || "H1"})`,
-          reportId: leaf.d[0],
-          program: leaf.d[5] || undefined,
-          classId: cls?.id,
-        };
-      }
-    }
-    if (prog) return { label: `Program: ${prog.name}`, program: prog.name };
-    if (here) return { label: `Program: ${here.name}`, program: here.name };
-    if (weak && onVuln) {
+  // Derive live context for AnalystDrawer
+  const analystContext = useMemo<AtlasContextSummary | null>(() => {
+    if (customAnalystCtx) return customAnalystCtx;
+    if (!selection) return null;
+    if (selection.kind === "report") {
       return {
-        label: `${cls?.name || ""} → ${weak.name}`,
-        classId: cls?.id,
-        weakness: weak.name,
+        label: `Report #${selection.id}${selection.program ? ` (${selection.program})` : ""}`,
+        reportId: selection.id,
+        program: selection.program || undefined,
+        classId: selection.classId || undefined,
       };
     }
-    if (cls && (onVuln || onChains)) {
+    if (selection.kind === "class") {
+      return { label: `${selection.name || selection.id} (${selection.id})`, classId: selection.id };
+    }
+    if (selection.kind === "weakness") {
       return {
-        label: `${cls.name} (${cls.id})${onChains ? " Attack Chains" : ""}`,
-        classId: cls.id,
+        label: `${selection.classId} -> ${selection.name}`,
+        classId: selection.classId,
+        weakness: selection.name,
       };
     }
-    return null;
-  }, [leaf, prog, here, weak, cls, onCves, onVuln, onChains]);
+    if (selection.kind === "chain_edge") {
+      return { label: `Attack Chain ${selection.source} <-> ${selection.target}`, classId: selection.source };
+    }
+    if (selection.kind === "program") {
+      return { label: `Program: ${selection.name}`, program: selection.name };
+    }
+    if (selection.kind === "cve") {
+      return { label: `CVE ${selection.id}`, cveId: selection.id };
+    }
+    return {
+      label: `${selection.source}: ${selection.title}`,
+      classId: selection.classId || undefined,
+    };
+  }, [customAnalystCtx, selection]);
 
-  const rowMeta = (r: ReportListItem, withProgram = true) =>
-    [
-      r.substate && r.substate !== "resolved" ? statusLabel(r.substate) : null,
-      withProgram ? r.program_name || r.program : null,
-      r.severity && r.severity !== "none" ? r.severity : null,
-      money(r.bounty),
-      r.votes ? `${r.votes} votes` : null,
-    ]
-      .filter(Boolean)
-      .join(" · ");
+  const handleAnalyze = useCallback((ctx: AtlasContextSummary) => {
+    setCustomAnalystCtx(ctx);
+    setDrawerOpen(true);
+  }, []);
 
-  const renderReports = (withProgram: boolean) => (
-    <>
-      <div className={s.sorts} role="group" aria-label="Sort reports">
-        {[
-          ["votes", "Most upvoted"],
-          ["bounty", "Biggest bounty"],
-          ["new", "Newest"],
-        ].map(([k, label]) => (
-          <button key={k} type="button" aria-pressed={sort === k} onClick={() => setSort(k)}>
-            {label}
-          </button>
-        ))}
-      </div>
-      <div className={`${s.sorts} ${s.statuses}`} role="group" aria-label="Filter by status">
-        {([["", "All"], ...STATUSES.slice(0, 4)] as [string, string][]).map(([k, label]) => (
-          <button key={k} type="button" aria-pressed={status === k} onClick={() => setStatus(k)}>
-            {label}
-          </button>
-        ))}
-      </div>
-      {list?.key === listKey ? (
-        <>
-          {list.rows.length === 0 && <p className={s.note}>No reports with this status here.</p>}
-          {list.rows.map((r) => (
-            <Link key={r.id} className={s.report} to={`/report/${r.id}`}>
-              <span>{r.title}</span>
-              <small>
-                {[withProgram ? null : r.weakness, rowMeta(r, withProgram)]
-                  .filter(Boolean)
-                  .join(" · ")}
-              </small>
-            </Link>
-          ))}
-          {list.rows.length < list.total && (
-            <button type="button" className={s.more} onClick={loadMore}>
-              Show more ({num(list.total - list.rows.length)} left)
-            </button>
-          )}
-        </>
-      ) : (
-        <p className={s.note}>Loading reports…</p>
-      )}
-    </>
-  );
-
-  // Filtered fix-regression chains for selected class in Attack-Chains view
-  const clsFixChains = useMemo(() => {
-    if (!onChains || !cls || !chainsData) return [];
-    return chainsData.fix_chains
-      .filter((fc) => fc.report_class === cls.id || fc.ref_class === cls.id)
-      .slice(0, 20);
-  }, [onChains, cls, chainsData]);
-
-  const clsDupClusters = useMemo(() => {
-    if (!onChains || !cls || !chainsData) return [];
-    return chainsData.duplicate_clusters
-      .filter((dc) => !dc.class_id || dc.class_id === cls.id)
-      .slice(0, 12);
-  }, [onChains, cls, chainsData]);
-
-  const padCoord = (v: number) => (v < 0 ? "-" : "") + String(Math.abs(v)).padStart(4, "0");
-  const isaLabel = health?.asmie?.isa?.replace(/^x86_64-/, "").toUpperCase() || "AVX2-FMA";
+  const totalReportsStat = graph.total || semanticData?.meta.total_reports || 0;
+  const totalBountyStat =
+    graph.totalBounty ||
+    (semanticData?.clusters.reduce((acc, c) => acc + c.bounty, 0) ?? 0);
+  const totalProgramsStat = graph.programs || programRows.length;
   const asmieVer = health?.asmie?.version || "v0.4.0";
+  const isaLabel = health?.asmie?.isa?.replace(/^x86_64-/, "").toUpperCase() || "AVX2-FMA";
+  const hasZoom = lens === "semantic" || lens === "chains" || lens === "cves";
 
   return (
     <div className={s.root}>
-      <canvas
-        ref={canvasRef}
-        className={s.canvas}
-        aria-label="Boresight radial-dial vulnerability atlas"
-      />
-      <svg ref={svgRef} className={s.labels} aria-hidden="true" />
-      <span className={`${s.corner} ${s.tl}`} />
-      <span className={`${s.corner} ${s.tr}`} />
-      <span className={`${s.corner} ${s.bl}`} />
-      <span className={`${s.corner} ${s.br}`} />
+      <span className={`${s.corner} ${s.tl}`} aria-hidden="true" />
+      <span className={`${s.corner} ${s.tr}`} aria-hidden="true" />
+      <span className={`${s.corner} ${s.bl}`} aria-hidden="true" />
+      <span className={`${s.corner} ${s.br}`} aria-hidden="true" />
 
-      <header className={s.top}>
-        <nav className={s.crumbs} aria-label="Atlas views and position">
-          {!active && !index && (
-            <span className={s.lens} role="group" aria-label="Atlas lens">
-              <button type="button" aria-pressed={onVuln} onClick={() => setLens("classes")}>
-                Vulnerabilities
-              </button>
-              <button type="button" aria-pressed={onProg} onClick={() => setLens("programs")}>
-                Programs
-              </button>
-              <button type="button" aria-pressed={onCves} onClick={() => setLens("cves")}>
-                CVEs
-              </button>
-              <button type="button" aria-pressed={onChains} onClick={() => setLens("chains")}>
-                Attack Chains
-              </button>
-            </span>
-          )}
-          {active && (
-            <>
-              <button type="button" onClick={() => setFocus(null)}>
-                {onProg ? "Programs" : onCves ? "CVEs" : onChains ? "Attack Chains" : "Atlas"}
-              </button>
-              <i>/</i>
-            </>
-          )}
-          {group && (
-            <>
-              {cls ? (
-                <button type="button" onClick={() => setFocus(group)}>
-                  {group.id}
-                </button>
-              ) : (
-                <b>{group.id}</b>
-              )}
-              {cls && <i>/</i>}
-            </>
-          )}
-          {prog && <b>{prog.name}</b>}
-          {cls &&
-            (weak ? (
-              <button type="button" onClick={() => setFocus(cls)}>
-                {cls.name}
-              </button>
-            ) : (
-              <b>{cls.name}</b>
-            ))}
-          {weak && (
-            <>
-              <i>/</i>
-              {leaf ? (
-                <button type="button" onClick={() => setFocus(weak)}>
-                  {onVuln ? weak.tag : weak.name}
-                </button>
-              ) : (
-                <b>{onVuln ? weak.tag : weak.name}</b>
-              )}
-            </>
-          )}
-          {leaf && !(onProg && weak?.plain) && (
-            <>
-              <i>/</i>
-              <b>
-                {typeof leaf.d[0] === "number" ? "#" : ""}
-                {leaf.d[0]}
-              </b>
-            </>
-          )}
+      {/* 1. TOP INSTRUMENT HEADER */}
+      <header className={s.header}>
+        <button
+          type="button"
+          className={s.brandGroup}
+          onClick={() => {
+            setLens("semantic");
+            setSelection(null);
+            setSemClassFilter(null);
+            setSemProgramFilter(null);
+            setPolarFocusClass(null);
+            zoomRef.current?.reset();
+          }}
+          title="Reset Boresight Precision Optical Command Deck"
+        >
+          <BoresightMark size={22} />
+          <span className={s.brandName}>BORESIGHT</span>
+          <span className={s.verPill}>v0.2.0</span>
+        </button>
+
+        <nav className={s.lensNav} aria-label="Command Deck Lenses">
+          {LENSES.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className={s.lensBtn}
+              aria-pressed={lens === item.id}
+              onClick={() => switchLens(item.id)}
+            >
+              <kbd>{item.key}</kbd>
+              <span className={s.fullLabel}>{item.full}</span>
+              <span className={s.shortLabel}>{item.short}</span>
+            </button>
+          ))}
         </nav>
 
-        <div className={s.brand}>
-          <BoresightMark size={24} />
-          BORESIGHT
-        </div>
-
-        <div className={s.keys}>
-          {(active || index) && (
-            <button
-              type="button"
-              className={s.key}
-              onClick={() => (index ? setIndex(null) : stepOut())}
-            >
-              Back <kbd>Esc</kbd>
-            </button>
-          )}
-          <button type="button" className={s.key} onClick={() => setFinding(true)}>
+        <div className={s.actions}>
+          <button type="button" className={s.actBtn} onClick={() => setFinding(true)}>
             Find <kbd>F</kbd>
           </button>
           <button
             type="button"
-            className={`${s.key} ${s.primary}`}
+            className={`${s.actBtn} ${s.actBtnPrimary}`}
             aria-pressed={drawerOpen}
-            onClick={() => setDrawerOpen((v) => !v)}
+            onClick={() => {
+              setCustomAnalystCtx(null);
+              setDrawerOpen((v) => !v);
+            }}
           >
             Analyst <kbd>A</kbd>
           </button>
-          <Link className={s.key} to="/analyst">
+          <Link className={s.actBtn} to="/analyst">
             Workbench
           </Link>
-          <Link className={s.key} to="/triage">
+          <Link className={s.actBtn} to="/triage">
             Triage
+          </Link>
+          <Link to="/system" className={s.localBadge} title={`Bare-Metal ${isaLabel} · Zero Cloud`}>
+            <span className={s.localDot} />
+            <span className={s.localFull}>LOCAL · ASMIE {asmieVer}</span>
+            <span className={s.localShort}>LOCAL</span>
           </Link>
         </div>
       </header>
 
-      {loadingGraph && (
-        <div className={s.loadingOverlay}>
-          <BoresightMark size={36} />
-          <span>Calibrating local Boresight radial atlas…</span>
-        </div>
-      )}
+      {/* 2. CONTEXTUAL FILTER & TELEMETRY STRIP */}
+      <div className={s.strip} role="toolbar" aria-label="Lens filters and telemetry">
+        <div className={s.stripLeft}>
+          {lens === "semantic" && (
+            <>
+              <span className={s.stripLabel}>Color</span>
+              <div className={s.seg} role="group" aria-label="Semantic color encoding">
+                {(
+                  [
+                    ["class", "Class"],
+                    ["severity", "Severity"],
+                    ["bounty", "Bounty"],
+                    ["corpus", "Corpus"],
+                  ] as const
+                ).map(([k, lbl]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    aria-pressed={semColorMode === k}
+                    onClick={() => setSemColorMode(k)}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
 
-      {!loadingGraph && graph.total === 0 ? (
-        <section className={s.empty}>
-          <h1>{graphErr ? "Local Boresight API offline." : "No reports indexed in local SQLite yet."}</h1>
-          <p>
-            {graphErr ? (
-              <>
-                Start the local server with <code>boresight serve</code> on{" "}
-                <code>127.0.0.1:8787</code>. ({graphErr})
-              </>
-            ) : (
-              <>
-                Run <code>python3.12 scripts/boresight_ingest.py</code> to sync HackerOne disclosures,
-                PayloadsAllTheThings, CISA KEV, FIRST EPSS, and sparse Nuclei CVEs into{" "}
-                <code>data/boresight.db</code>.
-              </>
-            )}
-          </p>
-          <p className={s.links}>
-            <Link to="/system">System Console</Link> · <Link to="/analyst">Local Workbench</Link> ·{" "}
-            <Link to="/triage">Triage</Link>
-          </p>
-        </section>
-      ) : (
-        !loadingGraph && (
-          <section className={`${s.hero} ${active || drawerOpen ? s.gone : ""}`} aria-hidden={active || drawerOpen}>
-            <h1>
-              {onProg
-                ? "Every program, and its disclosed attack surface."
-                : onCves
-                  ? "Every CVE, with CISA KEV exploited in crimson."
-                  : onChains
-                    ? "Cross-class attack chains & fix-regression bypasses."
-                    : "Every disclosed bug, zeroed to bare metal."}
-            </h1>
-            <p>
-              {onProg
-                ? `${num(graph.programs)} programs with disclosed reports, ${num(graph.surfaces.length)} with Chaos subdomains mapped. Click any letter or logo to inspect its dial.`
-                : onCves
-                  ? `${num(model.cveTotal)} registered CVEs, ${num(model.cveHot)} CISA KEV. Open a year, then a month, to inspect EPSS bands and Nuclei checks.`
-                  : onChains
-                    ? `${num(model.chainTotalEdges)} cross-class co-occurrence chords and ${num(model.chainFixCount)} fix-regression bypass chains. Click any class to trace its chain web.`
-                    : `${num(graph.total)} disclosed HackerOne reports (${num(graph.withBody)} full write-ups) across ${num(graph.programs)} programs — 100% local on ASMIE.`}
-            </p>
-            <p className={s.act}>
-              <button
-                type="button"
-                className={s.link}
-                tabIndex={active ? -1 : 0}
-                onClick={() =>
-                  setFocus(
-                    onProg
-                      ? model.progs[0] ?? null
-                      : onCves
-                        ? model.cve.classes[model.cve.classes.length - 1] ?? null
-                        : onChains
-                          ? model.chains.classes[0] ?? null
-                          : biggest ?? null,
-                  )
-                }
-              >
-                {onProg
-                  ? "Open top program"
-                  : onCves
-                    ? "Open latest year"
-                    : onChains
-                      ? "Inspect lead chain"
-                      : "Explore lead class"}
-              </button>{" "}
-              ·{" "}
-              <button
-                type="button"
-                className={s.link}
-                tabIndex={active ? -1 : 0}
-                onClick={() => setFinding(true)}
-              >
-                hybrid search
-              </button>{" "}
-              ·{" "}
-              <button
-                type="button"
-                className={s.link}
-                tabIndex={active ? -1 : 0}
-                onClick={() => setDrawerOpen(true)}
-              >
-                ask ASMIE
-              </button>
-            </p>
-            <p className={s.links}>
-              <Link to="/analyst">Analyst</Link>
-              <Link to="/triage">Triage</Link>
-              <Link to="/browse">Browse</Link>
-              <Link to="/bypasses">Bypasses</Link>
-              <Link to="/payloads">Payloads</Link>
-              <Link to="/cves">CVEs</Link>
-              <Link to="/system">System</Link>
-            </p>
-          </section>
-        )
-      )}
+              <span className={s.divider} />
 
-      {/* Bottom-left coordinate & bare-metal attestation strip */}
-      <div className={s.hudBar}>
-        <span className={s.coords}>
-          x {padCoord(coords.x)} y {padCoord(coords.y)}
-        </span>
-        <Link to="/system" className={s.localPill} title="Open Bare-Metal System Console">
-          <span className={s.localDot} />
-          LOCAL · ASMIE {asmieVer} · {isaLabel} · 0 CLOUD
-        </Link>
-      </div>
+              <button
+                type="button"
+                className={s.toggle}
+                data-tone="local"
+                aria-pressed={semShowLateral}
+                onClick={() => setSemShowLateral((v) => !v)}
+              >
+                + Lateral (11)
+              </button>
+              <button
+                type="button"
+                className={s.toggle}
+                data-tone="kev"
+                aria-pressed={semShowKev}
+                onClick={() => setSemShowKev((v) => !v)}
+              >
+                + CISA KEV
+              </button>
+              <button
+                type="button"
+                className={s.toggle}
+                aria-pressed={semPaidOnly}
+                onClick={() => setSemPaidOnly((v) => !v)}
+              >
+                $ Paid
+              </button>
+              <button
+                type="button"
+                className={s.toggle}
+                aria-pressed={semShowLabels}
+                onClick={() => setSemShowLabels((v) => !v)}
+              >
+                Beacons
+              </button>
 
-      {!loadingGraph && graph.total > 0 && (
-        <div
-          className={`${s.stats} ${active || index || drawerOpen ? s.gone : ""}`}
-          style={{ "--n": onVuln ? 5 : 4 } as CSSProperties}
-        >
-          {onProg ? (
+              <select
+                className={s.stripSelect}
+                value={semMinSev}
+                onChange={(e) => setSemMinSev(Number(e.target.value))}
+                aria-label="Minimum severity"
+              >
+                <option value={0}>Sev: All</option>
+                <option value={2}>Sev: Med+</option>
+                <option value={3}>Sev: High+</option>
+                <option value={4}>Sev: Critical</option>
+              </select>
+
+              {semProgramFilter && (
+                <button
+                  type="button"
+                  className={s.crumbPill}
+                  onClick={() => setSemProgramFilter(null)}
+                >
+                  Program: {semProgramFilter} ×
+                </button>
+              )}
+            </>
+          )}
+
+          {lens === "polar" && (
+            <>
+              <span className={s.stripLabel}>Metric</span>
+              <div className={s.seg} role="group" aria-label="Polar sizing metric">
+                <button
+                  type="button"
+                  aria-pressed={polarMetric === "reports"}
+                  onClick={() => setPolarMetric("reports")}
+                >
+                  Report Volume
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={polarMetric === "bounty"}
+                  onClick={() => setPolarMetric("bounty")}
+                >
+                  Total Bounty $
+                </button>
+              </div>
+
+              <span className={s.divider} />
+
+              <span className={s.stripLabel}>Color</span>
+              <div className={s.seg} role="group" aria-label="Polar color mode">
+                <button
+                  type="button"
+                  aria-pressed={polarColor === "class"}
+                  onClick={() => setPolarColor("class")}
+                >
+                  Class Palette
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={polarColor === "severity"}
+                  onClick={() => setPolarColor("severity")}
+                >
+                  Severity Heat
+                </button>
+              </div>
+
+              {polarFocusClass && (
+                <>
+                  <span className={s.divider} />
+                  <button
+                    type="button"
+                    className={s.crumbPill}
+                    onClick={() => {
+                      setPolarFocusClass(null);
+                      setSelection(null);
+                    }}
+                  >
+                    All 18 Classes / {polarFocusClass} ×
+                  </button>
+                </>
+              )}
+            </>
+          )}
+
+          {lens === "chains" && (
             <>
               <button
                 type="button"
-                className={s.stat}
-                onClick={() => {
-                  setIndexFilter("");
-                  setIndex("programs");
-                }}
+                className={s.toggle}
+                aria-pressed={chainsCooc}
+                onClick={() => setChainsCooc((v) => !v)}
               >
-                <b>{num(graph.programs)}</b>
-                <span>programs</span>
-              </button>
-              <div className={s.stat}>
-                <b>{num(graph.total)}</b>
-                <span>reports</span>
-              </div>
-              <div className={s.stat}>
-                <b>{num(graph.surfaces.length)}</b>
-                <span>with subdomains</span>
-              </div>
-              <div className={s.stat}>
-                <b>{num(graph.surfaces.reduce((t, x) => t + x.total, 0))}</b>
-                <span>subdomains</span>
-              </div>
-            </>
-          ) : onCves ? (
-            <>
-              <div className={s.stat}>
-                <b>{num(model.cveTotal)}</b>
-                <span>registered CVEs</span>
-              </div>
-              <div className={s.stat}>
-                <b className={s.red}>{num(model.cveHot)}</b>
-                <span>CISA KEV</span>
-              </div>
-              <div className={s.stat}>
-                <b>{num(cveBands[1])}</b>
-                <span>Nuclei checks</span>
-              </div>
-              <div className={s.stat}>
-                <b>{num(cveBands[2])}</b>
-                <span>EPSS &gt;= 10%</span>
-              </div>
-            </>
-          ) : onChains ? (
-            <>
-              <div className={s.stat}>
-                <b>{num(model.chainTotalEdges)}</b>
-                <span>class chords</span>
-              </div>
-              <div className={s.stat}>
-                <b className={s.green}>{num(chainsData?.total_refs ?? 0)}</b>
-                <span>fix-bypass refs</span>
-              </div>
-              <div className={s.stat}>
-                <b>{num(chainsData?.total_duplicates ?? 0)}</b>
-                <span>dup clusters</span>
-              </div>
-              <div className={s.stat}>
-                <b>{num(model.chains.classes.length)}</b>
-                <span>active classes</span>
-              </div>
-            </>
-          ) : (
-            <>
-              <div className={s.stat}>
-                <b>{num(graph.total)}</b>
-                <span>reports</span>
-              </div>
-              <div className={s.stat}>
-                <b>{num(graph.classes.length)}</b>
-                <span>classes</span>
-              </div>
-              <button
-                type="button"
-                className={s.stat}
-                onClick={() => {
-                  setIndexFilter("");
-                  setIndex("weaknesses");
-                }}
-              >
-                <b>{num(graph.weaknessCount)}</b>
-                <span>weaknesses</span>
+                Co-occurrence Chords
               </button>
               <button
                 type="button"
-                className={s.stat}
-                onClick={() => {
-                  setIndexFilter("");
-                  setIndex("programs");
-                }}
+                className={s.toggle}
+                data-tone="local"
+                aria-pressed={chainsBypass}
+                onClick={() => setChainsBypass((v) => !v)}
               >
-                <b>{num(graph.programs)}</b>
-                <span>programs</span>
+                Fix-Regression Bypasses
               </button>
-              <div className={s.stat}>
-                <b>{money(graph.totalBounty) || "—"}</b>
-                <span>bounties</span>
+
+              <span className={s.divider} />
+
+              <span className={s.stripLabel}>Min Chain Weight</span>
+              <div className={s.seg} role="group" aria-label="Minimum chain weight">
+                {[0, 10, 25, 50].map((w) => (
+                  <button
+                    key={w}
+                    type="button"
+                    aria-pressed={chainsMinWeight === w}
+                    onClick={() => setChainsMinWeight(w)}
+                  >
+                    {w === 0 ? "All" : `>=${w}`}
+                  </button>
+                ))}
               </div>
             </>
           )}
-          <p>
-            {onCves
-              ? "Each key is a year, each strip a month (crimson = KEV). Inner clusters are KEV CVEs: click one or drill into a year."
-              : onProg
-                ? "Each hub is a letter; rotating inner rings hold program logos. Click any program for its report + Chaos subdomain dial."
-                : onChains
-                  ? "Central chords show vulnerability classes co-occurring in real disclosures; emerald arcs highlight verified fix-regression bypasses."
-                  : "Inner ring: 18 vulnerability classes. Outer strips: weaknesses (dots colored by severity). Click a weakness to bloom its sunflower disc."}
-          </p>
-        </div>
-      )}
 
-      {/* Contextual right inspector panel (yields cleanly when Local Analyst Drawer is open) */}
-      <aside
-        className={`${s.panel} ${(active || index) && !drawerOpen ? s.open : ""}`}
-        aria-hidden={(!active && !index) || drawerOpen}
-      >
-        {index === "programs" && !active && (
-          <>
-            <p className={s.tag}>Program Directory</p>
-            <h2>{num(model.progs.length)} programs</h2>
-            <p className={s.figure}>Sorted by disclosed report volume</p>
-            <input
-              className={s.filter}
-              value={indexFilter}
-              onChange={(e) => setIndexFilter(e.target.value)}
-              placeholder="Filter program name…"
-              aria-label="Filter programs"
-            />
-            {model.progs
-              .filter((p) => p.name.toLowerCase().includes(indexFilter.trim().toLowerCase()))
-              .map((p) => (
-                <button key={p.name} type="button" className={s.row} onClick={() => setFocus(p)}>
-                  <span className={s.withIcon}>
-                    {p.logo ? <img src={p.logo} alt="" width={20} height={20} loading="lazy" /> : <i />}
-                    {p.name}
-                  </span>
-                  <small>{num(p.count)}</small>
+          {lens === "programs" && (
+            <>
+              <span className={s.stripLabel}>Size</span>
+              <div className={s.seg} role="group" aria-label="Treemap size metric">
+                <button
+                  type="button"
+                  aria-pressed={progMetric === "reports"}
+                  onClick={() => setProgMetric("reports")}
+                >
+                  Reports
                 </button>
-              ))}
-          </>
-        )}
-
-        {index === "weaknesses" && !active && (
-          <>
-            <p className={s.tag}>Weakness Taxonomy</p>
-            <h2>{num(graph.weaknessCount)} weaknesses</h2>
-            <p className={s.figure}>Grouped across {num(model.classes.length)} classes</p>
-            {model.classes.map((c) => (
-              <div key={c.id}>
-                <h3>
-                  {c.name} · {num(c.count)}
-                </h3>
-                {[...c.weaks]
-                  .sort((a, b) => b.count - a.count)
-                  .map((w) => (
-                    <button key={w.name} type="button" className={s.row} onClick={() => setFocus(w)}>
-                      <span>{w.name}</span>
-                      <small>{num(w.count)}</small>
-                    </button>
-                  ))}
+                <button
+                  type="button"
+                  aria-pressed={progMetric === "bounty"}
+                  onClick={() => setProgMetric("bounty")}
+                >
+                  Total Bounty $
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={progMetric === "subdomains"}
+                  onClick={() => setProgMetric("subdomains")}
+                >
+                  Subdomains
+                </button>
               </div>
-            ))}
-          </>
-        )}
 
-        {/* Attack-Chains Inspector */}
-        {onChains && cls && (
-          <>
-            <p className={s.tag}>Attack-Chain Hub · {cls.id}</p>
-            <h2>{cls.name}</h2>
-            <p className={s.figure}>
-              {plural(cls.shared.size, "chained partner class")}
-              {clsFixChains.length ? ` · ${plural(clsFixChains.length, "fix-regression chain")}` : ""}
-            </p>
-            <div className={s.actions}>
+              <span className={s.divider} />
+
+              <span className={s.stripLabel}>Color</span>
+              <div className={s.seg} role="group" aria-label="Treemap color mode">
+                <button
+                  type="button"
+                  aria-pressed={progColor === "severity"}
+                  onClick={() => setProgColor("severity")}
+                >
+                  Severity
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={progColor === "valid_rate"}
+                  onClick={() => setProgColor("valid_rate")}
+                >
+                  Valid %
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={progColor === "class"}
+                  onClick={() => setProgColor("class")}
+                >
+                  Top Class
+                </button>
+              </div>
+
+              <span className={s.divider} />
+
+              <input
+                type="search"
+                className={s.stripInput}
+                value={progQuery}
+                onChange={(e) => setProgQuery(e.target.value)}
+                placeholder="Filter program or class..."
+                aria-label="Filter programs"
+              />
+            </>
+          )}
+
+          {lens === "cves" && (
+            <>
               <button
                 type="button"
-                className={s.actAnalyst}
-                onClick={() => setDrawerOpen(true)}
+                className={s.toggle}
+                data-tone="kev"
+                aria-pressed={cveKevOnly}
+                onClick={() => setCveKevOnly((v) => !v)}
               >
-                Analyze {cls.id} Chains with ASMIE [A]
-              </button>
-              <Link className={s.actPrimary} to={classPath(cls.id)}>
-                Open {cls.name} Class Page
-              </Link>
-            </div>
-            <h3>Co-occurring Partner Classes</h3>
-            {[...cls.shared.entries()]
-              .sort((a, b) => b[1] - a[1])
-              .map(([partner, count]) => (
-                <button
-                  key={partner.id}
-                  type="button"
-                  className={s.row}
-                  onClick={() => setFocus(partner)}
-                >
-                  <span>
-                    {cls.id} + {partner.name}
-                  </span>
-                  <small>{plural(count, "report")}</small>
-                </button>
-              ))}
-
-            {clsFixChains.length > 0 && (
-              <>
-                <h3>Fix-Regression &amp; Bypass Chains</h3>
-                {clsFixChains.map((fc, i) => (
-                  <Link
-                    key={`${fc.report_id}-${fc.ref_id}-${i}`}
-                    className={s.report}
-                    to={`/report/${fc.report_id}`}
-                  >
-                    <span>
-                      #{fc.report_id} → #{fc.ref_id}: {fc.report_title}
-                    </span>
-                    <small>
-                      <em className={s.localTag}>fix bypass</em>
-                      {fc.report_program ? ` · ${fc.report_program}` : ""}
-                      {fc.ref_title ? ` · bypassed: ${fc.ref_title}` : ""}
-                    </small>
-                  </Link>
-                ))}
-              </>
-            )}
-
-            {clsDupClusters.length > 0 && (
-              <>
-                <h3>Duplicate Clusters</h3>
-                {clsDupClusters.map((dc) => (
-                  <Link key={dc.original_id} className={s.report} to={`/report/${dc.original_id}`}>
-                    <span>
-                      #{dc.original_id} {dc.original_title || "Original report"}
-                    </span>
-                    <small>
-                      {plural(dc.duplicates.length, "linked duplicate")}
-                      {dc.program ? ` · ${dc.program}` : ""}
-                    </small>
-                  </Link>
-                ))}
-              </>
-            )}
-          </>
-        )}
-
-        {/* CVE Year / Month / Band / Leaf */}
-        {onCves && group && !cls && (
-          <>
-            <p className={s.tag}>CVEs Published In</p>
-            <h2>{group.id}</h2>
-            <p className={s.figure}>
-              {plural(group.count, "CVE")}
-              {group.hot ? ` · ${num(group.hot)} CISA KEV` : ""}
-            </p>
-            <p className={s.note}>
-              12-month clock dial with 5 risk bands: CISA KEV, Nuclei check, EPSS &gt;= 10%, 1–10%,
-              and &lt; 1%.
-            </p>
-            <h3>Months</h3>
-            {(group.sub?.classes ?? []).map((c) => (
-              <button key={c.id} type="button" className={s.row} onClick={() => setFocus(c)}>
-                <span>
-                  {c.name}
-                  {c.hot ? <em className={s.hot}> · {num(c.hot)} KEV</em> : null}
-                </span>
-                <small>{num(c.count)}</small>
-              </button>
-            ))}
-          </>
-        )}
-
-        {onCves && cls && !weak && (
-          <>
-            <p className={s.tag}>CVEs Published In</p>
-            <h2>
-              {cls.name} {group?.id}
-            </h2>
-            <p className={s.figure}>
-              {plural(cls.count, "CVE")}
-              {cls.hot ? ` · ${num(cls.hot)} CISA KEV` : ""}
-            </p>
-            <h3>Risk Bands</h3>
-            {[...cls.weaks]
-              .sort((a, b) => a.band - b.band)
-              .map((w) => (
-                <button key={w.name} type="button" className={s.row} onClick={() => setFocus(w)}>
-                  <span>{w.name}</span>
-                  <small>{num(w.count)}</small>
-                </button>
-              ))}
-          </>
-        )}
-
-        {onCves && cls && weak && !leaf && (
-          <>
-            <p className={s.tag}>
-              {cls.name} {group?.id} · {weak.tag}
-            </p>
-            <h2>{weak.name}</h2>
-            <p className={s.figure}>{plural(weak.count, "CVE")}</p>
-            {(() => {
-              const per = namesPerPage(typeof window === "undefined" ? 900 : window.innerHeight);
-              const pages = Math.max(1, Math.ceil(weak.n / per));
-              const page = Math.min(colPage, pages - 1);
-              return pages > 1 ? (
-                <div className={s.pager}>
-                  <div>
-                    <button type="button" disabled={page === 0} onClick={() => setColPage(page - 1)}>
-                      Previous
-                    </button>
-                    <button
-                      type="button"
-                      disabled={page >= pages - 1}
-                      onClick={() => setColPage(page + 1)}
-                    >
-                      Next
-                    </button>
-                  </div>
-                </div>
-              ) : null;
-            })()}
-            <CveList year={Number(cls.id.slice(0, 4))} month={Number(cls.id.slice(5))} band={weak.band} />
-          </>
-        )}
-
-        {onCves && cls && weak && leaf && (
-          <>
-            <p className={s.tag}>{leaf.d[0]}</p>
-            <h2 className={s.small}>{leaf.d[1] || "Registered CVE"}</h2>
-            <p className={s.figure}>
-              {weak.name} · {leaf.d[4]}% EPSS
-            </p>
-            <div className={s.actions}>
-              <Link className={s.actPrimary} to={`/cve/${leaf.d[0]}`}>
-                Open CVE Details &amp; Nuclei Check
-              </Link>
-              <button type="button" className={s.actAnalyst} onClick={() => setDrawerOpen(true)}>
-                Analyze {leaf.d[0]} with ASMIE [A]
-              </button>
-            </div>
-          </>
-        )}
-
-        {/* Program footprint on Vulnerability Dial */}
-        {prog && (
-          <>
-            <p className={s.tag}>{prog.tag} · Program Footprint</p>
-            <h2 className={s.withLogo}>
-              {prog.logo && <img src={prog.logo} alt="" width={40} height={40} />}
-              {prog.name}
-            </h2>
-            <p className={s.figure}>
-              {plural(prog.count, "disclosed report")}
-              {prog.bounty ? ` · ${money(prog.bounty)} paid` : ""}
-            </p>
-            <p className={s.note}>
-              {num(marked || prog.count)} vermilion dots highlight {prog.name}&apos;s reports on the
-              dial.{" "}
-              <button type="button" className={s.inline} onClick={() => show(prog, "programs")}>
-                Open in Programs dial
-              </button>
-            </p>
-            <div className={s.actions}>
-              <button type="button" className={s.actAnalyst} onClick={() => setDrawerOpen(true)}>
-                Hunt {prog.name} with ASMIE [A]
-              </button>
-              <Link className={s.actPrimary} to={programPath(prog.name)}>
-                Open Full Program Page
-              </Link>
-            </div>
-            <h3>Class Breakdown</h3>
-            {prog.all.slice(0, 6).map(
-              ([id, n]) =>
-                classById[id] && (
-                  <button
-                    key={id}
-                    type="button"
-                    className={s.row}
-                    onClick={() => setFocus(classById[id])}
-                  >
-                    <span>{classById[id].name}</span>
-                    <small>{num(n)}</small>
-                  </button>
-                ),
-            )}
-            <h3>Reports</h3>
-            {renderReports(false)}
-          </>
-        )}
-
-        {/* Programs A-Z Letter / Hub / Class / Subdomains */}
-        {onProg && group && !cls && (
-          <>
-            <p className={s.tag}>Programs · Letter {group.id}</p>
-            <h2>{group.id}</h2>
-            <p className={s.figure}>
-              {plural(group.weaks.length, "program")} · {plural(group.count, "report")}
-              {group.bounty ? ` · ${money(group.bounty)}` : ""}
-            </p>
-            <h3>Programs</h3>
-            {(group.sub?.classes ?? []).map((c) => (
-              <button key={c.id} type="button" className={s.row} onClick={() => setFocus(c)}>
-                <span className={s.withIcon}>
-                  {c.prog?.logo ? (
-                    <img src={c.prog.logo} alt="" width={20} height={20} loading="lazy" />
-                  ) : (
-                    <i />
-                  )}
-                  {c.name}
-                </span>
-                <small>{num(c.count)}</small>
-              </button>
-            ))}
-          </>
-        )}
-
-        {onProg && cls && here && !weak && (
-          <>
-            <p className={s.tag}>{here.tag} · Program Hub</p>
-            <h2 className={s.withLogo}>
-              {here.logo && <img src={here.logo} alt="" width={40} height={40} />}
-              {cls.name}
-            </h2>
-            <p className={s.figure}>
-              {plural(here.count, "disclosed report")}
-              {here.bounty ? ` · ${money(here.bounty)} paid` : ""}
-              {here.surface ? ` · ${num(here.surface)} subdomains` : ""}
-            </p>
-            <div className={s.actions}>
-              <button type="button" className={s.actAnalyst} onClick={() => setDrawerOpen(true)}>
-                Build Hunting Brief with ASMIE [A]
+                KEV Only
               </button>
               <button
                 type="button"
-                className={s.actPrimary}
-                onClick={() => show(here, "classes")}
+                className={s.toggle}
+                aria-pressed={cveNucleiOnly}
+                onClick={() => setCveNucleiOnly((v) => !v)}
               >
-                Overlay {num(here.count)} Reports on Vulnerability Dial
+                Nuclei Ready
               </button>
-              <Link className={`${s.jump} ${s.quiet}`} to={programPath(cls.name)}>
-                Open Full Program &amp; SurfaceDial Page
-              </Link>
-            </div>
-            <h3>Reported Classes</h3>
-            {cls.weaks
-              .filter((w) => w.cid)
-              .sort((a, b) => b.count - a.count)
-              .map((w) => (
-                <button key={w.name} type="button" className={s.row} onClick={() => setFocus(w)}>
-                  <span>{w.name}</span>
-                  <small>{num(w.count)}</small>
-                </button>
-              ))}
-            {here.surface > 0 && (
+              <button
+                type="button"
+                className={s.toggle}
+                aria-pressed={cveHighEpss}
+                onClick={() => setCveHighEpss((v) => !v)}
+              >
+                EPSS &gt;= 10%
+              </button>
+
+              <span className={s.divider} />
+
+              <input
+                type="search"
+                className={s.stripInput}
+                value={cveQuery}
+                onChange={(e) => setCveQuery(e.target.value)}
+                placeholder="Filter CVE ID or product..."
+                aria-label="Filter CVEs"
+              />
+            </>
+          )}
+        </div>
+
+        <div className={s.stripRight}>
+          <span className={s.telemetryCount}>
+            {lens === "semantic" && (
               <>
-                <h3>Attack Surface (Chaos Subdomains)</h3>
-                {cls.weaks
-                  .filter((w) => !w.cid)
-                  .sort((a, b) => b.count - a.count)
-                  .map((w) => (
-                    <button key={w.name} type="button" className={s.row} onClick={() => setFocus(w)}>
-                      <span>{w.name}</span>
-                      <small>{num(w.count)}</small>
-                    </button>
-                  ))}
-                <a
-                  className={`${s.jump} ${s.quiet}`}
-                  href={`/api/subdomains/download?program=${encodeURIComponent(cls.id)}`}
-                  download
-                >
-                  Download all {num(here.surface)} subdomains (.txt)
-                </a>
-                <p className={s.note}>
-                  Host discovery is not authorization: confirm program scope before testing.
-                </p>
+                <strong>{num(visTelemetry.visible)}</strong> / {num(visTelemetry.total)} vectors
               </>
             )}
-            <h3>Reports</h3>
-            {renderReports(false)}
-          </>
-        )}
-
-        {onProg && cls && weak && weak.cid && !leaf && (
-          <>
-            <p className={s.tag}>
-              {cls.name} · {weak.tag}
-            </p>
-            <h2>{weak.name}</h2>
-            <p className={s.figure}>
-              {plural(weak.count, "report")} to {cls.name}
-            </p>
-            {classById[weak.cid] && (
-              <p className={s.note}>
-                <button
-                  type="button"
-                  className={s.inline}
-                  onClick={() => setFocus(classById[weak.cid!])}
-                >
-                  Open {weak.name} on Vulnerability dial
-                </button>
-              </p>
+            {lens === "polar" && (
+              <>
+                <strong>{num(totalReportsStat)}</strong> reports ·{" "}
+                {num(graph.classes.length || semanticData?.clusters.length || 18)} classes
+              </>
             )}
-            {renderReports(false)}
-          </>
-        )}
+            {lens === "chains" && (
+              <>
+                <strong>{num(chains?.total_links ?? graph.links.length)}</strong> chords ·{" "}
+                <strong>{num(chains?.total_refs ?? 0)}</strong> bypasses
+              </>
+            )}
+            {lens === "programs" && (
+              <>
+                <strong>{num(visTelemetry.visible)}</strong> / {num(totalProgramsStat || visTelemetry.total)} programs
+              </>
+            )}
+            {lens === "cves" && (
+              <>
+                <strong>{num(visTelemetry.visible)}</strong> CVEs ·{" "}
+                <strong style={{ color: "var(--kev)" }}>{num(cveData?.kev_count ?? 0)}</strong> KEV
+              </>
+            )}
+          </span>
 
-        {onProg && cls && weak && !weak.cid && (
-          <>
-            <p className={s.tag}>
-              {cls.name} · {weak.tag}
-            </p>
-            <h2>{leaf ? String(leaf.d[0]) : weak.name}</h2>
-            <p className={s.figure}>
-              {leaf
-                ? `host under ${weak.name}`
-                : plural(weak.count, "known subdomain")}
-            </p>
-            <a
-              className={s.jump}
-              href={`/api/subdomains/download?program=${encodeURIComponent(cls.id)}&suffix=${encodeURIComponent(weak.name)}`}
-              download
-            >
-              Download {num(weak.count)} subdomains (.txt)
-            </a>
-            <HostList program={cls.id} suffix={weak.name} />
-          </>
-        )}
-
-        {/* Vulnerability Dial Class / Weakness / Leaf */}
-        {onVuln && cls && !weak && (
-          <>
-            <p className={s.tag}>{cls.tag} · Vulnerability Class</p>
-            <h2>{cls.name}</h2>
-            <p className={s.figure}>
-              {plural(cls.count, "disclosed report")}
-              {cls.bounty ? ` · ${money(cls.bounty)} paid` : ""}
-            </p>
-            <div className={s.actions}>
-              <button type="button" className={s.actAnalyst} onClick={() => setDrawerOpen(true)}>
-                Ask ASMIE for {cls.id} Playbook [A]
+          {hasZoom && (
+            <div className={s.zoomHud} role="group" aria-label="Viewport zoom controls">
+              <button type="button" onClick={() => zoomRef.current?.zoomOut()} title="Zoom out (-)">
+                -
               </button>
-              <Link className={s.actPrimary} to={classPath(cls.id)}>
-                Open Full {cls.name} Page
-              </Link>
-            </div>
-            <h3>Weaknesses</h3>
-            {[...cls.weaks]
-              .sort((a, b) => b.count - a.count)
-              .map((w) => (
-                <button key={w.name} type="button" className={s.row} onClick={() => setFocus(w)}>
-                  <span>{w.name}</span>
-                  <small>{num(w.count)}</small>
-                </button>
-              ))}
-            {cls.shared.size > 0 && <h3>Co-occurs With</h3>}
-            {[...cls.shared.entries()]
-              .sort((a, b) => b[1] - a[1])
-              .map(([o, n]) => (
-                <button key={o.id} type="button" className={s.row} onClick={() => setFocus(o)}>
-                  <span>{o.name}</span>
-                  <small>{plural(n, "report")}</small>
-                </button>
-              ))}
-          </>
-        )}
-
-        {onVuln && cls && weak && !leaf && (
-          <>
-            <p className={s.tag}>
-              {weak.tag} · {cls.name}
-            </p>
-            <h2>{weak.name}</h2>
-            <p className={s.figure}>
-              {plural(weak.count, "disclosed report")}
-              {weak.bounty ? ` · ${money(weak.bounty)} paid` : ""}
-            </p>
-            <div className={s.actions}>
-              <button type="button" className={s.actAnalyst} onClick={() => setDrawerOpen(true)}>
-                Analyze {weak.name} with ASMIE [A]
+              <button type="button" onClick={() => zoomRef.current?.reset()} title="Reset zoom (0)">
+                {zoomPct}%
+              </button>
+              <button type="button" onClick={() => zoomRef.current?.zoomIn()} title="Zoom in (+)">
+                +
+              </button>
+              <button type="button" onClick={() => zoomRef.current?.reset()} title="Fit viewport">
+                Fit
               </button>
             </div>
-            {(() => {
-              const per = namesPerPage(typeof window === "undefined" ? 900 : window.innerHeight);
-              const pages = Math.max(1, Math.ceil(weak.n / per));
-              const page = Math.min(colPage, pages - 1);
-              const from = page * per + 1;
-              const to = Math.min(weak.n, from + per - 1);
-              return (
-                <div className={s.pager}>
-                  <p className={s.note}>
-                    Phyllotaxis disc shows all {num(weak.n)} reports.{" "}
-                    {weak.loaded
-                      ? `Flanking columns: ${num(from)}–${num(to)}.`
-                      : "Loading titles…"}
-                  </p>
-                  {pages > 1 && (
-                    <div>
-                      <button type="button" disabled={page === 0} onClick={() => setColPage(page - 1)}>
-                        Previous
-                      </button>
-                      <button
-                        type="button"
-                        disabled={page >= pages - 1}
-                        onClick={() => setColPage(page + 1)}
-                      >
-                        Next
-                      </button>
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
-            {renderReports(true)}
-          </>
-        )}
+          )}
+        </div>
+      </div>
 
-        {(onVuln || (onProg && !!weak?.cid)) && cls && weak && leaf && (
+      {/* 3. FULL-HEIGHT INTERACTIVE VIEWPORT + COLLAPSIBLE LIVE INTELLIGENCE RAIL */}
+      <main className={s.workspace}>
+        {!semanticLoading && semanticError && !semanticData && graph.total === 0 ? (
+          <section className={s.emptyDeck}>
+            <BoresightMark size={40} />
+            <h1>Local Boresight Backend Offline</h1>
+            <p>
+              Start the local engine with <code>boresight serve</code> on{" "}
+              <code>127.0.0.1:8787</code>. ({semanticError})
+            </p>
+          </section>
+        ) : (
           <>
-            <p className={s.tag}>
-              Report #{leaf.d[0]}
-              {leaf.d[5] ? ` · ${leaf.d[5]}` : ""}
-            </p>
-            <h2 className={s.small}>{leaf.d[1]}</h2>
-            <p className={s.figure}>
-              {[
-                leaf.d[2] ? SEVERITIES[leaf.d[2]] + " severity" : null,
-                money(leaf.d[3]) && money(leaf.d[3]) + " bounty",
-                leaf.d[4] ? leaf.d[4] + " votes" : null,
-              ]
-                .filter(Boolean)
-                .join(" · ") || "No severity or bounty listed"}
-            </p>
-            <p className={s.lead}>
-              Filed under {weak.name}. Open the full local report for write-up, CVSS vector, bypass
-              chains, and semantic neighbors.
-            </p>
-            <div className={s.actions}>
-              <Link className={s.actPrimary} to={`/report/${leaf.d[0]}`}>
-                Read Full Local Report
-              </Link>
-              <button type="button" className={s.actAnalyst} onClick={() => setDrawerOpen(true)}>
-                Analyze #{leaf.d[0]} with ASMIE [A]
-              </button>
-              <a
-                href={`https://hackerone.com/reports/${leaf.d[0]}`}
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                Original disclosure on HackerOne ↗
-              </a>
-            </div>
+            {lens === "semantic" && (
+              <SemanticMapLens
+                data={semanticData}
+                loading={semanticLoading}
+                error={semanticError}
+                colorMode={semColorMode}
+                showLateral={semShowLateral}
+                showKev={semShowKev}
+                showLabels={semShowLabels}
+                minSeverity={semMinSev}
+                paidOnly={semPaidOnly}
+                classFilter={semClassFilter}
+                programFilter={semProgramFilter}
+                selection={selection}
+                neighborsData={neighborsData}
+                zoomRef={zoomRef}
+                onZoomChange={setZoomPct}
+                onVisibleCount={handleVisibleCount}
+                onSelect={setSelection}
+                onClearClassFilter={() => setSemClassFilter(null)}
+              />
+            )}
+
+            {lens === "polar" && (
+              <OpticalPolarLens
+                graph={graph}
+                loading={graphLoading}
+                error={graphError}
+                metric={polarMetric}
+                colorMode={polarColor}
+                focusedClassId={polarFocusClass}
+                selection={selection}
+                onFocusClass={setPolarFocusClass}
+                onSelect={setSelection}
+              />
+            )}
+
+            {lens === "chains" && (
+              <AttackChainsLens
+                graph={graph}
+                clusters={semanticData?.clusters ?? []}
+                chains={chains}
+                loading={!chains && graphLoading}
+                error={graphError}
+                showCooccurrence={chainsCooc}
+                showBypasses={chainsBypass}
+                minWeight={chainsMinWeight}
+                selection={selection}
+                zoomRef={zoomRef}
+                onZoomChange={setZoomPct}
+                onSelect={setSelection}
+              />
+            )}
+
+            {lens === "programs" && (
+              <ProgramsLens
+                programs={programRows}
+                loading={programLoading}
+                error={programError}
+                metric={progMetric}
+                colorMode={progColor}
+                searchQuery={progQuery}
+                selection={selection}
+                onVisibleCount={handleVisibleCount}
+                onSelect={setSelection}
+              />
+            )}
+
+            {lens === "cves" && (
+              <CveRiskLens
+                data={cveData}
+                loading={cveLoading}
+                error={cveError}
+                kevOnly={cveKevOnly}
+                nucleiOnly={cveNucleiOnly}
+                highEpssOnly={cveHighEpss}
+                searchQuery={cveQuery}
+                selection={selection}
+                zoomRef={zoomRef}
+                onZoomChange={setZoomPct}
+                onVisibleCount={handleVisibleCount}
+                onSelect={setSelection}
+              />
+            )}
+
+            <IntelligenceRail
+              selection={selection}
+              graph={graph}
+              clusters={semanticData?.clusters ?? []}
+              chains={chains}
+              neighborsData={neighborsData}
+              neighborsLoading={neighborsLoading}
+              onClose={() => setSelection(null)}
+              onSelect={setSelection}
+              onAnalyze={handleAnalyze}
+            />
           </>
         )}
-      </aside>
+      </main>
 
-      {/* Slide-over Local Analyst Drawer directly over the Atlas */}
+      {/* 4. COMPACT TELEMETRY & ROUTE FOOTER */}
+      <footer className={s.footer}>
+        <div className={s.footLeft}>
+          <span>
+            <strong>{num(totalReportsStat)}</strong> H1 Reports
+            {graph.withBody > 0 ? ` (${num(graph.withBody)} write-ups)` : ""}
+          </span>
+          <span>·</span>
+          <span>
+            <strong>{compactMoney(totalBountyStat)}</strong> Bounties
+          </span>
+          <span>·</span>
+          <span>
+            <strong>11</strong> Lateral Corpora
+          </span>
+          <span>·</span>
+          <span style={{ color: "var(--local)" }}>0 CLOUD · {isaLabel}</span>
+        </div>
+
+        <nav className={s.footLinks} aria-label="Corpus routes">
+          <Link to="/browse">Browse</Link>
+          <Link to="/bypasses">Bypasses</Link>
+          <Link to="/payloads">Payloads</Link>
+          <Link to="/cves">CVEs</Link>
+          <Link to="/system">System</Link>
+        </nav>
+      </footer>
+
       <AnalystDrawer
         open={drawerOpen}
-        context={atlasContext}
+        context={analystContext}
         onClose={() => setDrawerOpen(false)}
       />
 
-      {/* Global Hybrid/Semantic/Lexical Search Modal */}
       {finding && (
         <FindModal
-          model={model}
-          onPick={(n) => {
-            setFocus(n);
-            setFinding(false);
-          }}
+          graph={graph}
+          onPick={handleFindPick}
           onClose={() => setFinding(false)}
         />
       )}

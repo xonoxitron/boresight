@@ -59,7 +59,8 @@ _CVE_PREFIX_RE = re.compile(r"^cve-\d{4}-\d*$", re.I)
 
 
 def _escape_like(text: str) -> str:
-    return "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    clean = (text or "").replace("\x00", "")[:256]
+    return "%" + clean.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 
 def parse_tech(inp: str) -> Tuple[str, Optional[str]]:
@@ -184,8 +185,8 @@ def cve_band(
             "OR COALESCE(i.product, c.product, '') LIKE ? ESCAPE '\\')"
         )
         args.extend([pattern, pattern, pattern])
-    lim = min(max(int(limit or 60), 1), 1500)
-    off = max(int(offset or 0), 0)
+    lim = min(max(int(limit) if limit is not None else 60, 1), 1500)
+    off = max(int(offset) if offset is not None else 0, 0)
     total = int(db.fetchone(f"SELECT COUNT(*) AS n {base_from}", tuple(args))["n"])
     rows = db.fetchall(
         f"SELECT m.id, COALESCE(c.name, i.title) AS name, m.epss {base_from} ORDER BY m.pos LIMIT ? OFFSET ?",
@@ -263,30 +264,32 @@ def list_cves(
     offset: int = 0,
     limit: int = 40,
 ) -> Dict[str, Any]:
-    lim = min(max(int(limit or 40), 1), 100)
-    off = max(int(offset or 0), 0)
+    lim = min(max(int(limit) if limit is not None else 40, 1), 100)
+    off = max(int(offset) if offset is not None else 0, 0)
     where: List[str] = []
     args: List[Any] = []
     join = ""
     if q and q.strip():
-        q_clean = q.strip()[:80]
+        q_clean = q.replace("\x00", " ").strip()[:80]
         if _CVE_PREFIX_RE.match(q_clean):
             where.append("c.id >= ? AND c.id < ?")
             args.extend([q_clean.upper(), q_clean.upper() + "\uffff"])
         else:
             words = [
-                w.strip(".+#")
+                w.strip(".+#").replace('"', "")
                 for w in _UNICODE_WORD_SPLIT_RE.split(q_clean.lower())
-                if len(w.strip(".+#")) > 1
+                if len(w.strip(".+#").replace('"', "")) > 1
             ][:6]
             if words:
-                match_expr = " ".join(f'"{w.replace(chr(34), "")}"' for w in words)
+                match_expr = " ".join(f'"{w}"' for w in words)
                 join = "JOIN cves_fts f ON f.rowid = c.rowid"
                 where.append("cves_fts MATCH ?")
                 args.append(match_expr)
+            else:
+                return {"total": 0, "rows": []}
     if product and product.strip():
         where.append("(lower(c.product) = ? OR lower(c.vendor) = ?)")
-        p_low = product.strip().lower()
+        p_low = product.replace("\x00", "").strip().lower()[:128]
         args.extend([p_low, p_low])
     if kev_only:
         where.append("c.kev = 1")
@@ -294,15 +297,18 @@ def list_cves(
         where.append("c.template IS NOT NULL")
     if severity and severity.strip():
         where.append("lower(c.severity) = ?")
-        args.append(severity.strip().lower())
+        args.append(severity.strip().lower()[:32])
     w_sql = ("WHERE " + " AND ".join(where)) if where else ""
-    total = int(db.fetchone(f"SELECT COUNT(*) AS n FROM cves c {join} {w_sql}", tuple(args))["n"])
-    rows = db.fetchall(
-        f"SELECT {LIST_COLS_PREFIXED} FROM cves c {join} {w_sql} "
-        "ORDER BY c.kev DESC, (c.template IS NOT NULL) DESC, c.epss DESC NULLS LAST, c.cvss DESC NULLS LAST, c.id DESC "
-        "LIMIT ? OFFSET ?",
-        tuple(args + [lim, off]),
-    )
+    try:
+        total = int(db.fetchone(f"SELECT COUNT(*) AS n FROM cves c {join} {w_sql}", tuple(args))["n"])
+        rows = db.fetchall(
+            f"SELECT {LIST_COLS_PREFIXED} FROM cves c {join} {w_sql} "
+            "ORDER BY c.kev DESC, (c.template IS NOT NULL) DESC, c.epss DESC NULLS LAST, c.cvss DESC NULLS LAST, c.id DESC "
+            "LIMIT ? OFFSET ?",
+            tuple(args + [lim, off]),
+        )
+    except Exception:
+        return {"total": 0, "rows": []}
     return {"total": total, "rows": [dict(r) for r in rows]}
 
 
@@ -378,7 +384,7 @@ def cves_for(db: "Database", name: str, limit: int) -> List[Dict[str, Any]]:
 
 
 def find_cves(db: "Database", text: str, limit: int = 6) -> List[Dict[str, Any]]:
-    q = (text or "").strip()[:80]
+    q = (text or "").replace("\x00", " ").strip()[:80]
     if not q:
         return []
     cols = "i.id, i.title, i.cvss, i.product, i.kev"

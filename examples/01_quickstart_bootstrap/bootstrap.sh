@@ -62,7 +62,7 @@ warn() { printf "  [WARN] %s\n" "$1"; }
 fail() { printf "  [FAIL] %s\n" "$1" >&2; }
 
 echo "================================================================================"
-echo "  BORESIGHT — Local Bare-Metal Bootstrapper (BORESIGHT_OFFLINE=1)"
+echo "  BORESIGHT: Local Bare-Metal Bootstrapper (BORESIGHT_OFFLINE=1)"
 echo "================================================================================"
 echo "  Repo Root : $REPO_ROOT"
 echo "  Database  : $DB_PATH"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""01 — Bug Bounty Target Reconnaissance Dossier (Python SDK).
+"""01: Bug Bounty Target Reconnaissance Dossier (Python SDK).
 
 Builds a comprehensive, offline pre-hunt dossier for a target bug bounty program:
   1. Program disclosure history, total bounties, closure profile & rejection traps
@@ -53,7 +53,7 @@ def main() -> int:
         # 1. Program history & statistical profile
         hist = kb.get_program_history(args.program, limit=5)
         prog = hist["program"]
-        section(f"1. Program Intelligence Profile — {prog}")
+        section(f"1. Program Intelligence Profile - {prog}")
         print(f"  Disclosed reports : {hist['total_reports']:,}")
         print(f"  Recorded bounties : {fmt_money(hist['bounties_usd'])}")
         print(f"  Known subdomains  : {hist['known_subdomains']:,}")
@@ -85,7 +85,7 @@ def main() -> int:
                 )
 
         # 2. Chaos attack surface
-        section(f"2. Chaos Attack Surface — {prog} (contains='{args.contains}')")
+        section(f"2. Chaos Attack Surface - {prog} (contains='{args.contains}')")
         if hist["known_subdomains"] > 0:
             surf = kb.get_attack_surface(prog, contains=args.contains, limit=15)
             roots_str = ", ".join(f"{d['domain']} ({d['subdomains']:,})" for d in surf["root_domains"][:6])
@@ -99,14 +99,14 @@ def main() -> int:
             print(f"  No Chaos subdomains stored locally for {prog}.")
 
         # 3. Feature test plan
-        section(f"3. Feature Test Plan — '{args.feature}' on {prog}")
+        section(f"3. Feature Test Plan - '{args.feature}' on {prog}")
         plan = kb.plan_tests(args.feature, program=prog, limit=5)
         if plan.get("note"):
             print(f"  Note: {plan['note']}")
         print(f"  Matched historical reports: {plan.get('total_reports', 0)}")
         for i, cls in enumerate(plan.get("classes", []), 1):
             print(
-                f"\n  {i}. {cls['vuln_class']} — {cls['reports']} reports "
+                f"\n  {i}. {cls['vuln_class']} - {cls['reports']} reports "
                 f"({cls['share']}% share, {cls['vs_usual']}x lift vs. usual)"
             )
             if cls["weaknesses"]:
@@ -120,14 +120,14 @@ def main() -> int:
                 )
 
         # 4. Reproduction-scored testing playbook
-        section(f"4. Reproduction Playbook — {args.topic} on {prog}")
+        section(f"4. Reproduction Playbook - {args.topic} on {prog}")
         pb = kb.get_testing_playbook(args.topic, program=prog, limit=3, excerpt_chars=500)
         print(f"  Topic: {pb['topic']} ({pb['total_reports']} disclosed reports matching filter)")
         if pb["often_chained_with"]:
             chains = ", ".join(f"{c['vuln_class']} ({c['reports_mentioning_both']})" for c in pb["often_chained_with"][:5])
             print(f"  Often chained with: {chains}")
         for ex in pb["examples"]:
-            print(f"\n  ## #{ex['id']} — {ex['title']}")
+            print(f"\n  ## #{ex['id']}: {ex['title']}")
             print(
                 f"     Program: {ex['program']} | Severity: {ex['severity'] or 'n/a'} | "
                 f"Bounty: {fmt_money(ex['bounty_usd'])} | Votes: {ex['votes']}"

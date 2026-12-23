@@ -1,16 +1,16 @@
-# 05 — OpenAI-Compatible (`/v1/*`), REST v1 & SSE Examples
+# 05: OpenAI-Compatible (`/v1/*`), REST v1 & SSE Examples
 
 Boresight's single local server (`boresight serve`) exposes three HTTP surfaces on `http://127.0.0.1:8787` with **zero cloud calls** (`BORESIGHT_OFFLINE=1`):
 
 1. **OpenAI-Compatible API (`/v1/*`)**:
-   - `GET /v1/models` — lists local LLM models (`boresight-analyst` RAG-grounded and `qwen2.5-coder-3b-instruct` raw bare-metal) plus offline ONNX INT8 embedders (`all-MiniLM-L6-v2` and `bge-small-en-v1.5`)
-   - `POST /v1/chat/completions` — supports both blocking JSON and OpenAI SSE streaming (`stream: true`)
-   - `POST /v1/embeddings` — returns 384-dim L2-normalized vectors via offline ONNX Runtime INT8
+   - `GET /v1/models`: lists local LLM models (`boresight-analyst` RAG-grounded and `qwen2.5-coder-3b-instruct` raw bare-metal) plus offline ONNX INT8 embedders (`all-MiniLM-L6-v2` and `bge-small-en-v1.5`)
+   - `POST /v1/chat/completions`: supports both blocking JSON and OpenAI SSE streaming (`stream: true`)
+   - `POST /v1/embeddings`: returns 384-dim L2-normalized vectors via offline ONNX Runtime INT8
 2. **REST v1 & SSE Streaming API (`/api/v1/*`)**:
-   - `POST /api/v1/ask` — RAG-grounded Q&A streaming `context`, `token`, `done` SSE events
-   - `POST /api/v1/agent/run` — multi-step ReAct agent using ASMIE `json_mode=True` constrained decoding + hash-chained `HMAC-SHA256` tool receipts (`session`, `status`, `tool_call`, `tool_result`, `token`, `done`)
-   - `GET /api/v1/agent/sessions/{session_id}` — inspects persisted session messages, receipts, and cryptographic `chain_verification`
-   - `POST /api/v1/triage` — pre-submission bug bounty triage (duplicate risk, informative risk, program rejection profile, nearest neighbors, ASMIE impact-strengthening steps)
+   - `POST /api/v1/ask`: RAG-grounded Q&A streaming `context`, `token`, `done` SSE events
+   - `POST /api/v1/agent/run`: multi-step ReAct agent using ASMIE `json_mode=True` constrained decoding + hash-chained `HMAC-SHA256` tool receipts (`session`, `status`, `tool_call`, `tool_result`, `token`, `done`)
+   - `GET /api/v1/agent/sessions/{session_id}`: inspects persisted session messages, receipts, and cryptographic `chain_verification`
+   - `POST /api/v1/triage`: pre-submission bug bounty triage (duplicate risk, informative risk, program rejection profile, nearest neighbors, ASMIE impact-strengthening steps)
    - `GET|POST /api/v1/semantic_search`, `GET /api/v1/similar/{id}`, `GET|POST /api/v1/{tool}` (all 14 tools), `GET|POST /api/v1/docs`, `GET /api/v1/system/health`, `GET /api/v1/ingest/status`, `GET /api/v1/openapi.json`
 3. **Atlas Read APIs (`/api/*`)**:
    - `GET /api/graph`, `GET /api/chains`, `GET /api/reports`, `GET /api/bypasses`, `GET /api/payloads?source=...`, `GET /api/cves`, `GET /api/subdomains`
@@ -30,7 +30,7 @@ All scripts accept `--base-url http://127.0.0.1:8787` (or `BORESIGHT_URL=...`) a
 ## Scripts in This Folder
 
 ### 1. OpenAI Drop-In Chat & RAG (`01_openai_chat_and_rag.py`)
-Calls `/v1/models` and `/v1/chat/completions` with `httpx` (no `openai` package required — includes the commented 5-line `openai.OpenAI(...)` equivalent inside the script):
+Calls `/v1/models` and `/v1/chat/completions` with `httpx` (no `openai` package required - includes the commented 5-line `openai.OpenAI(...)` equivalent inside the script):
 
 ```bash
 # Grounded RAG analyst (streaming SSE tokens)

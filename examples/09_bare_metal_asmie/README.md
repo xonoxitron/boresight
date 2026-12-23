@@ -1,6 +1,6 @@
-# 09 — Bare-Metal ASMIE v0.4.0 & Offline ONNX Embedder Recipes
+# 09: Bare-Metal ASMIE v0.4.0 & Offline ONNX Embedder Recipes
 
-> Talk straight to **`asmie/build/libasmie.so`** (`ISO C99` + hand-tuned `x86_64-avx2-fma` assembly), **HF Rust `tokenizers`**, and **offline INT8 ONNX embedders** — zero HTTP servers, zero Python inference frameworks, zero network calls.
+> Talk straight to **`asmie/build/libasmie.so`** (`ISO C99` + hand-tuned `x86_64-avx2-fma` assembly), **HF Rust `tokenizers`**, and **offline INT8 ONNX embedders** - zero HTTP servers, zero Python inference frameworks, zero network calls.
 
 ---
 

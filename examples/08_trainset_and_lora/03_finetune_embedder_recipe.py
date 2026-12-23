@@ -8,7 +8,7 @@ evaluating via `TripletEvaluator`, and exporting a drop-in ONNX INT8 model compa
 with Boresight's `OnnxEmbedder`.
 
 Modes:
-  1. `--validate-data` (DEFAULT — runs right now on CPU with ZERO PyTorch/GPU needed!):
+  1. `--validate-data` (DEFAULT - runs right now on CPU with ZERO PyTorch/GPU needed!):
      - Audits all 11,439 triplets across train/val/test (schema, lengths, hard-negative
        distinctness, kind/source/class breakdown, zero cross-split leakage)
      - Scores baseline triplet accuracy (`cos(q, pos) > cos(q, hard_neg)`) and cosine

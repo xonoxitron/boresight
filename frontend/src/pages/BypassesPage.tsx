@@ -34,7 +34,7 @@ export default function BypassesPage() {
       </p>
       <h1>Defense Bypass Library</h1>
       <p className={p.lede}>
-        Disclosed reports grouped across 18 protection categories — WAFs, CSPs, input sanitisers,
+        Disclosed reports grouped across 18 protection categories: WAFs, CSPs, input sanitisers,
         SSRF allowlists, 2FA, rate limits, and incomplete patches.
         {data && data.total > 0
           ? ` ${num(data.total)} bypass cases indexed across ${data.defences.length} categories.`

@@ -85,8 +85,8 @@ export default function ClassPage() {
             )}
           </div>
           <div className={p.acts}>
-            <Link className={p.primary} to={`/?class=${encodeURIComponent(c.id)}`}>
-              Open on Radial Atlas
+            <Link className={p.primary} to={`/?view=polar&class=${encodeURIComponent(c.id)}`}>
+              Open on Optical Polar
             </Link>
             <Link
               className={p.signal}

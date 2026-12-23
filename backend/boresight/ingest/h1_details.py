@@ -8,7 +8,7 @@ commits in small batches (25-50 reports), and optionally indexes passages/tags i
 HARD SAFETY RULES:
 - Verify `content-type` contains `json`.
 - On HTTP 403 or non-JSON Cloudflare HTML challenge: STOP IMMEDIATELY (exit code 43,
-  status `paused_challenge`) — NEVER attempt to bypass/solve any anti-bot challenge.
+  status `paused_challenge`) - NEVER attempt to bypass/solve any anti-bot challenge.
 - On HTTP 429: automatically slow down + exponential backoff (15s -> 30s -> 60s -> 120s).
 - On HTTP 404/410: record terminal `detail_at` + `detail_status` so it is never re-fetched.
 """

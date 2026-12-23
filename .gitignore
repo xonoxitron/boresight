@@ -1,5 +1,5 @@
 # ============================================================================
-# Boresight — Bulletproof Repository Ignore Rules
+# Boresight: Bulletproof Repository Ignore Rules
 # Never commit runtime corpora, model weights, SQLite DBs, secrets, or builds.
 # ============================================================================
 

@@ -84,7 +84,7 @@ export default function CveDetailPage() {
       {cve.kev ? (
         <div className={p.plate} data-hot="">
           <p>
-            <b>CISA KEV — Exploited in the Wild.</b>
+            <b>CISA KEV: Exploited in the Wild.</b>
             {cve.kev_added ? ` Added ${cve.kev_added}.` : ""}
             {cve.kev_ransomware ? " Known to be used in ransomware campaigns." : ""}
             {cve.kev_action ? ` Required action: ${cve.kev_action}` : ""}
@@ -133,7 +133,7 @@ export default function CveDetailPage() {
         >
           Analyze {cve.id} in Workbench →
         </Link>
-        <Link to="/?view=cves">Open on CVE Dial</Link>
+        <Link to="/?view=cves">Open on CVE Risk Matrix</Link>
         <a
           href={`https://nvd.nist.gov/vuln/detail/${encodeURIComponent(cve.id)}`}
           target="_blank"

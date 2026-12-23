@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """07 / Offline Corpus Analytics over `data/portable/latest/`.
 
-Pure Python 3.12 standard library (zero external dependencies) — runs directly
+Pure Python 3.12 standard library (zero external dependencies) - runs directly
 over `data/portable/latest/jsonl/*.jsonl.gz` and standalone `boresight.db`
 (read-only) to compute:
   1. Summary-only disclosure recoveries (body vs summary, sections origin)
@@ -438,7 +438,7 @@ def main() -> int:
     sr = report["summary_recovery"]
     cc = report["cve_coverage"]
 
-    print("=== Boresight Portable Pack — Offline Corpus Analytics ===")
+    print("=== Boresight Portable Pack: Offline Corpus Analytics ===")
     print(f"Pack ID  : {report['pack_id']}")
     print(f"Parity   : {'PASS' if report['parity_verified'] else 'FAIL'} (JSONL.gz == boresight.db == manifest.json)")
     print(f"Runtime  : {report['elapsed_sec']} s\n")

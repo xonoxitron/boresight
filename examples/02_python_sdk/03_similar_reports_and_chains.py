@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""03 — Similar Reports, Duplicate Graphs & Fix-Regression Bypass Chains (Python SDK).
+"""03: Similar Reports, Duplicate Graphs & Fix-Regression Bypass Chains (Python SDK).
 
 Explores Boresight's vector-similarity and cross-report graph capabilities:
   1. Int8 cosine nearest-neighbor reports via `kb.similar_reports(report_id)`
@@ -47,7 +47,7 @@ def main() -> int:
         # 1. Cosine nearest-neighbor reports (384-dim Int8 vector matrix)
         section(f"1. Int8 Cosine Nearest-Neighbor Reports for #{args.report_id}")
         sim = kb.similar_reports(args.report_id, limit=args.limit)
-        print(f"  Seed Report : #{sim['report_id']} — {sim['title']} ({sim['program']})")
+        print(f"  Seed Report : #{sim['report_id']} - {sim['title']} ({sim['program']})")
         print(f"  Method      : {sim['method']}\n")
         for i, n in enumerate(sim["neighbors"], 1):
             score = f"{n['similarity']:.4f}" if n.get("similarity") is not None else "n/a"
@@ -58,7 +58,7 @@ def main() -> int:
             )
 
         # 2. Duplicate-graph traversal (`original_report_id`)
-        section(f"2. Duplicate Graph Traversal (`original_report_id`) — Seed #{args.dup_id}")
+        section(f"2. Duplicate Graph Traversal (`original_report_id`) - Seed #{args.dup_id}")
         dup_stats = kb.db.fetchone(
             "SELECT COUNT(*) AS dup_rows, COUNT(DISTINCT original_report_id) AS parents "
             "FROM reports WHERE original_report_id IS NOT NULL"
@@ -66,7 +66,7 @@ def main() -> int:
         print(f"  Corpus duplicate links: {dup_stats['dup_rows']} reports pointing to {dup_stats['parents']} originals\n")
 
         dup_view = kb.similar_reports(args.dup_id, limit=3)
-        print(f"  Inspecting #{dup_view['report_id']} — {dup_view['title']} ({dup_view['program']}):")
+        print(f"  Inspecting #{dup_view['report_id']} - {dup_view['title']} ({dup_view['program']}):")
         if dup_view["duplicate_cluster"]:
             for d in dup_view["duplicate_cluster"]:
                 print(f"    [{d['relation']:<9}] #{d['id']:<8} ({d.get('severity') or 'n/a':<8}) {d['title']}")
@@ -83,14 +83,14 @@ def main() -> int:
             )
 
         # 3. Fix-regression bypass chains (`report_refs`)
-        section(f"3. Fix-Regression Bypass Chains (`report_refs`) — Seed #{args.bypass_id}")
+        section(f"3. Fix-Regression Bypass Chains (`report_refs`) - Seed #{args.bypass_id}")
         ref_count = kb.db.fetchone("SELECT COUNT(*) AS n FROM report_refs")["n"]
         print(f"  Total indexed earlier-fix bypass links: {ref_count}\n")
 
         for rid in (args.bypass_id, 662287, 1363672):
             rep = kb.get_report(rid, max_chars=500)
             bounty = f"${int(rep['bounty_usd']):,}" if rep.get("bounty_usd") else "n/a"
-            print(f"  Report #{rep['id']} [{rep['program']} | {rep['severity'] or 'n/a'} | {bounty}] — {rep['title']}")
+            print(f"  Report #{rep['id']} [{rep['program']} | {rep['severity'] or 'n/a'} | {bounty}] - {rep['title']}")
             if rep["bypasses_earlier"]:
                 for e in rep["bypasses_earlier"]:
                     print(f"    └── bypasses earlier fix -> #{e['id']} ({e['title']})")

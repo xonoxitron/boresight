@@ -4,7 +4,7 @@
 -- =============================================================================
 -- Engine:   SQLite 3.45+ (WAL at runtime; switchable to DELETE + VACUUM for
 --           single-file portable distribution with zero external daemons)
--- Location: data/boresight.db (runtime artifact — never committed to git)
+-- Location: data/boresight.db (runtime artifact; never committed to git)
 --
 -- IMPORTANT FTS5 WRITE CONTRACT:
 --   All 6 external-content FTS5 tables below use AFTER INSERT / DELETE / UPDATE

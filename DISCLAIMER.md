@@ -24,7 +24,7 @@ You use Boresight **entirely at your own risk**. You are solely responsible for:
   program's active rules of engagement and safe-harbor policy) before testing any host,
   endpoint, or asset;
 - verifying that any discovered subdomain (Chaos attack-surface feed), CVE version match, or
-  Nuclei check is **explicitly in scope** — corpus presence is **never** a statement of
+  Nuclei check is **explicitly in scope**: corpus presence is **never** a statement of
   authorization or proof of exploitability;
 - treating all third-party vulnerability write-ups, payloads, Proof-of-Concept snippets, and
   Nuclei templates as **untrusted data** (never execute snippets directly on production hosts);

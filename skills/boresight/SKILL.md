@@ -1,9 +1,9 @@
 ---
 name: boresight
-description: Query and operate Boresight (100% local, zero-cloud offensive-security intelligence engine powered by ASMIE v0.4.0) via Stdio/HTTP MCP, zero-server Python SDK (BoresightKB), OpenAI-compatible /v1/* API, or CLI for bug bounty triage, feature test planning, WAF/SSRF/2FA bypass discovery, CVE/KEV/EPSS/Nuclei auditing, MITRE ATT&CK/OWASP/SigmaHQ purple-teaming, private pentest notes, and air-gapped intelligence.
+description: Query and operate Boresight v0.2.0 (100% local, zero-cloud offensive-security intelligence engine powered by ASMIE v0.4.0) via Stdio/HTTP MCP, zero-server Python SDK (BoresightKB), OpenAI /v1/*, Ollama /api/*, Anthropic /v1/messages, Command Deck /api/semantic-map, Rust/C99/Go/Node ARAG v1, or CLI for bug bounty triage, feature test planning, WAF/SSRF/2FA bypass discovery, CVE/KEV/EPSS/Nuclei auditing, MITRE ATT&CK/OWASP/SigmaHQ purple-teaming, private pentest notes, and air-gapped intelligence.
 ---
 
-# Boresight: Agent Skill Reference (`v0.1.0`)
+# Boresight: Agent Skill Reference (`v0.2.0`)
 
 Use this skill when performing **authorized** bug bounty reconnaissance, pre-submission finding triage, feature test planning, defense-bypass research, software-stack CVE auditing, purple-team threat modeling and SIEM detection design, private pentest note indexing, or air-gapped security intelligence backed by **Boresight** (`15,316` HackerOne reports, `43,082` passages, `10,088` entries across `11` lateral infosec feeds, `6,354` CVEs with CISA KEV/FIRST EPSS/Nuclei YAML, `2,006,593` Chaos subdomains, and `74,840` 384d Int8 vectors).
 
@@ -19,7 +19,8 @@ Use this skill when performing **authorized** bug bounty reconnaissance, pre-sub
 | **Streamable HTTP MCP** | `POST http://127.0.0.1:8787/api/mcp` | Yes (`boresight serve`) | Shared workspaces, JSON-RPC batch calls, multi-agent HTTP pipelines |
 | **In-Process Python SDK** | `from boresight.sdk import BoresightKB` | No | Custom Python scripts, CI SARIF gates, Red/Blue tabletops, `<15 ms` matrix queries |
 | **CLI (`boresight`)** | `.venv/bin/boresight search\|ask\|triage\|...` | No | Shell pipelines (`--format json\|jsonl\|md`), Markdown briefs, private note indexing, pack verification |
-| **OpenAI-Compatible API** | `http://127.0.0.1:8787/v1` | Yes (`boresight serve`) | Drop-in `ChatOpenAI`, CrewAI, AutoGen, or OpenAI SDK clients (`boresight-analyst` RAG + local 384d embeddings) |
+| **OpenAI / Ollama / Anthropic APIs** | `http://127.0.0.1:8787` (`/v1/*`, `/api/*`, `/v1/messages`) | Yes (`boresight serve`) | Drop-in `ChatOpenAI`, Open WebUI, Continue.dev, Aider, `ChatOllama`, Anthropic SDK (`boresight-analyst` RAG + local 384d embeddings) |
+| **Command Deck & Native `ARAG v1`** | `/api/semantic-map`, `vectors/asmie_rag_v1.bin` | Optional | 18,972-point semantic map (`15.7 ms` warm) & zero-copy Rust (`2.04 ms`) / C99 / Go / Node vector search |
 
 Always set `BORESIGHT_OFFLINE=1` during runtime operations.
 

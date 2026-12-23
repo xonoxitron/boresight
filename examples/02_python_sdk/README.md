@@ -1,6 +1,6 @@
-# 02 — In-Process Python SDK Examples (`BoresightKB`)
+# 02: In-Process Python SDK Examples (`BoresightKB`)
 
-All 8 scripts in this directory embed **Boresight** directly in-process via `from boresight.sdk import BoresightKB` — **no HTTP server, no background daemon, no external network calls**.
+All 8 scripts in this directory embed **Boresight** directly in-process via `from boresight.sdk import BoresightKB`: **no HTTP server, no background daemon, no external network calls**.
 
 Every read-only example opens `data/boresight.db` with `readonly=True` and sets `BORESIGHT_OFFLINE=1`. Example `07_private_pentest_notes.py` makes a WAL-safe isolated copy in `/tmp` via `sqlite3.Connection.backup()` and cleans it up automatically so `data/boresight.db` stays completely untouched.
 

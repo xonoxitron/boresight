@@ -33,23 +33,23 @@ def _sse_event(event: str, data: Any) -> str:
 
 
 class SemanticSearchBody(BaseModel):
-    query: str
+    query: str = Field(..., min_length=1, max_length=4096)
     scope: str = "all"
-    source: Optional[str] = None
+    source: Optional[str] = Field(default=None, max_length=128)
     mode: str = "hybrid"
     rrf_k: Optional[int] = Field(default=None, ge=1, le=500)
     alpha: Optional[float] = Field(default=None, ge=0.0, le=1.0)
-    topic: Optional[str] = None
-    program: Optional[str] = None
-    min_severity: Optional[str] = None
-    status: Optional[str] = None
+    topic: Optional[str] = Field(default=None, max_length=200)
+    program: Optional[str] = Field(default=None, max_length=200)
+    min_severity: Optional[str] = Field(default=None, max_length=32)
+    status: Optional[str] = Field(default=None, max_length=64)
     limit: int = Field(default=10, ge=1, le=50)
 
 
 class AskBody(BaseModel):
-    question: str
-    program: Optional[str] = None
-    topic: Optional[str] = None
+    question: str = Field(..., min_length=1, max_length=4096)
+    program: Optional[str] = Field(default=None, max_length=200)
+    topic: Optional[str] = Field(default=None, max_length=200)
     scope: str = "all"
     mode: str = "hybrid"
     limit: int = Field(default=6, ge=1, le=20)
@@ -59,10 +59,10 @@ class AskBody(BaseModel):
 
 
 class AgentRunBody(BaseModel):
-    prompt: str
-    session_id: Optional[str] = None
+    prompt: str = Field(..., min_length=1, max_length=4096)
+    session_id: Optional[str] = Field(default=None, max_length=128)
     mode: str = "agent"
-    program: Optional[str] = None
+    program: Optional[str] = Field(default=None, max_length=200)
     max_steps: int = Field(default=3, ge=1, le=6)
     max_tokens: int = Field(default=640, ge=64, le=2048)
     temperature: float = Field(default=0.15, ge=0.0, le=1.5)
@@ -70,22 +70,22 @@ class AgentRunBody(BaseModel):
 
 
 class TriageBody(BaseModel):
-    title: str
-    description: str
-    program: Optional[str] = None
-    weakness: Optional[str] = None
-    severity_claim: Optional[str] = None
+    title: str = Field(..., min_length=1, max_length=600)
+    description: str = Field(default="", max_length=16_384)
+    program: Optional[str] = Field(default=None, max_length=200)
+    weakness: Optional[str] = Field(default=None, max_length=200)
+    severity_claim: Optional[str] = Field(default=None, max_length=32)
 
 
 class CustomDocBody(BaseModel):
-    slug: str
-    title: str
-    content: str
-    program: Optional[str] = None
-    vuln_class: Optional[str] = None
-    severity: Optional[str] = None
+    slug: str = Field(..., min_length=1, max_length=128)
+    title: str = Field(..., min_length=1, max_length=400)
+    content: str = Field(..., min_length=1, max_length=200_000)
+    program: Optional[str] = Field(default=None, max_length=200)
+    vuln_class: Optional[str] = Field(default=None, max_length=64)
+    severity: Optional[str] = Field(default=None, max_length=32)
     tags: List[str] = Field(default_factory=list)
-    source_path: Optional[str] = None
+    source_path: Optional[str] = Field(default=None, max_length=512)
 
 
 def build_v1_router() -> APIRouter:
@@ -130,22 +130,27 @@ def build_v1_router() -> APIRouter:
     # ---- Hybrid Semantic + BM25 RRF Search ----
     @router.post("/semantic_search")
     async def semantic_search_post(body: SemanticSearchBody, request: Request) -> Dict[str, Any]:
+        if not body.query.strip():
+            raise HTTPException(status_code=400, detail="query must be non-empty.")
         se: HybridSearchEngine = request.app.state.search_engine
         db: Database = request.app.state.db
         t0 = time.perf_counter()
-        res = se.hybrid_search(
-            body.query,
-            scope=body.scope,
-            source=body.source,
-            mode=body.mode,
-            rrf_k=body.rrf_k,
-            alpha=body.alpha,
-            topic=body.topic,
-            program=body.program,
-            min_severity=body.min_severity,
-            status=body.status,
-            limit=body.limit,
-        )
+        try:
+            res = se.hybrid_search(
+                body.query,
+                scope=body.scope,
+                source=body.source,
+                mode=body.mode,
+                rrf_k=body.rrf_k,
+                alpha=body.alpha,
+                topic=body.topic,
+                program=body.program,
+                min_severity=body.min_severity,
+                status=body.status,
+                limit=body.limit,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
         rcpt = record_receipt(
             db,
             caller="rest",
@@ -160,18 +165,20 @@ def build_v1_router() -> APIRouter:
     @router.get("/semantic_search")
     async def semantic_search_get(
         request: Request,
-        query: str = Query(..., alias="query"),
-        scope: str = "all",
-        source: Optional[str] = None,
-        mode: str = "hybrid",
-        rrf_k: Optional[int] = None,
-        alpha: Optional[float] = None,
-        topic: Optional[str] = None,
-        program: Optional[str] = None,
-        min_severity: Optional[str] = None,
-        status: Optional[str] = None,
-        limit: int = 10,
+        query: str = Query(..., alias="query", min_length=1, max_length=4096),
+        scope: str = Query(default="all", max_length=32),
+        source: Optional[str] = Query(default=None, max_length=128),
+        mode: str = Query(default="hybrid", max_length=32),
+        rrf_k: Optional[int] = Query(default=None, ge=1, le=500),
+        alpha: Optional[float] = Query(default=None, ge=0.0, le=1.0),
+        topic: Optional[str] = Query(default=None, max_length=200),
+        program: Optional[str] = Query(default=None, max_length=200),
+        min_severity: Optional[str] = Query(default=None, max_length=32),
+        status: Optional[str] = Query(default=None, max_length=64),
+        limit: int = Query(default=10, ge=1, le=50),
     ) -> Dict[str, Any]:
+        if not query.strip():
+            raise HTTPException(status_code=400, detail="query must be non-empty.")
         body = SemanticSearchBody(
             query=query,
             scope=scope,
@@ -183,7 +190,7 @@ def build_v1_router() -> APIRouter:
             program=program,
             min_severity=min_severity,
             status=status,
-            limit=max(1, min(50, limit)),
+            limit=limit,
         )
         return await semantic_search_post(body, request)
 
@@ -193,6 +200,8 @@ def build_v1_router() -> APIRouter:
         request: Request,
         limit: int = Query(default=8, ge=1, le=30),
     ) -> Dict[str, Any]:
+        if report_id <= 0:
+            raise HTTPException(status_code=400, detail="report_id must be a positive integer.")
         se: HybridSearchEngine = request.app.state.search_engine
         res = se.similar_reports(report_id, limit=limit)
         if not res.get("found"):
@@ -202,6 +211,8 @@ def build_v1_router() -> APIRouter:
     # ---- Grounded Local Q&A (/ask) ----
     @router.post("/ask")
     async def ask_endpoint(body: AskBody, request: Request) -> Any:
+        if not body.question.strip():
+            raise HTTPException(status_code=400, detail="question must be non-empty.")
         rt: ToolRuntime = request.app.state.tools
         llm: AsmieRuntime = request.app.state.llm
         if not llm.available:
@@ -242,6 +253,8 @@ def build_v1_router() -> APIRouter:
     # ---- Multi-Step ReAct Agent (/agent/run) & Sessions ----
     @router.post("/agent/run")
     async def agent_run(body: AgentRunBody, request: Request) -> Any:
+        if not body.prompt.strip():
+            raise HTTPException(status_code=400, detail="prompt must be non-empty.")
         rt: ToolRuntime = request.app.state.tools
         llm: AsmieRuntime = request.app.state.llm
         if not llm.available:
@@ -302,7 +315,10 @@ def build_v1_router() -> APIRouter:
 
     @router.delete("/agent/sessions/{session_id}")
     async def agent_session_delete(session_id: str, request: Request) -> Dict[str, Any]:
-        ok = delete_session(request.app.state.db, session_id)
+        try:
+            ok = delete_session(request.app.state.db, session_id)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
         if not ok:
             raise HTTPException(status_code=404, detail=f"Session {session_id} not found.")
         return {"deleted": True, "session_id": session_id}
@@ -329,6 +345,8 @@ def build_v1_router() -> APIRouter:
     # ---- Pre-Submission Triage ----
     @router.post("/triage")
     async def triage_endpoint(body: TriageBody, request: Request) -> Dict[str, Any]:
+        if not body.title.strip():
+            raise HTTPException(status_code=400, detail="title must be non-empty.")
         rt: ToolRuntime = request.app.state.tools
         llm: AsmieRuntime = request.app.state.llm
         if not llm.available:
@@ -347,10 +365,10 @@ def build_v1_router() -> APIRouter:
     @router.get("/docs")
     async def docs_list(
         request: Request,
-        program: Optional[str] = None,
-        vuln_class: Optional[str] = None,
+        program: Optional[str] = Query(default=None, max_length=200),
+        vuln_class: Optional[str] = Query(default=None, max_length=64),
         limit: int = Query(default=50, ge=1, le=200),
-        offset: int = Query(default=0, ge=0),
+        offset: int = Query(default=0, ge=0, le=1_000_000),
     ) -> Dict[str, Any]:
         return list_custom_docs(
             request.app.state.db, program=program, vuln_class=vuln_class, limit=limit, offset=offset
@@ -372,6 +390,8 @@ def build_v1_router() -> APIRouter:
                 tags=body.tags,
                 source_path=body.source_path,
             )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         embedded = False
@@ -384,6 +404,8 @@ def build_v1_router() -> APIRouter:
 
     @router.get("/docs/{slug}")
     async def docs_get(slug: str, request: Request) -> Dict[str, Any]:
+        if not slug.strip() or len(slug) > 128 or ".." in slug or "\x00" in slug:
+            raise HTTPException(status_code=400, detail="Invalid custom doc slug.")
         doc = get_custom_doc(request.app.state.db, slug)
         if not doc:
             raise HTTPException(status_code=404, detail=f"Custom doc '{slug}' not found.")
@@ -391,7 +413,12 @@ def build_v1_router() -> APIRouter:
 
     @router.delete("/docs/{slug}")
     async def docs_delete(slug: str, request: Request) -> Dict[str, Any]:
-        ok = delete_custom_doc(request.app.state.db, slug)
+        if not slug.strip() or len(slug) > 128 or ".." in slug or "\x00" in slug:
+            raise HTTPException(status_code=400, detail="Invalid custom doc slug.")
+        try:
+            ok = delete_custom_doc(request.app.state.db, slug)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
         if not ok:
             raise HTTPException(status_code=404, detail=f"Custom doc '{slug}' not found.")
         request.app.state.search_engine.invalidate("custom_docs")
@@ -454,7 +481,7 @@ def build_v1_router() -> APIRouter:
         try:
             out = rt.execute(tdef.name, args, caller="rest", record_audit=True)
             return JSONResponse(out["data"])
-        except ToolError as exc:
+        except (ToolError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
     @router.post("/{tool}")
@@ -478,7 +505,7 @@ def build_v1_router() -> APIRouter:
         try:
             out = rt.execute(tdef.name, args, caller="rest", record_audit=True)
             return JSONResponse(out["data"])
-        except ToolError as exc:
+        except (ToolError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
     return router

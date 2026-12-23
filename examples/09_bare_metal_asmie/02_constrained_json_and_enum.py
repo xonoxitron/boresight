@@ -3,10 +3,10 @@
 
 Demonstrates ASMIE v0.4.0's native finite-state-machine grammar constraints directly
 on real disclosed HackerOne reports loaded read-only from `data/portable/latest/boresight.db`:
-  - **Part A — RFC 8259 Constrained JSON (`json_mode=True` & `AsmieGrammar.json()`)**:
+  - **Part A: RFC 8259 Constrained JSON (`json_mode=True` & `AsmieGrammar.json()`)**:
     Forces the LLM token logits to emit strictly valid RFC 8259 JSON (zero markdown
     fences, zero trailing commentary) for structured vulnerability triage extraction.
-  - **Part B — Closed-Set 18-Class ENUM (`AsmieGrammar.enum(CLASS_ORDER)`)**:
+  - **Part B: Closed-Set 18-Class ENUM (`AsmieGrammar.enum(CLASS_ORDER)`)**:
     Constrains generation strictly to Boresight's 18 canonical vulnerability classes
     (`XSS`, `CSRF`, `SSRF`, `SQLI`, `IDOR`, `RCE`, `TRAV`, `AUTH`, `ACL`, `INFO`,
     `REDIR`, `LOGIC`, `MEM`, `DOS`, `INJ`, `CRYPTO`, `CONF`, `OTHER`), reusing an

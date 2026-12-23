@@ -47,7 +47,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 echo "================================================================================"
-echo "  BORESIGHT CLI — Bug Bounty Hunt Workflow (100% Offline)"
+echo "  BORESIGHT CLI: Bug Bounty Hunt Workflow (100% Offline)"
 echo "================================================================================"
 echo "  Program : $PROGRAM"
 echo "  Focus   : $FOCUS"
@@ -110,7 +110,7 @@ echo ""
 
 # Assemble full Markdown hunt dossier
 {
-  echo "# Bug Bounty Hunt Dossier — $PROGRAM"
+  echo "# Bug Bounty Hunt Dossier: $PROGRAM"
   echo ""
   echo "- **Focus**: \`$FOCUS\`"
   echo "- **Mode**: 100% Offline (\`BORESIGHT_OFFLINE=1\`)"

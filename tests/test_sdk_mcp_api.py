@@ -525,7 +525,7 @@ def test_cli_doctor_search_and_ask(live_db_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 7. Lateral 11-Source Matrix Verification (SDK, REST, MCP, CLI — 0 leaks)
+# 7. Lateral 11-Source Matrix Verification (SDK, REST, MCP, CLI - 0 leaks)
 # ---------------------------------------------------------------------------
 
 

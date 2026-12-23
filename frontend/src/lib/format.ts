@@ -11,7 +11,7 @@ export const clip = (t: string, n: number): string =>
   t.length > n ? t.slice(0, n - 1) + "…" : t;
 
 export const pct = (ratio: number | null | undefined, digits = 1): string => {
-  if (ratio == null || !Number.isFinite(ratio)) return "—";
+  if (ratio == null || !Number.isFinite(ratio)) return "-";
   return `${(ratio * 100).toFixed(digits)}%`;
 };
 
@@ -27,7 +27,7 @@ export const day = (d: string | null | undefined): string | null => {
 };
 
 export const shortHash = (h: string | null | undefined, head = 6, tail = 4): string => {
-  if (!h) return "—";
+  if (!h) return "-";
   if (h.length <= head + tail + 1) return h;
   return `${h.slice(0, head)}…${h.slice(-tail)}`;
 };

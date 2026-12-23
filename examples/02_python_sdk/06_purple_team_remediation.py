@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""06 — End-to-End Red-to-Blue Purple-Team Remediation & Detection Dossier (Python SDK).
+"""06: End-to-End Red-to-Blue Purple-Team Remediation & Detection Dossier (Python SDK).
 
 Connects offensive exploitation reality directly to defensive engineering,
 verification testing, and SIEM detection in one offline pass:
@@ -79,7 +79,7 @@ def main() -> int:
             md.append("\n### Known Defense Bypass Patterns")
             for b in bypasses["results"]:
                 md.append(
-                    f"- **#{b['id']}** ({b['program']}) — Got past: `{', '.join(b['got_past'])}` — {b['title']}"
+                    f"- **#{b['id']}** ({b['program']}) - Got past: `{', '.join(b['got_past'])}`: {b['title']}"
                 )
                 if b.get("payloads"):
                     md.append(f"  - Payload sample: `{clip(b['payloads'][0], 110)}`")

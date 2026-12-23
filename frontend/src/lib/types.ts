@@ -470,3 +470,139 @@ export type PayloadPassage = {
   text: string;
   url: string;
 };
+
+/* --- Boresight v0.2.0 Precision Optical Command Deck Types --- */
+
+export type DeckLens = "semantic" | "polar" | "chains" | "programs" | "cves";
+
+export type LateralLinkItem = {
+  id?: number | string;
+  title: string;
+  source: string;
+  topic?: string;
+  path?: string;
+  snippet?: string;
+  score?: number;
+  class_id?: string | null;
+  x?: number | null;
+  y?: number | null;
+};
+
+export type SemanticCluster = {
+  id: string;
+  name: string;
+  count: number;
+  bounty: number;
+  x: number;
+  y: number;
+  top_cwe?: string | null;
+  lateral_links: {
+    attack: LateralLinkItem[];
+    owasp: LateralLinkItem[];
+    sigma: LateralLinkItem[];
+  };
+};
+
+export type SemanticMapPoint = {
+  id: number | string;
+  x: number;
+  y: number;
+  clsIdx: number;
+  clsId: string;
+  sevIdx: number;
+  bounty: number;
+  votes: number;
+  kind: 0 | 1 | 2; // 0 = H1 report, 1 = lateral technique, 2 = CISA KEV CVE
+  prog: string;
+  title: string;
+  src: string;
+  topic?: string;
+};
+
+export type SemanticMapResponse = {
+  meta: {
+    total_reports: number;
+    total_lateral: number;
+    total_kev: number;
+    projection: string;
+    dim_in: number;
+    variance_explained: [number, number];
+    computed_ms: number;
+  };
+  classes: { id: string; name: string }[];
+  sources: string[];
+  severities: string[];
+  clusters: SemanticCluster[];
+  points: SemanticMapPoint[];
+};
+
+export type SemanticNeighborNode = {
+  id: number;
+  title: string;
+  program: string | null;
+  class_id: string | null;
+  weakness: string | null;
+  severity: string | null;
+  bounty: number | null;
+  votes: number;
+  similarity: number;
+  x: number | null;
+  y: number | null;
+};
+
+export type SemanticNeighborsResponse = {
+  report_id: number;
+  center: { x: number; y: number } | null;
+  neighbors: SemanticNeighborNode[];
+  lateral: LateralLinkItem[];
+};
+
+export type ProgramMatrixRow = {
+  name: string;
+  handle: string;
+  reports: number;
+  full_writeups: number;
+  total_bounty: number;
+  median_bounty: number;
+  max_bounty: number;
+  valid_rate: number;
+  top_class: string;
+  classes?: [string, number][];
+  sev_counts: [number, number, number, number, number];
+  subdomains: number;
+  logo_file: string | null;
+};
+
+export type ProgramMatrixResponse = {
+  total: number;
+  programs: ProgramMatrixRow[];
+};
+
+export type CveMatrixPoint = {
+  id: string;
+  year: number;
+  epss: number;
+  cvss: number | null;
+  kev: boolean;
+  has_check: boolean;
+  sev_idx: number;
+  product: string;
+  name: string;
+};
+
+export type CveMatrixResponse = {
+  total: number;
+  kev_count: number;
+  check_count: number;
+  points: CveMatrixPoint[];
+};
+
+export type DeckSelection =
+  | { kind: "report"; id: number; title?: string; program?: string | null; classId?: string | null; x?: number; y?: number }
+  | { kind: "class"; id: string; name?: string }
+  | { kind: "weakness"; classId: string; name: string; count?: number; bounty?: number }
+  | { kind: "chain_edge"; source: string; target: string; count: number }
+  | { kind: "program"; name: string; row?: ProgramMatrixRow }
+  | { kind: "cve"; id: string; point?: CveMatrixPoint }
+  | { kind: "lateral"; id: number | string; title: string; source: string; topic?: string; classId?: string | null }
+  | null;

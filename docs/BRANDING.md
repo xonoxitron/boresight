@@ -1,6 +1,6 @@
-# Boresight — Brand & Visual Identity Specification
+# Boresight: Brand & Visual Identity Specification
 
-> **Status**: Canonical brand specification (replaces placeholder `cyber-asmie`).
+> **Status**: Canonical brand specification (`v0.2.0`, replaces placeholder `cyber-asmie`).
 > **Product**: **Boresight**
 > **CLI / Package**: `boresight`
 > **Tagline**: *"Every disclosed bug, zeroed to bare metal."*
@@ -23,7 +23,7 @@
 
 ### Why Boresight?
 
-1. **Literal Engineering Meaning**: *Boresighting* is the mechanical and optical calibration process that aligns a precision sight's reticle directly to the physical centerline of a bore, radar dish, or sensor axis — eliminating parallax, zeroing out drift, and locking every sighting directly to physical reality.
+1. **Literal Engineering Meaning**: *Boresighting* is the mechanical and optical calibration process that aligns a precision sight's reticle directly to the physical centerline of a bore, radar dish, or sensor axis: eliminating parallax, zeroing out drift, and locking every sighting directly to physical reality.
 2. **Bare-Metal Resonance**: Directly expresses what differentiates this platform from cloud-dependent security copilots. Reasoning runs natively on local silicon through ASMIE v0.4.0 (ISO C99 + hand-tuned AVX2/NEON/RVV assembly) with zero cloud APIs, zero OAuth, and zero telemetry drift.
 3. **Offensive-Security Gravitas**: Carries the seriousness of Tier-1 research instruments (comparable in tone to *Nuclei*, *Censys*, *Caido*, *Ghidra*, *Sliver*) without cliché `"cyber-"`, `"hex-"`, `"-gpt"`, `"-ai"`, or toy/hacker-movie aesthetics.
 4. **Visual Alignment**: Pairs naturally with the rotating radial-dial atlas, graduated tick bezel, live coordinate crosshair (`x 0000 y 0000`), and corner fiducial registration marks.
@@ -39,8 +39,8 @@ All candidate names were vetted via live web search across cybersecurity tooling
 | Rank | Candidate | CLI | Meaning / Metaphor | Web / PyPI / Security Collision Check | Verdict |
 |---|---|---|---|---|---|
 | **1 (Selected)** | **Boresight** | `boresight` | Optical-to-bore centerline calibration; zero drift, zero parallax | **Clear.** Zero cybersecurity, offensive-security, bug-bounty, threat-intel, LLM/MCP, or PyPI collisions. Only unrelated physical aerospace/drone hardware (*Boresight Ltd* UAV targets) and a small spacecraft attitude script (`tanagraspace/boresight`). | **Selected** |
-| **2 (Runner-Up #1)** | **Graticule** | `graticule` | Graduated reticle/coordinate scale etched onto optical sight glass | **Clear in security.** No standalone cybersecurity tool or PyPI security package. Minor noise from GIS/R mapping packages (`hypertidy/graticule`, Ruby gem) and an unrelated FFmpeg waveform filter advisory (`CVE-2026-151036`, `graticule_row()`). | **Runner-Up #1** — refined cartographic gravitas, slightly more passive than *Boresight* and overlaps with GIS terminology. |
-| **3 (Runner-Up #2)** | **Stator** | `stator` | Stationary bare-metal core surrounding a rotating rotor/dial | **Clear in security.** Zero cybersecurity or PyPI collisions; only an unrelated bioinformatics pipeline (`STATOR`). | **Runner-Up #2** — crisp 6-letter bare-metal identity, slightly less evocative of offensive sighting/cartography. |
+| **2 (Runner-Up #1)** | **Graticule** | `graticule` | Graduated reticle/coordinate scale etched onto optical sight glass | **Clear in security.** No standalone cybersecurity tool or PyPI security package. Minor noise from GIS/R mapping packages (`hypertidy/graticule`, Ruby gem) and an unrelated FFmpeg waveform filter advisory (`CVE-2026-151036`, `graticule_row()`). | **Runner-Up #1**: refined cartographic gravitas, slightly more passive than *Boresight* and overlaps with GIS terminology. |
+| **3 (Runner-Up #2)** | **Stator** | `stator` | Stationary bare-metal core surrounding a rotating rotor/dial | **Clear in security.** Zero cybersecurity or PyPI collisions; only an unrelated bioinformatics pipeline (`STATOR`). | **Runner-Up #2**: crisp 6-letter bare-metal identity, slightly less evocative of offensive sighting/cartography. |
 
 ### Eliminated Candidates (Collisions Found)
 
@@ -67,17 +67,17 @@ All colors are defined as CSS custom properties in `frontend/src/styles/tokens.c
 
 | Token | Hex | RGB | Role |
 |---|---|---|---|
-| `--bg` | `#11110e` | `17, 17, 14` | Primary canvas — machined anodized dark charcoal |
+| `--bg` | `#11110e` | `17, 17, 14` | Primary canvas: machined anodized dark charcoal |
 | `--panel` | `#171612` | `23, 22, 18` | Analyst workbench drawer, side inspector, code blocks |
 | `--raise` | `#201e18` | `32, 30, 24` | Elevated controls, segmented nav pills, input wells |
 | `--line` | `#322f25` | `50, 47, 37` | Hairline borders, bezel rings, tick marks, dividers |
 | `--line-hi` | `#4d4839` | `77, 72, 57` | Active ticks, focused borders, subtle radial arcs |
-| `--ink` | `#efe6d0` | `239, 230, 208` | Primary typography — warm phosphor parchment |
+| `--ink` | `#efe6d0` | `239, 230, 208` | Primary typography: warm phosphor parchment |
 | `--dim` | `#918a77` | `145, 138, 119` | Secondary labels, timestamps, muted metadata |
-| `--signal` | `#ff622e` | `255, 98, 46` | Primary accent — bore-calibration vermilion (active focus, bezier attack-chain pulses, program footprint overlay, focus rings, selection) |
+| `--signal` | `#ff622e` | `255, 98, 46` | Primary accent: bore-calibration vermilion (active focus, bezier attack-chain pulses, Optical Starburst vectors, focus rings, selection) |
 | `--kev` | `#ff3b30` | `255, 59, 48` | Critical / Exploited-in-the-wild crimson (CISA KEV markers, critical severity pips, high duplicate-risk alert) |
 | `--amber` | `#e6a83a` | `230, 168, 58` | Medium/elevated warning (EPSS >= 10%, informative/N/A risk caution, medium severity) |
-| `--local` | `#5ec98b` | `94, 201, 139` | **Boresight signature state** — 100% local/offline lock, verified `HMAC-SHA256` tool receipts, active ASMIE SIMD backend badge |
+| `--local` | `#5ec98b` | `94, 201, 139` | **Boresight signature state**: 100% local/offline lock, verified `HMAC-SHA256` tool receipts, active ASMIE SIMD backend badge |
 
 #### Severity & Risk Dot Scale (Canvas & UI)
 
@@ -89,11 +89,11 @@ All colors are defined as CSS custom properties in `frontend/src/styles/tokens.c
 | `3` | High / Ready Check (Nuclei) | `#ff622e` | `0.95` signal vermilion |
 | `4` | Critical / Exploited (CISA KEV) | `#ff3b30` | `1.00` KEV crimson (filled = Nuclei check, hollow ring = manual verify) |
 
-### 3.2 Typography (100% Local — Zero Remote Font Requests)
+### 3.2 Typography (100% Local · Zero Remote Font Requests)
 
 Boresight NEVER loads fonts from Google Fonts or any external CDN. All font files are vendored locally in `frontend/public/fonts/` and declared via local `@font-face` rules:
 
-1. **Primary Instrument Face**: Self-hosted **Recursive** variable WOFF2 (SIL OFL) — enables seamless `font-variation-settings: "MONO" 0` (editorial sans for report write-ups and analyst prose), `"MONO" 0.5` (semi-mono for radial SVG labels, HUD readouts, buttons, and footer), and `"MONO" 1` (strict monospace for HTTP requests, payloads, CVEs, and HMAC receipts).
+1. **Primary Instrument Face**: Self-hosted **Recursive** variable WOFF2 (SIL OFL), enabling seamless `font-variation-settings: "MONO" 0` (editorial sans for report write-ups and analyst prose), `"MONO" 0.5` (semi-mono for Command Deck SVG labels, HUD readouts, buttons, and footer), and `"MONO" 1` (strict monospace for HTTP requests, payloads, CVEs, and HMAC receipts).
 2. **Fallback Stack**:
    - Prose: `"Recursive", ui-sans-serif, system-ui, -apple-system, sans-serif`
    - Technical / Code: `"Recursive", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace`
@@ -123,10 +123,11 @@ A crisp 1px-stroke vector reticle (viewBox `0 0 32 32`, crisp at 20px–64px):
 3. **Live Coordinate & Bare-Metal Telemetry Strip**:
    - Bottom-left subtle mono readout: `x 0000 y 0000` cursor coordinates (on desktop atlas) alongside a live local-attestation pill: `● LOCAL · ASMIE v0.4.0 · AVX2-FMA · 0 CLOUD` (emerald `--local` indicator).
 4. **Cryptographic Receipt Chips**: Every local agent tool invocation and triage response displays a compact expandable receipt pill (`HMAC ✓ 8f3a…c912 · 14ms`) proving deterministic execution against the local SQLite corpus.
-5. **Interactive Radial-Dial Atlas**:
-   - Unified HTML5 `<canvas>` (high-DPI dots, arcs, bezier webs, animated vermilion signal pulses) + crisp `<svg>` overlay (semi-mono labels and hit targets).
-   - Phyllotaxis sunflower disc bloom (`GOLD = 2.39996323 rad`) when opening any weakness strip or KEV cluster.
-   - Slide-over **Local Analyst Drawer** (`440px` right dock) shares the stage with the dial without breaking camera centering — clicking any node injects structured context (`class`, `program`, `report #id`, or `CVE-*`) directly into ASMIE.
+5. **5-Lens Precision Optical Command Deck (`v0.2.0`)**:
+   - **Lens 1 (`Semantic Map`)**: High-DPI `<canvas>` 2D PCA projection of `18,972` vectors (`15,316` H1 + `1,793` lateral + `1,863` KEV) with smooth `tanh` normalization, collision-resolved cluster beacons, and live vermilion/emerald **Optical Starburst** neighbor inspection on click.
+   - **Lens 2 (`Optical Polar`)**: Original 72-tick concentric optical reticle echoing `BoresightMark` with 18 class arcs, proportional outer weakness ring, and 360-degree drill-down focus.
+   - **Lens 3 (`Attack Chains`)**, **Lens 4 (`Programs` Squarified Treemap)**, and **Lens 5 (`CVE Risk` Year × log-EPSS Matrix)**.
+   - Collapsible **360px Live Intelligence Rail** + slide-over **Local Analyst Drawer** (`440px` right dock) share the stage without breaking camera centering: clicking any node injects structured context (`class`, `program`, `report #id`, or `CVE-*`) with cross-linked **MITRE ATT&CK / OWASP CheatSheets / SigmaHQ** tabs directly into ASMIE.
 
 ### 3.5 Editorial Voice & Copywriting Rules
 

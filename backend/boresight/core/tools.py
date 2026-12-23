@@ -61,10 +61,14 @@ _COLS_R = (
 )
 
 
-def _str(v: Any) -> Optional[str]:
+def _str(v: Any, max_len: int = 4096) -> Optional[str]:
     if isinstance(v, str):
-        s = v.strip()
-        return s if s else None
+        s = v.replace("\x00", "").strip()
+        if not s:
+            return None
+        if len(s) > max_len:
+            raise ToolError(f"Input exceeds maximum length of {max_len} characters.")
+        return s
     return None
 
 
@@ -478,14 +482,17 @@ class ToolRuntime:
             if (sort == "votes" or not match)
             else "rank, votes DESC"
         )
-        total = int(self.db.fetchone(f"SELECT COUNT(*) AS n FROM reports {join} {w_sql}", tuple(args))["n"])
-        rows = [
-            dict(r)
-            for r in self.db.fetchall(
-                f"SELECT {_COLS} FROM reports {join} {w_sql} ORDER BY {order} LIMIT ? OFFSET ?",
-                tuple(args + [limit, offset]),
-            )
-        ]
+        try:
+            total = int(self.db.fetchone(f"SELECT COUNT(*) AS n FROM reports {join} {w_sql}", tuple(args))["n"])
+            rows = [
+                dict(r)
+                for r in self.db.fetchall(
+                    f"SELECT {_COLS} FROM reports {join} {w_sql} ORDER BY {order} LIMIT ? OFFSET ?",
+                    tuple(args + [limit, offset]),
+                )
+            ]
+        except Exception:
+            return {"total": 0, "label": label, "reports": [], "close": []}
 
         close: List[Dict[str, Any]] = []
         loose = fts_query(query, in_writeups, any_word=True) if (match and offset == 0 and len(rows) < limit and query) else None
@@ -495,13 +502,16 @@ class ToolRuntime:
                 skip_w = f"{w_sql} AND reports.id NOT IN ({skip_ids})" if w_sql else f"WHERE reports.id NOT IN ({skip_ids})"
             else:
                 skip_w = w_sql
-            close = [
-                dict(r)
-                for r in self.db.fetchall(
-                    f"SELECT {_COLS} FROM reports {join} {skip_w} ORDER BY rank, votes DESC LIMIT ?",
-                    tuple([loose] + args[1:] + [limit - len(rows)]),
-                )
-            ]
+            try:
+                close = [
+                    dict(r)
+                    for r in self.db.fetchall(
+                        f"SELECT {_COLS} FROM reports {join} {skip_w} ORDER BY rank, votes DESC LIMIT ?",
+                        tuple([loose] + args[1:] + [limit - len(rows)]),
+                    )
+                ]
+            except Exception:
+                close = []
         return {
             "total": total,
             "label": label,
@@ -1682,22 +1692,49 @@ def _h_semantic_search(rt: ToolRuntime, a: Dict[str, Any]) -> Dict[str, Any]:
     scope = _str(a.get("scope")) or "all"
     mode = _str(a.get("mode")) or "hybrid"
     source = _str(a.get("source"))
-    rrf_k = _int(a.get("rrf_k"), rt.db.settings.rrf_k, 1, 500)
-    alpha = _float(a.get("alpha"), rt.db.settings.rrf_alpha, 0.0, 1.0)
+    raw_k = a.get("rrf_k")
+    if raw_k is not None and str(raw_k).strip() != "":
+        if isinstance(raw_k, bool):
+            raise ToolError("rrf_k must be an integer between 1 and 500.")
+        try:
+            rrf_k = int(raw_k)
+        except (TypeError, ValueError) as exc:
+            raise ToolError("rrf_k must be an integer between 1 and 500.") from exc
+        if rrf_k < 1 or rrf_k > 500:
+            raise ToolError("rrf_k must be an integer between 1 and 500.")
+    else:
+        rrf_k = rt.db.settings.rrf_k
+
+    raw_a = a.get("alpha")
+    if raw_a is not None and str(raw_a).strip() != "":
+        if isinstance(raw_a, bool):
+            raise ToolError("alpha must be a finite float between 0.0 and 1.0.")
+        try:
+            alpha = float(raw_a)
+        except (TypeError, ValueError) as exc:
+            raise ToolError("alpha must be a finite float between 0.0 and 1.0.") from exc
+        if not math.isfinite(alpha) or alpha < 0.0 or alpha > 1.0:
+            raise ToolError("alpha must be a finite float between 0.0 and 1.0.")
+    else:
+        alpha = rt.db.settings.rrf_alpha
+
     limit = _int(a.get("limit"), 10, 1, 30)
-    res = rt.search_engine.hybrid_search(
-        q,
-        scope=scope,
-        mode=mode,
-        rrf_k=rrf_k,
-        alpha=alpha,
-        topic=_str(a.get("topic")),
-        program=_str(a.get("program")),
-        min_severity=_str(a.get("min_severity")),
-        status=_str(a.get("status")),
-        source=source,
-        limit=limit,
-    )
+    try:
+        res = rt.search_engine.hybrid_search(
+            q,
+            scope=scope,
+            mode=mode,
+            rrf_k=rrf_k,
+            alpha=alpha,
+            topic=_str(a.get("topic")),
+            program=_str(a.get("program")),
+            min_severity=_str(a.get("min_severity")),
+            status=_str(a.get("status")),
+            source=source,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
     hits = res["results"]
     if not hits:
         text = f'No {res["effective_mode"]} results matched "{q}" in scope={scope}' + (f" source={source}." if source else ".")
@@ -1727,7 +1764,7 @@ def _h_semantic_search(rt: ToolRuntime, a: Dict[str, Any]) -> Dict[str, Any]:
                 )
             elif sc == "custom_docs":
                 lines.append(
-                    f"- [custom_doc] {h['slug']} — {h['title']} ({score_txt})\n"
+                    f"- [custom_doc] {h['slug']}: {h['title']} ({score_txt})\n"
                     f"  {_excerpt(h.get('snippet') or '', 220)}"
                 )
             elif sc == "techniques":
@@ -1753,7 +1790,7 @@ def _h_similar_reports(rt: ToolRuntime, a: Dict[str, Any]) -> Dict[str, Any]:
     res = rt.search_engine.similar_reports(rid, limit=limit)
     if not res.get("found"):
         raise ToolError(f"Report {rid} is not in the local library.")
-    lines = [f"# Similar reports to #{rid} — {res['title']} ({res['method']})"]
+    lines = [f"# Similar reports to #{rid}: {res['title']} ({res['method']})"]
     for n in res["neighbors"]:
         sim = f"sim={n['similarity']:.3f}" if n.get("similarity") is not None else "related"
         lines.append(f"- #{n['id']} {n['title']} ({n.get('program') or ''}, {n.get('severity') or 'n/a'}, {sim})")

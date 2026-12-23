@@ -155,7 +155,7 @@ def format_tabletop_markdown(
         "",
         "---",
         "",
-        "## 1. RED TEAM — Offensive Attack Plan",
+        "## 1. RED TEAM: Offensive Attack Plan",
         f"Top ranked bug class for this feature: **{red['top_class']}** "
         f"({red['plan'].get('total_reports', 0)} matching H1 disclosures).",
         "",
@@ -163,7 +163,7 @@ def format_tabletop_markdown(
     ]
     for c in red["plan"].get("classes", [])[:4]:
         lines.append(
-            f"- **{c['vuln_class']}** — {c['reports']} reports ({c['share']}%, lift={c['vs_usual']}x)"
+            f"- **{c['vuln_class']}** - {c['reports']} reports ({c['share']}%, lift={c['vs_usual']}x)"
         )
 
     lines.append("\n### High-Signal Disclosed Precedents & Defense Bypasses")
@@ -174,7 +174,7 @@ def format_tabletop_markdown(
         )
     for bp in red["bypasses"].get("results", [])[:3]:
         lines.append(
-            f"- [Bypass] **#{bp['id']}** {bp['title']} ({bp.get('program') or 'n/a'}) — got past: {', '.join(bp.get('got_past', []))}"
+            f"- [Bypass] **#{bp['id']}** {bp['title']} ({bp.get('program') or 'n/a'}) - got past: {', '.join(bp.get('got_past', []))}"
         )
 
     lines.append("\n### HackTricks Methodology")
@@ -188,14 +188,14 @@ def format_tabletop_markdown(
     lines.append("\n### PayloadsAllTheThings Concrete Payloads")
     for p in red["patt"]:
         sample_pl = (p.get("payloads") or [""])[0].splitlines()[0][:90] if p.get("payloads") else ""
-        suffix = f" — `{sample_pl}`" if sample_pl else ""
+        suffix = f" - `{sample_pl}`" if sample_pl else ""
         lines.append(f"- **[{p.get('source')}] {p['topic']} > {p['section']}**{suffix}")
 
     lines.extend([
         "",
         "---",
         "",
-        "## 2. BLUE TEAM — Defense, Verification & Detection Countermeasures",
+        "## 2. BLUE TEAM: Defense, Verification & Detection Countermeasures",
         "",
         "### OWASP CheatSheets (Engineering Controls)",
     ])
@@ -222,7 +222,7 @@ def format_tabletop_markdown(
         else:
             lines.append(f"- {grp['technology']}: no ready Nuclei check matched")
     for c in blue["cves_semantic"][:2]:
-        lines.append(f"- [Semantic CVE] **{c['id']}** — {c['title']} ({c.get('severity') or 'n/a'})")
+        lines.append(f"- [Semantic CVE] **{c['id']}** - {c['title']} ({c.get('severity') or 'n/a'})")
 
     if exec_brief:
         lines.extend([

@@ -1,6 +1,6 @@
 # AGENTS.md: Boresight Engineering & Operational Contract
 
-This file defines the architectural invariants, directory boundaries, binary contracts, and required verification gates for autonomous coding and security agents working on **Boresight** (`v0.1.0`, `https://github.com/xonoxitron/boresight`).
+This file defines the architectural invariants, directory boundaries, binary contracts, and required verification gates for autonomous coding and security agents working on **Boresight** (`v0.2.0`, `https://github.com/xonoxitron/boresight`).
 
 ---
 
@@ -14,7 +14,7 @@ This file defines the architectural invariants, directory boundaries, binary con
    - **NEVER** call `ctx.generate(str)` or `model.tokenize(str)` on `Qwen2.5-Coder-3B-Instruct` (151,936 vocab): ASMIE's built-in C linear-scan tokenizer takes `4,764.48 ms` (**7,444x slower**) and does not collapse ChatML special tokens.
    - **ALWAYS** encode/decode via HuggingFace Rust `tokenizers` (`data/models/llm/qwen2.5-coder-3b-instruct.tokenizer.json`, `0.64 ms`, `<|im_start|>=151644`, `<|im_end|>=151645`) and invoke `ctx.generate_tokens(ids, stop_token_id=151645, ...)` / `ctx.eval_batch(ids, pos0)`.
    - Pin optimal CPU defaults: `threads=6` (physical cores; 12T is slower due to HT contention), `kv_dtype="i8"`, `max_seq_len=4096`, `max_batch_tokens=64`, `kv_sink_len=4`, `use_mmap=True`. Reserve `turboquant_kv=True` (`BORESIGHT_TURBOQUANT=1`) for `>16K` contexts.
-   - Resolve `libasmie.so` via `BORESIGHT_ASMIE_LIB` -> `ASMIE_LIB_PATH` -> `asmie/build/libasmie.so` -> `asmie/build/native/libasmie.so` -> system `libasmie.so`.
+   - Resolve the ASMIE shared library across Linux (`.so`), macOS (`.dylib`), and Windows (`.dll`) via `BORESIGHT_ASMIE_LIB` -> `ASMIE_LIB_PATH` -> `asmie/build/` -> `asmie/build/native/` -> system path.
 3. **SQLite WAL & FTS5 Write Contract (`db/schema.sql`)**:
    - All 6 external-content FTS5 tables (`reports_fts`, `sections_fts`, `techniques_fts`, `cves_fts`, `custom_docs_fts`, `bypasses_fts`) use `AFTER INSERT / DELETE / UPDATE` triggers.
    - **ALWAYS** upsert using `INSERT ... ON CONFLICT(...) DO UPDATE SET ...`. **NEVER** use `INSERT OR REPLACE` on FTS5-indexed tables (or rebuild via `INSERT INTO <tbl>_fts(<tbl>_fts) VALUES ('rebuild')` after bulk loads).
@@ -28,9 +28,10 @@ This file defines the architectural invariants, directory boundaries, binary con
      - `[data_offset .. EOF-32)` 64-byte-aligned arrays per scope (`reports`, `sections`, `techniques`, `cves`).
      - `[EOF-32 .. EOF)` trailing 32-byte SHA-256 over `[0 .. EOF-32)`.
    - Symmetric Int8 quantization: `scale = max(|v|) / 127.0`, `q = clamp(round(v / scale), -127, 127)`, cosine error `< 0.001` vs FP32.
-5. **Security, Prompt-Injection & Secret Hygiene**:
-   - Fence all untrusted corpus text inside `<untrusted_report_content>` delimiters and neutralize `<|im_start|>`, `<|im_end|>`, `<|endoftext|>` before LLM prompting.
-   - Preserve HTTP MCP guards (`Origin` `403`, body `> 64 KiB` `413`, batch `> 10` `400`, `GET`/`DELETE` `405`).
+5. **Security, Prompt-Injection, Zero-Em-Dash & Secret Hygiene**:
+   - Fence all untrusted corpus text inside `<untrusted_report_content>` delimiters and neutralize `<|im_start|>`, `<|im_end|>`, `<|endoftext|>` before LLM prompting across all 7 LLM surfaces (`/api/v1/ask`, `/api/v1/agent/run`, `/api/v1/triage`, `/v1/chat/completions`, Ollama `/api/chat` & `/api/generate`, and Anthropic `/v1/messages`).
+   - Preserve HTTP MCP guards (`Origin` `403`, body `> 64 KiB` `413`, batch `> 10` `400`, `GET`/`DELETE` `405`) and optional `BORESIGHT_API_TOKEN` auth accepting both `Authorization: Bearer` and `x-api-key`.
+   - **ZERO em-dashes (`U+2014`)** anywhere in tracked repository text files (enforced as a hard CI failure by `scripts/check_repo.py`).
    - **NEVER** commit `data/`, `data/.receipt_key`, `.venv/`, `*.db*`, `*.gguf`, `*.onnx`, `*.asml`, `*.aspx`, `*.jsonl`, or `frontend/dist/`.
    - Always use Python 3.12 (`.venv/bin/python`, never pyenv 3.9).
 
@@ -43,17 +44,17 @@ This file defines the architectural invariants, directory boundaries, binary con
 | `asmie/` | Git submodule pinned to `https://github.com/xonoxitron/asmie` (`v0.4.0`, `libasmie.so`, `asmie-cli`, `bindings/python/asmie.py`) |
 | `backend/boresight/config.py` | `BORESIGHT_*` env settings, verified model SHA-256s, embedder presets, `libasmie.so` path resolution |
 | `backend/boresight/cli.py` | `boresight` CLI (`serve`, `mcp-stdio`, `search`, `ask`, `triage`, `add-doc`, `pack`, `doctor`) |
-| `backend/boresight/sdk.py` | Zero-server in-process Python SDK (`BoresightKB`, `readonly=True` safe) |
+| `backend/boresight/sdk.py` | Zero-server in-process Python SDK (`BoresightKB`, `readonly=True` safe, incl. `semantic_map()`, `semantic_neighbors()`, `program_matrix()`, `cve_matrix()`) |
 | `backend/boresight/core/` | SQLite WAL DB (`db.py`), 18-class taxonomy (`taxonomy.py`), 18 defense tags (`defences.py`), CVE engine (`cves.py`), Chaos subdomains (`subdomains.py`), private notes (`custom_docs.py`), all 14 tools (`tools.py`) |
-| `backend/boresight/engine/` | ASMIE `ctypes` runtime + `ASPX` + `.asml` + FSM (`asmie_runtime.py`), ONNX INT8 embedders + RRF (`embeddings.py`), hash-chained `HMAC-SHA256` receipts (`receipts.py`), `/ask`, ReAct `/agent/run`, `/triage` (`agent.py`) |
-| `backend/boresight/api/` | Dual Stdio+HTTP MCP (`mcp.py`), OpenAI `/v1/*` (`openai_compat.py`), REST v1 + OpenAPI 3.1 (`v1.py`), Radial Atlas APIs (`atlas.py`) |
-| `backend/boresight/ingest/` | Resumable offline corpus syncers (`h1_csv.py`, `h1_details.py`, `h1_api.py`, `indexer.py`, `feeds.py`, `runner.py`) |
+| `backend/boresight/engine/` | ASMIE `ctypes` runtime + `ASPX` + `.asml` + FSM (`asmie_runtime.py`), ONNX INT8 embedders + RRF + 2D PCA `tanh` semantic map (`embeddings.py`), hash-chained `HMAC-SHA256` receipts (`receipts.py`), `/ask`, ReAct `/agent/run`, `/triage` (`agent.py`) |
+| `backend/boresight/api/` | Dual Stdio+HTTP MCP (`mcp.py`), OpenAI `/v1/*` (`openai_compat.py`), Ollama `/api/*` (`ollama_compat.py`), Anthropic `/v1/messages` (`anthropic_compat.py`), REST v1 + OpenAPI 3.1 (`v1.py`), 5-Lens Command Deck APIs (`atlas.py`: `/api/semantic-map`, `/api/semantic-neighbors/{id}`, `/api/program-matrix`, `/api/cve-matrix`) |
+| `backend/boresight/ingest/` | Resumable offline corpus syncers (`h1_csv.py`, `h1_details.py`, `h1_api.py`, `indexer.py`, `feeds.py`, `lateral.py`, `runner.py`) |
 | `backend/boresight/pipeline/` | 6x1T ONNX INT8 embedder builder (`embed_builder.py`), 5-track 0-leak trainsets (`trainset_builder.py`), `ARAG v1` & pack exporter/verifier (`pack_exporter.py`), PEFT-to-`.asml` guide (`lora_guide.py`) |
-| `frontend/` | 100% offline Vite + React + TypeScript Radial Atlas & Local Intelligence Workbench SPA |
+| `frontend/` | 100% offline Vite + React + TypeScript 5-Lens Optical Command Deck (`components/deck/`) & Local Intelligence Workbench SPA |
 | `db/schema.sql` | Canonical SQLite WAL schema, 6× external-content FTS5 tables & triggers, vector/receipt/ledger tables |
-| `scripts/` | Offline sync (`boresight_ingest.py`, `sync_corpus.sh`), pipeline (`boresight_pipeline.py`, `build_knowledge_pack.sh`), repo hygiene gate (`check_repo.py`) |
-| `examples/` | 54 runnable examples & IDE MCP configs across `01_`..`09_` + `examples/README.md` + `examples/run_all_smoke.sh` |
-| `tests/` | 30-test verification suite (`test_schema_and_bugfixes.py`, `test_trainset_and_pack.py`, `test_sdk_mcp_api.py`, `test_offline_ui.py`) |
+| `scripts/` | Offline sync (`boresight_ingest.py`, `sync_corpus.sh`), pipeline (`boresight_pipeline.py`, `build_knowledge_pack.sh`), repo hygiene & zero-em-dash gate (`check_repo.py`) |
+| `examples/` | 63 runnable examples & IDE MCP configs across `01_`..`10_` (incl. Ollama, Anthropic, pure Rust `ARAG v1`, Burp/Nuclei/SARIF & `xonoxitron` bridges) + `examples/README.md` + `examples/run_all_smoke.sh` |
+| `tests/` | Full verification & deep QA suite (`test_schema_and_bugfixes.py`, `test_trainset_and_pack.py`, `test_sdk_mcp_api.py`, `test_offline_ui.py`, `test_v02_deep_qa.py`) |
 | `deploy/` | Hardened multi-stage `Dockerfile`, `docker-compose.yml`, and `systemd` service/timer units |
 | `assets/` & `docs/` | Dark/light optical reticle SVGs, UI captures, `ARCHITECTURE.md`, `BENCHMARKS.md`, `VERIFICATION.md`, `BRANDING.md`, `BRAND_AND_SEO.md` |
 | `skills/boresight/SKILL.md` | Installable Agent Skill (`npx skills add xonoxitron/boresight`) |
@@ -84,12 +85,12 @@ make frontend
 make doctor
 .venv/bin/boresight doctor --fast --json
 
-# 4. Run full 30-test independent verification suite (schema, 0-leak trainset, pack, SDK, MCP, OpenAI, live ASMIE, Playwright offline UI)
+# 4. Run full independent verification & deep QA suite (schema, 0-leak trainset, pack, SDK, MCP, OpenAI/Ollama/Anthropic, Command Deck, live ASMIE, Playwright offline UI)
 make test
 # Or directly:
 .venv/bin/python -m pytest -v tests/
 
-# 5. Run all fast deterministic offline examples across 01_-09_ (C99, Go, Node 25, Python SDK, CLI, Stdio MCP, trainset audit, embedder swap)
+# 5. Run all fast deterministic offline examples across 01_-10_ (Rust, C99, Go, Node 25, Python SDK, CLI, Stdio MCP, scanner & ecosystem bridges, Docker/CI, trainset audit, embedder swap)
 make test-examples
 # Optional extended coverage:
 bash examples/run_all_smoke.sh --with-server
@@ -98,8 +99,8 @@ bash examples/run_all_smoke.sh --with-llm
 # 6. Verify 360-degree Portable Knowledge Pack (23/23 SHA-256 + SQLite + 6x FTS5 + ARAG v1)
 .venv/bin/boresight pack verify data/portable/latest
 
-# 7. Repository hygiene, secret scan, SVG/PNG validation, link & zero-CDN audit
+# 7. Repository hygiene, zero-em-dash U+2014 gate, secret scan, SVG/PNG validation, link & zero-CDN audit
 make audit
 # Or directly:
-python3 scripts/check_repo.py
+python3 scripts/check_repo.py --strict-security --check-frontend-dist
 ```

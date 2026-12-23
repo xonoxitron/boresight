@@ -350,8 +350,8 @@ def _canonical_technique_text(row: sqlite3.Row) -> str:
     # Preserve exact canonical string for PayloadsAllTheThings so existing content_hash
     # cache entries remain 100% valid; include source tag for lateral infosec corpora.
     if src and src != "PayloadsAllTheThings":
-        return f"[{src}] {topic} ({cls}) — {path}\n{body}".strip()
-    return f"{topic} ({cls}) — {path}\n{body}".strip()
+        return f"[{src}] {topic} ({cls}) - {path}\n{body}".strip()
+    return f"{topic} ({cls}) - {path}\n{body}".strip()
 
 
 def _canonical_cve_text(row: sqlite3.Row) -> str:

@@ -1,6 +1,6 @@
-# 07 — 360° Portable Knowledge Pack Embedding Examples
+# 07: 360° Portable Knowledge Pack Embedding Examples
 
-> Embed Boresight's **372 MiB self-contained Portable Knowledge Pack** (`data/portable/latest/`) into **Node.js, ISO C99, Go, Python, Pandas, DuckDB, or completely air-gapped machines** — with zero running servers, zero cloud calls, and zero vendor lock-in.
+> Embed Boresight's **372 MiB self-contained Portable Knowledge Pack** (`data/portable/latest/`) into **Node.js, ISO C99, Go, Python, Pandas, DuckDB, or completely air-gapped machines** - with zero running servers, zero cloud calls, and zero vendor lock-in.
 
 ---
 

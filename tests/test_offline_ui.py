@@ -151,6 +151,7 @@ def test_playwright_all_routes_zero_external_requests_and_xss_neutralized(
         "/bypasses/ssrf",
         "/payloads",
         "/cves",
+        "/cve/CVE-2021-41773",
         "/system",
     ]
 
@@ -205,7 +206,7 @@ def test_playwright_all_routes_zero_external_requests_and_xss_neutralized(
 
         browser.close()
 
-    assert external_requests == [], f"OFFLINE VIOLATION — external requests fired: {external_requests}"
+    assert external_requests == [], f"OFFLINE VIOLATION - external requests fired: {external_requests}"
     assert console_errors == [], f"Console errors observed: {console_errors}"
     assert page_errors == [], f"Uncaught page errors observed: {page_errors}"
     assert failed_api == [], f"Failed API calls (>=400): {failed_api}"
@@ -336,6 +337,285 @@ def test_playwright_lateral_payloads_wildcard_and_system_100pct(live_server_url:
         assert "100%" in sys_txt or "100.0%" in sys_txt, f"Expected 100% H1 sync on /system:\n{sys_txt[:1000]}"
         assert "10,088" in sys_txt
         assert "MITRE-ATTACK" in sys_txt and "Exploit-DB" in sys_txt and "SigmaHQ" in sys_txt
+
+        browser.close()
+
+    assert external_requests == [], f"OFFLINE VIOLATION: {external_requests}"
+    assert console_errors == [], f"Console errors: {console_errors}"
+    assert page_errors == [], f"Page errors: {page_errors}"
+    assert failed_api == [], f"Failed API responses: {failed_api}"
+
+
+def test_playwright_v02_five_lenses_shortcuts_and_responsive_viewports(live_server_url: str) -> None:
+    """Deep QA for all 5 v0.2.0 Command Deck lenses, Optical Starburst, keyboard shortcuts,
+    Polar callout rail clearance, and responsive zero-overflow checks at 1440x900 and 1024x768."""
+    import math
+    from playwright.sync_api import sync_playwright
+
+    external_requests: List[str] = []
+    console_errors: List[str] = []
+    page_errors: List[str] = []
+    failed_api: List[str] = []
+    neighbors_calls: List[str] = []
+
+    def _check_no_overflow(page, label: str) -> None:
+        metrics = page.evaluate(
+            """() => {
+                const vw = window.innerWidth;
+                const sw = document.documentElement.scrollWidth;
+                const hdr = document.querySelector('header');
+                const hdrRight = hdr ? hdr.getBoundingClientRect().right : 0;
+                return { vw, sw, hdrRight };
+            }"""
+        )
+        assert metrics["sw"] <= metrics["vw"], f"Horizontal overflow on {label}: {metrics}"
+        assert metrics["hdrRight"] <= metrics["vw"] + 1, f"Header clipped on {label}: {metrics}"
+
+    with sync_playwright() as p:
+        chrome_bin = "/usr/bin/google-chrome" if Path("/usr/bin/google-chrome").exists() else None
+        browser = p.chromium.launch(headless=True, executable_path=chrome_bin)
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+
+        page.on(
+            "request",
+            lambda req: (
+                external_requests.append(f"{req.method} {req.url}")
+                if not req.url.startswith((live_server_url, "data:", "blob:", "about:"))
+                else None
+            ),
+        )
+
+        def _on_resp(resp) -> None:
+            if resp.url.startswith(live_server_url) and "/api/" in resp.url:
+                if "/api/semantic-neighbors/" in resp.url and resp.status == 200:
+                    neighbors_calls.append(resp.url)
+                if resp.status >= 400:
+                    failed_api.append(f"{resp.status} {resp.url}")
+
+        page.on("response", _on_resp)
+        page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        # ---- LENS 1: Semantic Map (default [1]) + Click H1 dot -> Optical Starburst + Rail ----
+        page.goto(f"{live_server_url}/", wait_until="networkidle", timeout=30_000)
+        page.wait_for_selector("canvas[aria-label*='Semantic Vector Atlas']", timeout=15_000)
+        page.wait_for_function("() => document.body.innerText.includes('18,972')", timeout=15_000)
+        _check_no_overflow(page, "1440x900 lens1 semantic")
+
+        # Turn off cluster beacons briefly so a clean H1 report dot is guaranteed clickable for Optical Starburst
+        page.get_by_role("button", name="Beacons").click()
+        page.wait_for_timeout(150)
+
+        # Fetch exact projected coordinates of report #341876 and map to canvas screen pixel
+        canvas_box = page.locator("canvas[aria-label*='Semantic Vector Atlas']").bounding_box()
+        assert canvas_box is not None and canvas_box["width"] > 400
+        pt_coords = page.evaluate(
+            """async () => {
+                const res = await fetch('/api/semantic-map?include_lateral=1&include_kev=1');
+                const data = await res.json();
+                const hit = data.points.find(pt => pt[7] === 0 && pt[0] === 341876) || data.points.find(pt => pt[7] === 0);
+                return { id: hit[0], x: hit[1], y: hit[2] };
+            }"""
+        )
+        w, h = canvas_box["width"], canvas_box["height"]
+        sy0 = max(120.0, (h - 96.0) * 0.45)
+        sx0 = max(sy0, min(sy0 * 1.48, (w - 110.0) * 0.44))
+        click_x = canvas_box["x"] + w * 0.5 + float(pt_coords["x"]) * sx0
+        click_y = canvas_box["y"] + h * 0.5 - float(pt_coords["y"]) * sy0
+
+        page.mouse.move(click_x, click_y)
+        page.wait_for_timeout(150)
+        page.mouse.click(click_x, click_y)
+        page.wait_for_selector("aside[aria-label='Live Intelligence Rail']", timeout=10_000)
+        page.wait_for_timeout(500)
+        rail_txt = page.locator("aside[aria-label='Live Intelligence Rail']").inner_text()
+        assert len(rail_txt.strip()) > 30
+        # If click landed on an H1 report (expected), /api/semantic-neighbors/ fired for starburst
+        assert len(neighbors_calls) >= 1, "Clicking H1 report dot did not trigger /api/semantic-neighbors/{id}!"
+        _check_no_overflow(page, "1440x900 lens1 starburst+rail")
+
+        # Re-enable beacons and Esc closes the rail
+        page.get_by_role("button", name="Beacons").click()
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(200)
+        assert page.locator("aside[aria-label='Live Intelligence Rail']").count() == 0
+
+        # ---- LENS 2: Optical Polar ([2]) + Click class -> 360-deg drill-down + rail margin + Esc step-out ----
+        page.keyboard.press("2")
+        polar_svg = page.locator("svg[aria-label*='Optical Polar']")
+        polar_svg.wait_for(state="visible", timeout=20_000)
+        page.wait_for_function("() => document.body.innerText.includes('18 Vulnerability Classes')", timeout=20_000)
+        _check_no_overflow(page, "1440x900 lens2 polar overview")
+
+        # Click a class callout label (e.g., ACL) to trigger 360-degree drill-down + Intelligence Rail
+        acl_callout = polar_svg.locator("text", has_text="ACL").first
+        acl_callout.click()
+        page.wait_for_selector("aside[aria-label='Live Intelligence Rail']", timeout=10_000)
+        page.wait_for_function("() => document.body.innerText.includes('ALL 18 CLASSES')", timeout=10_000)
+        page.wait_for_timeout(250)
+        _check_no_overflow(page, "1440x900 lens2 polar focused")
+
+        # Verify polished Optical Polar callouts stay strictly inside SVG viewport (zero overlap with right rail)
+        polar_margin = page.evaluate(
+            """() => {
+                const svg = document.querySelector("svg[aria-label*='Optical Polar']");
+                if (!svg) return { ok: false, reason: "no svg" };
+                const sRect = svg.getBoundingClientRect();
+                let worstRight = 0;
+                let worstLeft = 99999;
+                for (const t of svg.querySelectorAll("text")) {
+                    const r = t.getBoundingClientRect();
+                    if (r.width === 0) continue;
+                    if (r.right > worstRight) worstRight = r.right;
+                    if (r.left < worstLeft) worstLeft = r.left;
+                }
+                return {
+                    ok: worstRight <= sRect.right - 4 && worstLeft >= sRect.left + 4,
+                    svgLeft: sRect.left,
+                    svgRight: sRect.right,
+                    worstLeft,
+                    worstRight,
+                };
+            }"""
+        )
+        assert polar_margin["ok"], f"Optical Polar text clipped/colliding rail border: {polar_margin}"
+
+        # Esc 1 closes rail, Esc 2 steps out of focused class back to all 18 classes
+        page.mouse.move(10, 10)
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(150)
+        assert page.locator("aside[aria-label='Live Intelligence Rail']").count() == 0
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(200)
+        body_polar_out = page.inner_text("body")
+        assert "18 Vulnerability Classes" in body_polar_out
+        assert "Click any class arc to expand its weaknesses 360°" in body_polar_out
+
+        # ---- LENS 3: Attack Chains ([3]) + Click node -> Ego network & Rail ----
+        page.keyboard.press("3")
+        chains_canvas = page.locator("canvas[aria-label*='Attack Chains']")
+        chains_canvas.wait_for(state="visible", timeout=15_000)
+        page.wait_for_timeout(400)
+        _check_no_overflow(page, "1440x900 lens3 chains")
+
+        cbox = chains_canvas.bounding_box()
+        assert cbox is not None
+        s0 = min(cbox["width"] / 780.0, cbox["height"] / 650.0)
+        hit_node = False
+        for rad in (225.0, 260.0, 195.0, 285.0):
+            for deg in range(0, 360, 15):
+                ang = math.radians(deg - 90)
+                mx = cbox["x"] + cbox["width"] * 0.5 + math.cos(ang) * rad * s0
+                my = cbox["y"] + cbox["height"] * 0.5 + math.sin(ang) * rad * s0
+                page.mouse.move(mx, my)
+                if page.locator("text=CLASS NODE").count() > 0:
+                    page.mouse.click(mx, my)
+                    hit_node = True
+                    break
+            if hit_node:
+                break
+        assert hit_node, "Could not hover/click a class node on Attack Chains canvas"
+        page.wait_for_selector("aside[aria-label='Live Intelligence Rail']", timeout=10_000)
+        _check_no_overflow(page, "1440x900 lens3 chains rail")
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(200)
+        assert page.locator("aside[aria-label='Live Intelligence Rail']").count() == 0
+
+        # ---- LENS 4: Programs ([4]) + Filter + Click program -> Rail ----
+        page.keyboard.press("4")
+        page.wait_for_selector("[aria-label='Program Attack-Surface Squarified Treemap']", timeout=15_000)
+        page.wait_for_selector("[aria-label='Program Attack-Surface Squarified Treemap'] button", timeout=15_000)
+        _check_no_overflow(page, "1440x900 lens4 programs")
+
+        prog_input = page.locator("input[aria-label='Filter programs']")
+        prog_input.fill("Shopify")
+        page.wait_for_timeout(200)
+        page.locator("[aria-label='Program Attack-Surface Squarified Treemap'] button", has_text="Shopify").first.click()
+        page.wait_for_selector("aside[aria-label='Live Intelligence Rail']", timeout=10_000)
+        assert "Shopify" in page.locator("aside[aria-label='Live Intelligence Rail']").inner_text()
+        _check_no_overflow(page, "1440x900 lens4 programs rail")
+        prog_input.fill("")
+        prog_input.blur()
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(150)
+
+        # ---- LENS 5: CVE Risk ([5]) + KEV Only + Click CVE -> Rail ----
+        page.keyboard.press("5")
+        cve_canvas = page.locator("canvas[aria-label*='CVE Publication Year']")
+        cve_canvas.wait_for(state="visible", timeout=15_000)
+        page.wait_for_function("() => document.body.innerText.includes('1,863')", timeout=15_000)
+        _check_no_overflow(page, "1440x900 lens5 cves")
+
+        kev_btn = page.get_by_role("button", name="KEV Only")
+        kev_btn.click()
+        assert kev_btn.get_attribute("aria-pressed") == "true"
+        page.wait_for_timeout(200)
+
+        # Filter to a well-known CISA KEV CVE and click its exact projected scatter dot
+        cve_input = page.locator("input[aria-label='Filter CVEs']")
+        cve_input.fill("CVE-2021-41773")
+        page.wait_for_timeout(250)
+        cve_box = cve_canvas.bounding_box()
+        assert cve_box is not None
+        cve_pt = page.evaluate(
+            """async () => {
+                const res = await fetch('/api/cve-matrix?limit=10000');
+                const data = await res.json();
+                const pt = data.points.find(r => r[0] === 'CVE-2021-41773');
+                return pt ? { id: pt[0], year: pt[1], epss: pt[2] } : null;
+            }"""
+        )
+        assert cve_pt is not None
+        # Compute exact deterministic FNV-1a jitter & screen coords matching CveRiskLens.tsx
+        hval = 2166136261
+        for ch in cve_pt["id"]:
+            hval ^= ord(ch)
+            hval = (hval * 16777619) & 0xFFFFFFFF
+        jitter = (hval / 0xFFFFFFFF - 0.5) * 0.72
+        dx = max(1999.0, min(2026.0, float(cve_pt["year"]))) + jitter
+        dy = math.log10(max(0.001, min(1.0, float(cve_pt["epss"]) if float(cve_pt["epss"]) > 0 else 0.001)))
+        pw = max(1.0, cve_box["width"] - 66.0 - 24.0)
+        ph = max(1.0, cve_box["height"] - 24.0 - 72.0)
+        sx = cve_box["x"] + 66.0 + ((dx - 1998.5) / (2026.8 - 1998.5)) * pw
+        sy = cve_box["y"] + 24.0 + ((0.12 - dy) / (0.12 - (-3.05))) * ph
+
+        page.mouse.move(sx, sy)
+        page.wait_for_timeout(150)
+        page.mouse.click(sx, sy)
+        page.wait_for_selector("aside[aria-label='Live Intelligence Rail']", timeout=10_000)
+        cve_rail = page.locator("aside[aria-label='Live Intelligence Rail']").inner_text()
+        assert "CVE-2021-41773" in cve_rail and "CISA KEV" in cve_rail
+        _check_no_overflow(page, "1440x900 lens5 cve rail")
+        cve_input.fill("")
+        cve_input.blur()
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(150)
+
+        # ---- Keyboard Shortcuts: 1, F (Find modal) -> Esc, A (Analyst drawer) -> Esc ----
+        page.keyboard.press("1")
+        page.wait_for_timeout(200)
+        assert page.locator("nav[aria-label='Command Deck Lenses'] button").nth(0).get_attribute("aria-pressed") == "true"
+
+        page.keyboard.press("f")
+        page.wait_for_timeout(200)
+        assert page.locator("input[placeholder*='Search'], [role='dialog']").count() >= 1
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(150)
+
+        page.keyboard.press("a")
+        page.wait_for_timeout(200)
+        assert page.get_by_role("button", name="Analyst A").get_attribute("aria-pressed") == "true"
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(150)
+        assert page.get_by_role("button", name="Analyst A").get_attribute("aria-pressed") == "false"
+
+        # ---- Responsive Viewport Check at 1024x768 across ALL 5 lenses ----
+        page.set_viewport_size({"width": 1024, "height": 768})
+        page.wait_for_timeout(250)
+        for key, name in (("1", "semantic"), ("2", "polar"), ("3", "chains"), ("4", "programs"), ("5", "cves")):
+            page.keyboard.press(key)
+            page.wait_for_timeout(300)
+            _check_no_overflow(page, f"1024x768 lens{key} {name}")
 
         browser.close()
 

@@ -86,7 +86,7 @@ def main() -> int:
     rcpt = out.get("receipt") or {}
 
     print("=" * 78)
-    print(f"BORESIGHT PRE-REPORT TRIAGE — {args.program}")
+    print(f"BORESIGHT PRE-REPORT TRIAGE: {args.program}")
     print("=" * 78)
     print(f"Draft Title:        {args.title}")
     print(f"Predicted Class:    {out['predicted_class']} ({out['predicted_class_name']}) | CWE: {out.get('predicted_cwe') or 'n/a'}")

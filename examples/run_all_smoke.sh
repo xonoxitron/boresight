@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Boresight 1-Command Offline Examples Smoke Runner (Tracks 01_ through 09_)
+# Boresight 1-Command Offline Examples Smoke Runner (Tracks 01_ through 10_)
 # ==============================================================================
-# Runs all fast deterministic/offline examples across `examples/01_`..`09_`,
-# including C99 (`c_arag_vector_search.c`), Go (`go_arag_reader.go`), Node 25
-# (`node_sqlite_and_vectors.mjs`), Python SDK (`02_python_sdk/`), CLI workflows
-# (`03_cli_workflows/`), Stdio MCP (`04_mcp_clients/`), Agent Framework adapters
-# (`06_agent_frameworks/`), 60K Trainset audit (`08_trainset_and_lora/`), and
-# ONNX INT8 embedder comparison (`09_bare_metal_asmie/03_swap_onnx_embedders.py`).
+# Runs all fast deterministic/offline examples across `examples/01_`..`10_`,
+# including C99 (`c_arag_vector_search.c`), Go (`go_arag_reader.go`), Rust
+# (`03_rust_arag_reader`), Node 25 (`node_sqlite_and_vectors.mjs`), Python SDK
+# (`02_python_sdk/`), CLI workflows (`03_cli_workflows/`), Stdio MCP
+# (`04_mcp_clients/`), Agent Framework adapters (`06_agent_frameworks/`), 60K
+# Trainset audit (`08_trainset_and_lora/`), ONNX INT8 embedder comparison
+# (`09_bare_metal_asmie/03_swap_onnx_embedders.py`), and Broad Compatibility
+# bridges (`10_broad_compatibility/`).
 #
 # Guarantees:
 #   - Forces `BORESIGHT_OFFLINE=1` and unsets HTTP proxy vars
@@ -49,7 +51,8 @@ Usage: bash examples/run_all_smoke.sh [OPTIONS]
 
 Options:
   --with-server    Start a temporary isolated localhost server (on /tmp DB copy)
-                   and run HTTP MCP, OpenAI /v1/embeddings & curl cheatsheet
+                   and run HTTP MCP, OpenAI /v1/embeddings, Ollama /api/*,
+                   Anthropic /v1/messages & curl cheatsheet
   --with-llm       Run live bare-metal ASMIE v0.4.0 Qwen2.5-Coder-3B examples
                    (LoRA hot-swap, ASPX cache, JSON/ENUM FSM, ReAct, Ask/Triage)
   --all            Enable both --with-server and --with-llm
@@ -146,7 +149,7 @@ run_step() {
 }
 
 echo "================================================================================"
-echo "  BORESIGHT: Offline Examples Smoke Runner (Tracks 01_ through 09_)"
+echo "  BORESIGHT: Offline Examples Smoke Runner (Tracks 01_ through 10_)"
 echo "================================================================================"
 echo "  Repo Root    : $REPO_ROOT"
 echo "  Database     : $DB_PATH (readonly / isolated temp copies)"
@@ -236,6 +239,23 @@ echo ""
 echo "[Track 09] Bare-Metal ASMIE & Offline ONNX Embedders"
 run_step "09/03_swap_onnx_embedders.py" 0 "$PY" examples/09_bare_metal_asmie/03_swap_onnx_embedders.py
 
+# --- Track 10: Broad Ecosystem Compatibility & Native Rust ARAG v1 ---
+echo ""
+echo "[Track 10] Broad Ecosystem Compatibility (Rust ARAG v1, Scanner & Ecosystem Bridges, Docker/CI)"
+if command -v cargo >/dev/null 2>&1; then
+  run_step "10/03_rust_arag_reader (cargo --release --offline)" 0 cargo run --release --offline \
+    --manifest-path examples/10_broad_compatibility/03_rust_arag_reader/Cargo.toml \
+    --target-dir "$TMP_DIR/rust-arag" \
+    -- --arag "$ARAG_BIN" --scope reports --query-id 341876 --top-k 8 --iters 50
+else
+  echo "  [SKIP] 10/03_rust_arag_reader (cargo not found in PATH)"
+fi
+run_step "10/04_burp_nuclei_sarif_bridge.py" 0 "$PY" examples/10_broad_compatibility/04_burp_nuclei_sarif_bridge.py \
+  --md-out "$TMP_DIR/scanner_triage.md" --json-out "$TMP_DIR/scanner_triage.json"
+run_step "10/05_xonoxitron_ecosystem_bridge.py" 0 "$PY" examples/10_broad_compatibility/05_xonoxitron_ecosystem_bridge.py \
+  --out-dir "$TMP_DIR/ecosystem-export"
+run_step "10/06_docker_and_ci_quickstart.sh" 0 bash examples/10_broad_compatibility/06_docker_and_ci_quickstart.sh
+
 # --- Optional: Isolated Localhost Server Suite (--with-server) ---
 if [[ "$WITH_SERVER" -eq 1 ]]; then
   echo ""
@@ -267,6 +287,8 @@ src.close()
     run_step "04/http_mcp_client.py (--with-server)" 0 "$PY" examples/04_mcp_clients/http_mcp_client.py --base-url "$BASE_URL"
     run_step "05/02_openai_embeddings.py (--with-server)" 0 "$PY" examples/05_openai_and_rest/02_openai_embeddings.py --base-url "$BASE_URL"
     run_step "05/05_curl_cheatsheet.sh (--with-server)" 0 bash examples/05_openai_and_rest/05_curl_cheatsheet.sh --base-url "$BASE_URL"
+    run_step "10/01_ollama_compat_client.py --fast (--with-server)" 0 "$PY" examples/10_broad_compatibility/01_ollama_compat_client.py --fast --base-url "$BASE_URL"
+    run_step "10/02_anthropic_messages_client.py --fast (--with-server)" 0 "$PY" examples/10_broad_compatibility/02_anthropic_messages_client.py --fast --base-url "$BASE_URL"
 
     if [[ "$WITH_LLM" -eq 1 ]]; then
       run_step "05/01_openai_chat_and_rag.py (--with-server --with-llm)" 0 "$PY" examples/05_openai_and_rest/01_openai_chat_and_rag.py \

@@ -4,11 +4,11 @@
 Reads `data/trainset/lora_config.json` and `data/trainset/manifest.json`, then writes
 self-contained, byte-accurate training recipes into `--out-dir`
 (default: `/tmp/boresight-train-bootstrap`):
-  1. `axolotl_qwen25_coder_3b_sft.yaml` — Axolotl QLoRA/LoRA config for `sft_chat` + `tool_use_sft`
-  2. `train_unsloth_trl_sft_dpo.py`     — Two-stage Unsloth/TRL SFT -> DPO -> ASMIE `.asml` script
-  3. `load_hf_datasets.py`              — Zero-internet HuggingFace `datasets` loader for all 5 tracks
-  4. `run_training_pipeline.sh`         — Executable end-to-end bash launcher
-  5. `bootstrap_manifest.json`          — Summary & SHA-256 of generated configs
+  1. `axolotl_qwen25_coder_3b_sft.yaml`: Axolotl QLoRA/LoRA config for `sft_chat` + `tool_use_sft`
+  2. `train_unsloth_trl_sft_dpo.py`: Two-stage Unsloth/TRL SFT -> DPO -> ASMIE `.asml` script
+  3. `load_hf_datasets.py`: Zero-internet HuggingFace `datasets` loader for all 5 tracks
+  4. `run_training_pipeline.sh`: Executable end-to-end bash launcher
+  5. `bootstrap_manifest.json`: Summary & SHA-256 of generated configs
 
 Finally validates EVERY generated artifact right now on CPU:
   - Parses generated YAML via `yaml.safe_load()` and asserts every referenced JSONL file exists

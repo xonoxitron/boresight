@@ -457,7 +457,7 @@ export default function AnalystPage() {
                                       : "✓"}{" "}
                                   {st.tool}
                                 </strong>
-                                {st.rationale ? ` — ${st.rationale}` : ""}
+                                {st.rationale ? ` · ${st.rationale}` : ""}
                               </span>
                               {st.receipt && <ReceiptChip receipt={st.receipt} />}
                             </summary>

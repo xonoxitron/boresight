@@ -74,7 +74,7 @@ export default function Sheet({
           ))}
         </nav>
 
-        <Link to="/" className={s.brand} aria-label="Boresight — Open Radial Atlas">
+        <Link to="/" className={s.brand} aria-label="Boresight: Open Precision Command Deck">
           <BoresightMark size={22} />
           BORESIGHT
         </Link>
@@ -96,7 +96,7 @@ export default function Sheet({
       <main className={className}>{children}</main>
 
       <footer className={s.foot}>
-        <span>Boresight — Every disclosed bug, zeroed to bare metal.</span>
+        <span>Boresight v0.2.0 · Every disclosed bug, zeroed to bare metal.</span>
         <span className={s.attest}>
           <span className={health ? s.localDot : s.offlineDot} />
           LOCAL · ASMIE {asmieVer} · {isa} · 0 CLOUD

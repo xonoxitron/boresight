@@ -6,14 +6,24 @@ import type {
   ChainsResponse,
   CustomDoc,
   CveDetail,
+  CveMatrixPoint,
+  CveMatrixResponse,
   Graph,
   IngestStatus,
+  LateralLinkItem,
   PayloadPassage,
   PayloadTopicSummary,
+  ProgramMatrixResponse,
+  ProgramMatrixRow,
   ReceiptRecord,
   ReportDetail,
   ReportListItem,
+  SemanticCluster,
   SemanticHit,
+  SemanticMapPoint,
+  SemanticMapResponse,
+  SemanticNeighborNode,
+  SemanticNeighborsResponse,
   SemanticSearchResponse,
   SimilarReportItem,
   SimilarResponse,
@@ -717,7 +727,7 @@ export async function getSystemHealth(): Promise<SystemHealth> {
   return {
     ok: raw?.status === "ok" || Boolean(raw?.ok),
     offline_mode: Boolean(raw?.offline_mode ?? true),
-    version: raw?.version ?? "0.1.0",
+    version: raw?.version ?? "0.2.0",
     uptime_sec: raw?.uptime_s ?? raw?.uptime_sec,
     asmie: {
       available: Boolean(a.available),
@@ -891,4 +901,299 @@ export async function streamSsePost(
     }
   }
   flush();
+}
+
+/* --- Boresight v0.2.0 Precision Optical Command Deck APIs --- */
+
+function normLateralList(arr: unknown, fallbackSource = ""): LateralLinkItem[] {
+  if (!Array.isArray(arr)) return [];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  return arr.map((x: any) => ({
+    id: x?.id ?? x?.slug ?? x?.path ?? undefined,
+    title: String(x?.title ?? x?.name ?? x?.topic ?? x?.path ?? "Reference"),
+    source: String(x?.source ?? fallbackSource ?? "Corpus"),
+    topic: x?.topic ? String(x.topic) : undefined,
+    path: x?.path ? String(x.path) : undefined,
+    snippet: x?.snippet ?? x?.excerpt ?? x?.summary ?? undefined,
+    score: typeof x?.score === "number" ? x.score : typeof x?.similarity === "number" ? x.similarity : undefined,
+    class_id: x?.class_id ?? null,
+    x: typeof x?.x === "number" ? x.x : null,
+    y: typeof x?.y === "number" ? x.y : null,
+  }));
+}
+
+export async function getSemanticMap(opts?: {
+  includeLateral?: boolean;
+  includeKev?: boolean;
+}): Promise<SemanticMapResponse> {
+  const sp = new URLSearchParams();
+  sp.set("include_lateral", opts?.includeLateral === false ? "0" : "1");
+  sp.set("include_kev", opts?.includeKev === false ? "0" : "1");
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const raw = await fetchJson<any>(`/api/semantic-map?${sp.toString()}`);
+
+  const rawClasses = Array.isArray(raw?.classes) ? raw.classes : [];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const classes: { id: string; name: string }[] = rawClasses.map((c: any) =>
+    Array.isArray(c)
+      ? { id: String(c[0] ?? "OTHER"), name: String(c[1] ?? c[0] ?? "Other") }
+      : typeof c === "string"
+        ? { id: c, name: c }
+        : { id: String(c?.id ?? "OTHER"), name: String(c?.name ?? c?.id ?? "Other") },
+  );
+
+  const sources: string[] = Array.isArray(raw?.sources) ? raw.sources.map(String) : ["HackerOne"];
+  const severities: string[] = Array.isArray(raw?.severities)
+    ? raw.severities.map(String)
+    : ["none", "low", "medium", "high", "critical"];
+
+  const rawClusters = Array.isArray(raw?.clusters) ? raw.clusters : [];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const clusters: SemanticCluster[] = rawClusters.map((cl: any) => {
+    const ll = cl?.lateral_links ?? cl?.lateral ?? {};
+    return {
+      id: String(cl?.id ?? "OTHER"),
+      name: String(cl?.name ?? cl?.id ?? "Other"),
+      count: Number(cl?.count ?? 0),
+      bounty: Number(cl?.bounty ?? cl?.total_bounty ?? 0),
+      x: Number(cl?.x ?? 0),
+      y: Number(cl?.y ?? 0),
+      top_cwe: cl?.top_cwe ?? null,
+      lateral_links: {
+        attack: normLateralList(ll?.attack ?? ll?.mitre_attack, "MITRE-ATTACK"),
+        owasp: normLateralList(ll?.owasp ?? ll?.owasp_cheatsheets, "OWASP-CheatSheets"),
+        sigma: normLateralList(ll?.sigma ?? ll?.sigmahq, "SigmaHQ"),
+      },
+    };
+  });
+
+  const clsIdList = classes.length ? classes.map((c) => c.id) : clusters.map((c) => c.id);
+  const clsIdToIdx = new Map(clsIdList.map((id, i) => [id, i]));
+
+  const rawPoints = Array.isArray(raw?.points) ? raw.points : [];
+  const points: SemanticMapPoint[] = new Array(rawPoints.length);
+  for (let i = 0; i < rawPoints.length; i++) {
+    const pt = rawPoints[i];
+    if (Array.isArray(pt)) {
+      // [id, x, y, cls_idx, sev_idx, bounty, votes, kind, prog, title_short, src]
+      const clsIdx = Number(pt[3] ?? 0);
+      const kindNum = Number(pt[7] ?? 0);
+      const kind = (kindNum === 1 ? 1 : kindNum === 2 ? 2 : 0) as 0 | 1 | 2;
+      const srcVal = pt[10];
+      const src =
+        typeof srcVal === "number"
+          ? sources[srcVal] ?? "HackerOne"
+          : String(srcVal || (kind === 2 ? "CISA-KEV" : "HackerOne"));
+      points[i] = {
+        id: kind === 0 ? Number(pt[0]) : pt[0],
+        x: Number(pt[1] ?? 0),
+        y: Number(pt[2] ?? 0),
+        clsIdx,
+        clsId: clsIdList[clsIdx] ?? "OTHER",
+        sevIdx: Math.max(0, Math.min(4, Number(pt[4] ?? 0))),
+        bounty: Number(pt[5] ?? 0),
+        votes: Number(pt[6] ?? 0),
+        kind,
+        prog: String(pt[8] ?? ""),
+        title: String(pt[9] ?? ""),
+        src,
+        topic: kind === 1 ? String(pt[8] ?? "") : undefined,
+      };
+    } else {
+      const clsId = String(pt?.cls_id ?? pt?.class_id ?? clsIdList[Number(pt?.cls_idx ?? 0)] ?? "OTHER");
+      const clsIdx =
+        typeof pt?.cls_idx === "number" ? pt.cls_idx : (clsIdToIdx.get(clsId) ?? Math.max(0, clsIdList.length - 1));
+      const kindNum = Number(pt?.kind ?? 0);
+      const kind = (kindNum === 1 ? 1 : kindNum === 2 ? 2 : 0) as 0 | 1 | 2;
+      const srcVal = pt?.src ?? pt?.source;
+      const src =
+        typeof srcVal === "number"
+          ? sources[srcVal] ?? "HackerOne"
+          : String(srcVal || (kind === 2 ? "CISA-KEV" : "HackerOne"));
+      points[i] = {
+        id: kind === 0 ? Number(pt?.id ?? 0) : (pt?.id ?? i),
+        x: Number(pt?.x ?? 0),
+        y: Number(pt?.y ?? 0),
+        clsIdx,
+        clsId,
+        sevIdx: Math.max(0, Math.min(4, Number(pt?.sev_idx ?? pt?.sev ?? 0))),
+        bounty: Number(pt?.bounty ?? 0),
+        votes: Number(pt?.votes ?? 0),
+        kind,
+        prog: String(pt?.prog ?? pt?.program ?? pt?.topic ?? ""),
+        title: String(pt?.title_short ?? pt?.title ?? ""),
+        src,
+        topic: pt?.topic ? String(pt.topic) : kind === 1 ? String(pt?.prog ?? "") : undefined,
+      };
+    }
+  }
+
+  const m = raw?.meta ?? {};
+  const ve = Array.isArray(m.variance_explained) ? m.variance_explained : [0, 0];
+  return {
+    meta: {
+      total_reports: Number(m.total_reports ?? points.filter((p) => p.kind === 0).length),
+      total_lateral: Number(m.total_lateral ?? points.filter((p) => p.kind === 1).length),
+      total_kev: Number(m.total_kev ?? points.filter((p) => p.kind === 2).length),
+      projection: String(m.projection ?? "pca-2d-int8"),
+      dim_in: Number(m.dim_in ?? 384),
+      variance_explained: [Number(ve[0] ?? 0), Number(ve[1] ?? 0)],
+      computed_ms: Number(m.computed_ms ?? 0),
+    },
+    classes,
+    sources,
+    severities,
+    clusters,
+    points,
+  };
+}
+
+export async function getSemanticNeighbors(reportId: number, limit = 10): Promise<SemanticNeighborsResponse> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const raw = await fetchJson<any>(`/api/semantic-neighbors/${reportId}?limit=${limit}`);
+  const rawN = Array.isArray(raw?.neighbors)
+    ? raw.neighbors
+    : Array.isArray(raw?.reports)
+      ? raw.reports
+      : [];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const neighbors: SemanticNeighborNode[] = rawN.map((n: any) => ({
+    id: Number(n.id ?? n.report_id ?? 0),
+    title: String(n.title ?? `Report #${n.id ?? n.report_id}`),
+    program: n.program ?? n.program_name ?? null,
+    class_id: n.class_id ?? n.vuln_class ?? null,
+    weakness: n.weakness ?? null,
+    severity: n.severity ?? null,
+    bounty: typeof n.bounty === "number" ? n.bounty : typeof n.bounty_usd === "number" ? n.bounty_usd : null,
+    votes: Number(n.votes ?? 0),
+    similarity: Number(n.similarity ?? n.score ?? n.cosine ?? 0),
+    x: typeof n.x === "number" ? n.x : null,
+    y: typeof n.y === "number" ? n.y : null,
+  }));
+
+  const rawLat = Array.isArray(raw?.lateral)
+    ? raw.lateral
+    : Array.isArray(raw?.lateral_matches)
+      ? raw.lateral_matches
+      : Array.isArray(raw?.techniques)
+        ? raw.techniques
+        : [];
+  const lateral = normLateralList(rawLat);
+
+  const cObj = raw?.center ?? raw?.report ?? raw?.source;
+  const center =
+    cObj && typeof cObj.x === "number" && typeof cObj.y === "number"
+      ? { x: cObj.x, y: cObj.y }
+      : typeof raw?.x === "number" && typeof raw?.y === "number"
+        ? { x: raw.x, y: raw.y }
+        : null;
+
+  return {
+    report_id: Number(raw?.report_id ?? reportId),
+    center,
+    neighbors,
+    lateral,
+  };
+}
+
+export async function getProgramMatrix(limit = 120): Promise<ProgramMatrixResponse> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const raw = await fetchJson<any>(`/api/program-matrix?limit=${limit}`);
+  const list = Array.isArray(raw?.programs)
+    ? raw.programs
+    : Array.isArray(raw?.rows)
+      ? raw.rows
+      : Array.isArray(raw)
+        ? raw
+        : [];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const programs: ProgramMatrixRow[] = list.map((p: any) => {
+    const sc = Array.isArray(p.sev_counts) ? p.sev_counts : [0, 0, 0, 0, 0];
+    const vr = Number(p.valid_rate ?? 0);
+    return {
+      name: String(p.name ?? p.program_name ?? p.handle ?? "Unknown"),
+      handle: String(p.handle ?? p.program ?? p.name ?? ""),
+      reports: Number(p.reports ?? p.count ?? 0),
+      full_writeups: Number(p.full_writeups ?? p.with_body ?? 0),
+      total_bounty: Number(p.total_bounty ?? p.bounty ?? 0),
+      median_bounty: Number(p.median_bounty ?? 0),
+      max_bounty: Number(p.max_bounty ?? 0),
+      valid_rate: vr > 1 ? Math.min(1, vr / 100) : Math.max(0, vr),
+      top_class: String(p.top_class ?? "OTHER"),
+      classes: Array.isArray(p.classes)
+        ? p.classes.map((c: unknown) => (Array.isArray(c) ? [String(c[0]), Number(c[1] ?? 0)] as [string, number] : ["OTHER", 0] as [string, number]))
+        : undefined,
+      sev_counts: [
+        Number(sc[0] ?? 0),
+        Number(sc[1] ?? 0),
+        Number(sc[2] ?? 0),
+        Number(sc[3] ?? 0),
+        Number(sc[4] ?? 0),
+      ],
+      subdomains: Number(p.subdomains ?? 0),
+      logo_file: normLogo(p.logo_file ?? p.logo),
+    };
+  });
+  return {
+    total: Number(raw?.total_programs ?? raw?.total ?? programs.length),
+    programs,
+  };
+}
+
+export async function getCveMatrix(limit = 10000): Promise<CveMatrixResponse> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const raw = await fetchJson<any>(`/api/cve-matrix?limit=${limit}`);
+  const list = Array.isArray(raw?.points)
+    ? raw.points
+    : Array.isArray(raw?.rows)
+      ? raw.rows
+      : Array.isArray(raw)
+        ? raw
+        : [];
+  const points: CveMatrixPoint[] = new Array(list.length);
+  let kevCount = 0;
+  let checkCount = 0;
+  for (let i = 0; i < list.length; i++) {
+    const r = list[i];
+    if (Array.isArray(r)) {
+      // [id, year, epss, cvss, kev, has_check, sev_idx, product, name_short]
+      const kev = Boolean(r[4]);
+      const has_check = Boolean(r[5]);
+      if (kev) kevCount++;
+      if (has_check) checkCount++;
+      points[i] = {
+        id: String(r[0] ?? ""),
+        year: Number(r[1] ?? 2024),
+        epss: Math.max(0, Math.min(1, Number(r[2] ?? 0))),
+        cvss: r[3] != null ? Number(r[3]) : null,
+        kev,
+        has_check,
+        sev_idx: Math.max(0, Math.min(4, Number(r[6] ?? 0))),
+        product: String(r[7] ?? ""),
+        name: String(r[8] ?? r[0] ?? ""),
+      };
+    } else {
+      const kev = Boolean(r?.kev);
+      const has_check = Boolean(r?.has_check ?? r?.template);
+      if (kev) kevCount++;
+      if (has_check) checkCount++;
+      points[i] = {
+        id: String(r?.id ?? ""),
+        year: Number(r?.year ?? 2024),
+        epss: Math.max(0, Math.min(1, Number(r?.epss ?? 0))),
+        cvss: r?.cvss != null ? Number(r.cvss) : null,
+        kev,
+        has_check,
+        sev_idx: Math.max(0, Math.min(4, Number(r?.sev_idx ?? 0))),
+        product: String(r?.product ?? ""),
+        name: String(r?.name_short ?? r?.name ?? r?.title ?? r?.id ?? ""),
+      };
+    }
+  }
+  return {
+    total: Number(raw?.total ?? points.length),
+    kev_count: Number(raw?.kev_count ?? kevCount),
+    check_count: Number(raw?.with_check_count ?? raw?.check_count ?? checkCount),
+    points,
+  };
 }

@@ -265,7 +265,38 @@ class BoresightKB:
         return self.hybrid_search(query, **kwargs)
 
     def similar_reports(self, report_id: int, *, limit: int = 8) -> Dict[str, Any]:
+        if isinstance(report_id, bool) or int(report_id) <= 0:
+            raise ValueError("report_id must be a positive integer")
+        if isinstance(limit, bool) or int(limit) < 1:
+            raise ValueError("limit must be >= 1")
         return self.search_engine.similar_reports(int(report_id), limit=limit)
+
+    def semantic_map(
+        self,
+        *,
+        include_lateral: bool = True,
+        include_kev: bool = True,
+    ) -> Dict[str, Any]:
+        return self.search_engine.semantic_map(
+            include_lateral=include_lateral, include_kev=include_kev
+        )
+
+    def semantic_neighbors(self, report_id: int, *, limit: int = 10) -> Dict[str, Any]:
+        if isinstance(report_id, bool) or int(report_id) <= 0:
+            raise ValueError("report_id must be a positive integer")
+        if isinstance(limit, bool) or int(limit) < 1:
+            raise ValueError("limit must be >= 1")
+        return self.search_engine.semantic_neighbors(int(report_id), limit=limit)
+
+    def program_matrix(self, *, limit: int = 120) -> Dict[str, Any]:
+        if isinstance(limit, bool) or int(limit) < 1:
+            raise ValueError("limit must be >= 1")
+        return self.db.get_program_matrix(limit=limit)
+
+    def cve_matrix(self, *, limit: int = 6000) -> Dict[str, Any]:
+        if isinstance(limit, bool) or int(limit) < 1:
+            raise ValueError("limit must be >= 1")
+        return self.db.get_cve_matrix(limit=limit)
 
     def add_custom_doc(
         self,
@@ -280,6 +311,8 @@ class BoresightKB:
         source_path: Optional[str] = None,
         embed: bool = True,
     ) -> Dict[str, Any]:
+        if self.db.readonly:
+            raise PermissionError("BoresightKB is opened in read-only mode; cannot add custom docs.")
         doc = upsert_custom_doc(
             self.db,
             slug=slug,
@@ -314,6 +347,8 @@ class BoresightKB:
         return list_custom_docs(self.db, program=program, vuln_class=vuln_class, limit=limit, offset=offset)
 
     def delete_custom_doc(self, slug: str) -> bool:
+        if self.db.readonly:
+            raise PermissionError("BoresightKB is opened in read-only mode; cannot delete custom docs.")
         deleted = delete_custom_doc(self.db, slug)
         if deleted:
             self.search_engine.invalidate("custom_docs")

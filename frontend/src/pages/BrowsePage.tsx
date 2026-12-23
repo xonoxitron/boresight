@@ -295,7 +295,7 @@ export default function BrowsePage() {
               <option value="">All Classes</option>
               {CLASSES.map((c) => (
                 <option key={c.id} value={c.id}>
-                  {c.id} — {c.name}
+                  {c.id} · {c.name}
                 </option>
               ))}
             </select>
@@ -491,7 +491,7 @@ export default function BrowsePage() {
                   <option value="">Unspecified</option>
                   {CLASSES.map((c) => (
                     <option key={c.id} value={c.id}>
-                      {c.id} — {c.name}
+                      {c.id} · {c.name}
                     </option>
                   ))}
                 </select>

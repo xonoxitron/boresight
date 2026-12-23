@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""02 — Hybrid Semantic Search, RRF Tuning & All 11 Lateral Sources (Python SDK).
+"""02: Hybrid Semantic Search, RRF Tuning & All 11 Lateral Sources (Python SDK).
 
 Demonstrates Boresight's offline ONNX INT8 + SQLite FTS5 BM25 retrieval engine:
   1. Side-by-side comparison of `lexical` vs. `semantic` vs. `hybrid` retrieval

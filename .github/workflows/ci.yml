@@ -30,7 +30,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends shellcheck
 
-      - name: Run repository quality, asset, JSON, link & secret gate
+      - name: Run repository quality, zero-em-dash, asset, JSON, link & secret gate
         run: python3 scripts/check_repo.py
 
       - name: Validate bash syntax across scripts and examples
@@ -124,12 +124,21 @@ jobs:
           import tempfile
           from pathlib import Path
 
+          import numpy as np
           from fastapi.testclient import TestClient
 
           from boresight.config import BoresightSettings
           from boresight.main import create_app
           from boresight.pipeline.pack_exporter import export_pack, verify_pack
           from boresight.sdk import BoresightKB
+
+          def _qvec(seed: int, dim: int = 384):
+              rng = np.random.default_rng(seed)
+              v = rng.standard_normal(dim).astype(np.float32)
+              v /= max(float(np.linalg.norm(v)), 1e-12)
+              scale = max(float(np.max(np.abs(v))) / 127.0, 1e-12)
+              q = np.clip(np.rint(v / scale), -127, 127).astype("<i1")
+              return q.tobytes(), float(scale), float(np.linalg.norm(q.astype(np.float32)))
 
           root = Path.cwd()
           schema_sql = (root / "db" / "schema.sql").read_text(encoding="utf-8")
@@ -209,6 +218,29 @@ jobs:
               )
               conn.execute(
                   """
+                  INSERT INTO reports(
+                      id, title, program, program_name, severity, substate, bounty, votes,
+                      weakness, cwe_id, body, summary, disclosed_at
+                  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  """,
+                  (
+                      999002,
+                      "OAuth redirect_uri parser differential leaks authorization code",
+                      "acmecorp",
+                      "AcmeCorp",
+                      "medium",
+                      "resolved",
+                      1500.0,
+                      64,
+                      "Improper Authentication",
+                      "CWE-601",
+                      "## Reproduction\nSupply https://acmecorp.com.evil.test in redirect_uri.",
+                      "Prefix check allows arbitrary subdomain suffix.",
+                      "2026-01-16T00:00:00Z",
+                  ),
+              )
+              conn.execute(
+                  """
                   INSERT INTO cves(
                       id, name, severity, description, product, kev, epss, template
                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -223,6 +255,40 @@ jobs:
                       0.82,
                       "id: CVE-2026-0001\ninfo:\n  name: Acme Webhook SSRF\n",
                   ),
+              )
+              # Seed deterministic 384d Int8 embeddings so Command Deck semantic-map PCA & ARAG v1 run live in CI
+              conn.execute(
+                  """
+                  INSERT INTO embedding_meta(model_id, backend, dim, dtype, pooling, normalize, is_default)
+                  VALUES (?, ?, ?, ?, ?, ?, ?)
+                  """,
+                  ("all-MiniLM-L6-v2-int8", "onnxruntime", 384, "int8", "mean", 1, 1),
+              )
+              for idx, rid in enumerate((999001, 999002), start=1):
+                  blob, sc, nrm = _qvec(100 + idx)
+                  conn.execute(
+                      """
+                      INSERT INTO report_embeddings(report_id, model_id, dim, dtype, vector, scale, norm, content_hash)
+                      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                      """,
+                      (rid, "all-MiniLM-L6-v2-int8", 384, "int8", blob, sc, nrm, f"ci-rep-{rid}"),
+                  )
+              for idx, (tid,) in enumerate(conn.execute("SELECT id FROM techniques ORDER BY id").fetchall(), start=1):
+                  blob, sc, nrm = _qvec(200 + idx)
+                  conn.execute(
+                      """
+                      INSERT INTO technique_embeddings(technique_id, model_id, dim, dtype, vector, scale, norm, content_hash)
+                      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                      """,
+                      (tid, "all-MiniLM-L6-v2-int8", 384, "int8", blob, sc, nrm, f"ci-tech-{tid}"),
+                  )
+              blob, sc, nrm = _qvec(301)
+              conn.execute(
+                  """
+                  INSERT INTO cve_embeddings(cve_id, model_id, dim, dtype, vector, scale, norm, content_hash)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                  """,
+                  ("CVE-2026-0001", "all-MiniLM-L6-v2-int8", 384, "int8", blob, sc, nrm, "ci-cve-1"),
               )
               conn.commit()
 
@@ -278,6 +344,62 @@ jobs:
                   r = client.get("/api/payloads", params={"source": "MITRE-ATTACK"})
                   assert r.status_code == 200
 
+                  # v0.2.0 Command Deck APIs (semantic-map, semantic-neighbors, program-matrix, cve-matrix)
+                  sm = client.get("/api/semantic-map", params={"include_lateral": 1, "include_kev": 1})
+                  assert sm.status_code == 200, sm.text
+                  sm_data = sm.json()
+                  assert sm_data["meta"]["total_reports"] == 2
+                  assert sm_data["meta"]["total_lateral"] == 2
+                  assert sm_data["meta"]["total_kev"] == 1
+                  assert len(sm_data["clusters"]) == 18
+                  for pt in sm_data["points"]:
+                      assert -1.0 <= pt[1] <= 1.0 and -1.0 <= pt[2] <= 1.0
+
+                  sn = client.get("/api/semantic-neighbors/999001", params={"limit": 5})
+                  assert sn.status_code == 200, sn.text
+                  assert sn.json()["found"] is True
+
+                  pm = client.get("/api/program-matrix", params={"limit": 20})
+                  assert pm.status_code == 200, pm.text
+                  assert pm.json()["total_programs"] >= 1
+
+                  cm = client.get("/api/cve-matrix", params={"limit": 100})
+                  assert cm.status_code == 200, cm.text
+                  assert cm.json()["total"] == 1 and cm.json()["kev_count"] == 1
+
+                  # v0.2.0 Ollama compatibility (/api/version, /api/tags, /api/show, /api/embed validation)
+                  ov = client.get("/api/version")
+                  assert ov.status_code == 200 and ov.json()["version"] == "0.2.0"
+
+                  ot = client.get("/api/tags")
+                  assert ot.status_code == 200 and len(ot.json()["models"]) == 4
+
+                  oshow = client.post("/api/show", json={"name": "boresight-analyst:latest"})
+                  assert oshow.status_code == 200 and "model_info" in oshow.json()
+                  assert client.post("/api/show", json={"name": "nonexistent-model"}).status_code == 404
+
+                  # Path traversal & empty input blocked; offline missing ONNX returns clean 503 (never 500)
+                  assert client.post("/api/embed", json={"model": "all-minilm-l6-v2:int8", "input": ""}).status_code == 400
+                  assert client.post("/api/embed", json={"model": "../etc/passwd", "input": "ssrf"}).status_code == 400
+                  emb_res = client.post("/api/embed", json={"model": "all-minilm-l6-v2:int8", "input": "ssrf"})
+                  assert emb_res.status_code in (200, 503)
+
+                  # v0.2.0 Anthropic Messages API validation (/v1/messages)
+                  bad_ant = client.post(
+                      "/v1/messages",
+                      headers={"x-api-key": "local", "anthropic-version": "2023-06-01"},
+                      json={"model": "boresight-analyst", "max_tokens": 0, "messages": [{"role": "user", "content": "hi"}]},
+                  )
+                  assert bad_ant.status_code == 422
+                  ant_res = client.post(
+                      "/v1/messages",
+                      headers={"x-api-key": "local", "anthropic-version": "2023-06-01"},
+                      json={"model": "boresight-analyst", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]},
+                  )
+                  assert ant_res.status_code in (200, 503)
+                  if ant_res.status_code == 503:
+                      assert ant_res.json()["type"] == "error"
+
                   # MCP initialize + tools/list + cross-origin guard
                   mcp_init = client.post(
                       "/api/mcp",
@@ -325,7 +447,7 @@ jobs:
               verify_res = verify_pack(Path(export_res["pack_dir"]))
               assert verify_res["passed"] is True, verify_res
 
-              print("CI synthetic offline verification PASSED (SQLite+6xFTS5, SDK, REST, OpenAI, HTTP+Stdio MCP, Portable Pack)!")
+              print("CI synthetic offline verification PASSED (SQLite+6xFTS5, SDK, REST, OpenAI, Ollama, Anthropic, Command Deck, HTTP+Stdio MCP, Portable Pack)!")
           EOF
 
   frontend-offline-build:
