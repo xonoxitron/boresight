@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Boresight: Offensive-Security Intelligence Engine Logo">
+  <defs>
+    <radialGradient id="housingGrad" cx="50%" cy="42%" r="65%">
+      <stop offset="0%" stop-color="#1A1914"/>
+      <stop offset="100%" stop-color="#0E0E0B"/>
+    </radialGradient>
+    <radialGradient id="boreFocus" cx="50%" cy="50%" r="36%">
+      <stop offset="0%" stop-color="#FF622E" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#FF622E" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Machined warm-obsidian squircle housing -->
+  <rect x="16" y="16" width="480" height="480" rx="104" fill="url(#housingGrad)" stroke="#322F25" stroke-width="2"/>
+  <rect x="18" y="18" width="476" height="476" rx="102" fill="none" stroke="#EFE6D0" stroke-opacity="0.06" stroke-width="1"/>
+  <circle cx="256" cy="256" r="180" fill="url(#boreFocus)"/>
+
+  <!-- Corner fiducial registration marks -->
+  <path d="M 67 74 L 81 74 M 74 67 L 74 81 M 431 74 L 445 74 M 438 67 L 438 81 M 67 438 L 81 438 M 74 431 L 74 445 M 431 438 L 445 438 M 438 431 L 438 445" fill="none" stroke="#4D4839" stroke-width="1.6" stroke-opacity="0.80"/>
+
+  <!-- Optical Boresight Reticle -->
+<g transform="translate(256.00, 256.00) scale(0.98000)">
+  <circle cx="0" cy="0" r="172" fill="none" stroke="#4D4839" stroke-width="1.6" stroke-opacity="0.72"/>
+  <path d="M14.64 -167.36L15.51 -177.32 M29.17 -165.45L30.91 -175.30 M57.46 -157.87L60.88 -167.27 M71.00 -152.26L75.23 -161.32 M96.36 -137.62L102.10 -145.81 M107.99 -128.70L114.42 -136.36 M128.70 -107.99L136.36 -114.42 M137.62 -96.36L145.81 -102.10 M152.26 -71.00L161.32 -75.23 M157.87 -57.46L167.27 -60.88 M165.45 -29.17L175.30 -30.91 M167.36 -14.64L177.32 -15.51 M167.36 14.64L177.32 15.51 M165.45 29.17L175.30 30.91 M157.87 57.46L167.27 60.88 M152.26 71.00L161.32 75.23 M137.62 96.36L145.81 102.10 M128.70 107.99L136.36 114.42 M107.99 128.70L114.42 136.36 M96.36 137.62L102.10 145.81 M71.00 152.26L75.23 161.32 M57.46 157.87L60.88 167.27 M29.17 165.45L30.91 175.30 M14.64 167.36L15.51 177.32 M-14.64 167.36L-15.51 177.32 M-29.17 165.45L-30.91 175.30 M-57.46 157.87L-60.88 167.27 M-71.00 152.26L-75.23 161.32 M-96.36 137.62L-102.10 145.81 M-107.99 128.70L-114.42 136.36 M-128.70 107.99L-136.36 114.42 M-137.62 96.36L-145.81 102.10 M-152.26 71.00L-161.32 75.23 M-157.87 57.46L-167.27 60.88 M-165.45 29.17L-175.30 30.91 M-167.36 14.64L-177.32 15.51 M-167.36 -14.64L-177.32 -15.51 M-165.45 -29.17L-175.30 -30.91 M-157.87 -57.46L-167.27 -60.88 M-152.26 -71.00L-161.32 -75.23 M-137.62 -96.36L-145.81 -102.10 M-128.70 -107.99L-136.36 -114.42 M-107.99 -128.70L-114.42 -136.36 M-96.36 -137.62L-102.10 -145.81 M-71.00 -152.26L-75.23 -161.32 M-57.46 -157.87L-60.88 -167.27 M-29.17 -165.45L-30.91 -175.30 M-14.64 -167.36L-15.51 -177.32" fill="none" stroke="#4D4839" stroke-width="1.5" stroke-opacity="0.70" stroke-linecap="butt"/>
+  <path d="M42.45 -158.41L46.85 -174.83 M82.00 -142.03L90.50 -156.75 M113.14 -113.14L130.11 -130.11 M142.03 -82.00L156.75 -90.50 M158.41 -42.45L174.83 -46.85 M158.41 42.45L174.83 46.85 M142.03 82.00L156.75 90.50 M113.14 113.14L130.11 130.11 M82.00 142.03L90.50 156.75 M42.45 158.41L46.85 174.83 M-42.45 158.41L-46.85 174.83 M-82.00 142.03L-90.50 156.75 M-113.14 113.14L-130.11 130.11 M-142.03 82.00L-156.75 90.50 M-158.41 42.45L-174.83 46.85 M-158.41 -42.45L-174.83 -46.85 M-142.03 -82.00L-156.75 -90.50 M-113.14 -113.14L-130.11 -130.11 M-82.00 -142.03L-90.50 -156.75 M-42.45 -158.41L-46.85 -174.83" fill="none" stroke="#918A77" stroke-width="2.2" stroke-opacity="0.92" stroke-linecap="butt"/>
+  <g font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="11" font-weight="600" letter-spacing="1.2" fill="#918A77" fill-opacity="0.78" text-anchor="middle">
+    <text x="0" y="-194">000</text>
+    <text x="0" y="203">180</text>
+    <text x="200" y="4">090</text>
+    <text x="-200" y="4">270</text>
+  </g>
+  <path d="M 28.34 -122.77 A 126.00 126.00 0 0 1 122.77 -28.34 M 122.77 28.34 A 126.00 126.00 0 0 1 28.34 122.77 M -28.34 122.77 A 126.00 126.00 0 0 1 -122.77 28.34 M -122.77 -28.34 A 126.00 126.00 0 0 1 -28.34 -122.77" fill="none" stroke="#EFE6D0" stroke-width="10.5" stroke-linecap="butt"/>
+  <path d="M 71.48 19.15 A 74.00 74.00 0 0 1 19.15 71.48 M -19.15 71.48 A 74.00 74.00 0 0 1 -71.48 19.15 M -71.48 -19.15 A 74.00 74.00 0 0 1 -19.15 -71.48" fill="none" stroke="#918A77" stroke-width="2.6" stroke-opacity="0.65" stroke-linecap="butt"/>
+  <path d="M 19.15 -71.48 A 74.00 74.00 0 0 1 71.48 -19.15" fill="none" stroke="#5EC98B" stroke-width="5.5" stroke-linecap="butt"/>
+  <path d="M 0 -178 L 0 -104 M 0 104 L 0 178 M -178 0 L -104 0 M 104 0 L 178 0" fill="none" stroke="#EFE6D0" stroke-width="10.5" stroke-linecap="butt"/>
+  <path d="M 0 -104 L 0 -36 M 0 36 L 0 104 M -104 0 L -36 0 M 36 0 L 104 0" fill="none" stroke="#EFE6D0" stroke-width="2.6" stroke-opacity="0.82" stroke-linecap="butt"/>
+  <path d="M -7 -56 L 7 -56 M -7 56 L 7 56 M -56 -7 L -56 7 M 56 -7 L 56 7 M -4.5 -84 L 4.5 -84 M -4.5 84 L 4.5 84 M -84 -4.5 L -84 4.5 M 84 -4.5 L 84 4.5" fill="none" stroke="#918A77" stroke-width="2.0" stroke-opacity="0.85" stroke-linecap="butt"/>
+  <circle cx="0" cy="0" r="27" fill="#FF622E" fill-opacity="0.14" stroke="#FF622E" stroke-opacity="0.55" stroke-width="1.8"/>
+  <circle cx="0" cy="0" r="14.5" fill="#FF622E"/>
+</g>
+</svg>

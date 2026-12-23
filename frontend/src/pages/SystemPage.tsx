@@ -1,0 +1,460 @@
+import { useCallback, useEffect, useState } from "react";
+import { Link } from "react-router-dom";
+import Sheet from "@/components/Sheet";
+import Bars, { Meter } from "@/components/Bars";
+import ReceiptChip from "@/components/ReceiptChip";
+import { getIngestStatus, getReceipts, getSystemHealth } from "@/lib/api";
+import { num, pct, shortHash } from "@/lib/format";
+import { useSystemHealth } from "@/lib/SystemContext";
+import type { IngestStatus, ReceiptRecord, SystemHealth } from "@/lib/types";
+import p from "@/styles/plain.module.css";
+import s from "./SystemPage.module.css";
+
+export default function SystemPage() {
+  const { refresh: refreshGlobal } = useSystemHealth();
+  const [health, setHealth] = useState<SystemHealth | null>(null);
+  const [ingest, setIngest] = useState<IngestStatus | null>(null);
+  const [receipts, setReceipts] = useState<ReceiptRecord[]>([]);
+  const [chainValid, setChainValid] = useState<boolean | undefined>(undefined);
+  const [autoRefresh, setAutoRefresh] = useState(true);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [h, ing, rc] = await Promise.all([
+        getSystemHealth(),
+        getIngestStatus(),
+        getReceipts(40),
+      ]);
+      setHealth(h);
+      setIngest(ing);
+      setReceipts(rc.receipts);
+      setChainValid(rc.chain_valid);
+      setError(null);
+      refreshGlobal();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to query system telemetry");
+    } finally {
+      setLoading(false);
+    }
+  }, [refreshGlobal]);
+
+  useEffect(() => {
+    loadAll();
+  }, [loadAll]);
+
+  useEffect(() => {
+    if (!autoRefresh) return;
+    const t = setInterval(loadAll, 5000);
+    return () => clearInterval(t);
+  }, [autoRefresh, loadAll]);
+
+  const totalReports = ingest?.reports.total ?? 0;
+  const completedReports =
+    totalReports > 0
+      ? Math.max(0, totalReports - (ingest?.reports.pending_detail ?? 0))
+      : 0;
+  const syncRatio = totalReports > 0 ? completedReports / totalReports : 0;
+
+  const embCov = ingest
+    ? [
+        { label: "Reports", done: ingest.embeddings.reports, total: ingest.reports.total },
+        { label: "Sections", done: ingest.embeddings.sections, total: ingest.sections.total },
+        { label: "Techniques", done: ingest.embeddings.techniques, total: ingest.techniques },
+        { label: "CVEs", done: ingest.embeddings.cves, total: ingest.cves.total },
+        { label: "Custom Notes", done: ingest.embeddings.custom_docs, total: ingest.custom_docs },
+      ]
+    : [];
+
+  return (
+    <Sheet here="system" className={`${p.page} ${p.xl}`}>
+      <p className={p.crumbs}>
+        <Link to="/">Atlas</Link> / Bare-Metal, Corpus &amp; Trainset Console
+      </p>
+
+      <div className={s.topRow}>
+        <div>
+          <h1 style={{ marginBottom: 6 }}>Bare-Metal &amp; Corpus Console</h1>
+          <p className={p.lede} style={{ margin: 0 }}>
+            Real-time telemetry for ASMIE v0.4.0 native inference, HackerOne 15,316-report sync,
+            ONNX Int8 embeddings, 5-track trainsets, 360° portable packs, and HMAC-SHA256 receipts.
+          </p>
+        </div>
+        <div className={s.controls}>
+          <button
+            type="button"
+            aria-pressed={autoRefresh}
+            onClick={() => setAutoRefresh((v) => !v)}
+          >
+            {autoRefresh ? "● Live Poll (5s)" : "Auto-Refresh Off"}
+          </button>
+          <button type="button" onClick={loadAll}>
+            Refresh Now
+          </button>
+        </div>
+      </div>
+
+      {error && (
+        <div className={p.plate} data-hot="">
+          <p>
+            <b>Backend Telemetry Error:</b> {error}
+          </p>
+        </div>
+      )}
+
+      {loading && !health ? (
+        <p style={{ color: "var(--dim)" }}>Polling local Boresight engine…</p>
+      ) : (
+        <>
+          {/* 1. ASMIE v0.4.0 Hardware & Engine Telemetry */}
+          <h2 data-local="">ASMIE v0.4.0 Bare-Metal Runtime &amp; Storage</h2>
+          <div className={s.grid2}>
+            <div className={s.panelCard}>
+              <h3>Native LLM &amp; SIMD Kernel</h3>
+              <dl className={s.kv}>
+                <dt>Runtime Boundary</dt>
+                <dd style={{ color: "var(--local)" }}>
+                  {health?.offline_mode !== false ? "● 100% LOCAL · 0 CLOUD" : "Hybrid"}
+                </dd>
+                <dt>ASMIE Engine</dt>
+                <dd>
+                  {health?.asmie?.version || "v0.4.0"}{" "}
+                  {health?.asmie?.available ? "(libasmie.so active)" : "(standby)"}
+                </dd>
+                <dt>Host ISA Backend</dt>
+                <dd>{health?.asmie?.isa || "x86_64-avx2-fma"}</dd>
+                <dt>Active Model</dt>
+                <dd>{health?.asmie?.model_id || "qwen2.5-coder-3b-instruct-q4_0.gguf"}</dd>
+                <dt>Threads / KV Cache</dt>
+                <dd>
+                  {health?.asmie?.threads ?? 6} physical cores · kv_dtype={health?.asmie?.kv_dtype || "i8"}
+                </dd>
+                <dt>ASPX Prefix Cache</dt>
+                <dd style={{ color: health?.asmie?.aspx_prefix_cached ? "var(--local)" : "var(--dim)" }}>
+                  {health?.asmie?.aspx_prefix_cached ? "Primed (74.6× TTFT)" : "Lazy on first run"}
+                </dd>
+                <dt>Hot-Swap .asml LoRA</dt>
+                <dd>{health?.asmie?.lora_id || "None attached (0.34 us slot ready)"}</dd>
+              </dl>
+            </div>
+
+            <div className={s.panelCard}>
+              <h3>ONNX Int8 Embedder &amp; SQLite Core</h3>
+              <dl className={s.kv}>
+                <dt>Embedder Model</dt>
+                <dd>{health?.embedder?.model_id || ingest?.embeddings.model_id || "all-MiniLM-L6-v2-int8"}</dd>
+                <dt>Vector Geometry</dt>
+                <dd>
+                  {health?.embedder?.dim ?? ingest?.embeddings.dim ?? 384}d ·{" "}
+                  {health?.embedder?.dtype || ingest?.embeddings.dtype || "int8"} symmetric
+                </dd>
+                <dt>In-RAM Matrix</dt>
+                <dd>
+                  {health?.embedder?.matrix_loaded
+                    ? `${num(health.embedder.vectors_in_ram)} vecs (${health.embedder.ram_mb?.toFixed(1) ?? "?"} MiB)`
+                    : "Lazy load on semantic query"}
+                </dd>
+                <dt>SQLite Database</dt>
+                <dd>
+                  {health?.database?.path || "data/boresight.db"}{" "}
+                  {health?.database?.size_mb != null ? `(${health.database.size_mb.toFixed(1)} MiB)` : ""}
+                </dd>
+                <dt>WAL / FTS5</dt>
+                <dd style={{ color: health?.database?.fts_ok !== false ? "var(--local)" : "var(--kev)" }}>
+                  {health?.database?.journal_mode || "WAL"} · FTS5{" "}
+                  {health?.database?.fts_ok !== false ? "OK" : "Degraded"}
+                </dd>
+                <dt>Corpus Stamp</dt>
+                <dd>{ingest?.data_at || health?.database?.data_at || "—"}</dd>
+              </dl>
+            </div>
+          </div>
+
+          {/* 2. HackerOne 15,316 Corpus Sync Progress */}
+          <h2>HackerOne 15,316 Corpus Sync Progress</h2>
+          <div className={s.progBox}>
+            <div className={s.progHead}>
+              <strong>
+                {num(completedReports)} / {num(totalReports)} reports processed ({pct(syncRatio, 1)})
+              </strong>
+              <span className={p.badge} data-tone={ingest?.reports.pending_detail ? "amber" : "local"}>
+                {ingest?.reports.pending_detail
+                  ? `${num(ingest.reports.pending_detail)} pending backfill`
+                  : totalReports > 0
+                    ? "100% Backfill Complete ✓"
+                    : "Awaiting Seed"}
+              </span>
+            </div>
+            <Meter value={syncRatio} tone={ingest?.reports.pending_detail ? "signal" : "local"} />
+
+            <div className={p.facts} style={{ margin: "18px 0 0", borderBottom: 0, paddingBottom: 0 }}>
+              <div>
+                <b data-local="">{num(ingest?.reports.with_body)}</b>
+                <span>Full Body</span>
+              </div>
+              <div>
+                <b>{num(ingest?.reports.with_summary)}</b>
+                <span>With Summary</span>
+              </div>
+              <div>
+                <b>{num(ingest?.reports.not_found_404_410)}</b>
+                <span>Terminal 404/410</span>
+              </div>
+              <div>
+                <b>{num(ingest?.reports.with_cvss)}</b>
+                <span>CVSS Extracted</span>
+              </div>
+              <div>
+                <b>{num(ingest?.reports.with_raw_json_gz)}</b>
+                <span>raw_json_gz</span>
+              </div>
+              <div>
+                <b>{num(ingest?.sections.total)}</b>
+                <span>
+                  Sections ({num(ingest?.sections.body)}b / {num(ingest?.sections.summary)}s)
+                </span>
+              </div>
+              <div>
+                <b>{num(ingest?.techniques)}</b>
+                <span>
+                  Knowledge &amp; Payloads
+                  {ingest?.techniques_by_source.length
+                    ? ` (${ingest.techniques_by_source.length} src)`
+                    : ""}
+                </span>
+              </div>
+              <div>
+                <b data-hot="">{num(ingest?.cves.kev)}</b>
+                <span>CISA KEV / {num(ingest?.cves.cve_map)} map</span>
+              </div>
+              <div>
+                <b data-local="">{num(ingest?.custom_docs)}</b>
+                <span>Custom Notes</span>
+              </div>
+            </div>
+          </div>
+
+          {/* 2b. Lateral Complementary Infosec Knowledge Sources */}
+          {ingest && ingest.techniques_by_source.length > 0 && (
+            <>
+              <h2 data-local="">Lateral Infosec Knowledge Sources ({ingest.techniques_by_source.length})</h2>
+              <div className={s.panelCard}>
+                <Bars
+                  rows={ingest.techniques_by_source.map((src) => ({
+                    name: src.topics > 0 ? `${src.source} (${num(src.topics)} topics)` : src.source,
+                    count: src.entries,
+                    href: `/payloads?source=${encodeURIComponent(src.source)}`,
+                  }))}
+                />
+              </div>
+            </>
+          )}
+
+          {/* 3. Int8 Vector Embedding Coverage */}
+          <h2 data-local="">Symmetric Int8 Embedding Coverage</h2>
+          <div className={s.panelCard}>
+            <div className={s.covGrid}>
+              {embCov.map((row) => {
+                const ratio = row.total > 0 ? Math.min(1, row.done / row.total) : 0;
+                return (
+                  <div key={row.label} className={s.covRow}>
+                    <span>{row.label}</span>
+                    <Meter value={ratio} tone={ratio >= 0.99 ? "local" : ratio > 0 ? "signal" : "ink"} />
+                    <span style={{ textAlign: "right" }}>
+                      {num(row.done)} / {num(row.total)}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 4. 5-Track Trainsets & 360° Portable Packs */}
+          <h2>5-Track Trainset &amp; 360° Portable Knowledge Packs</h2>
+          <div className={s.grid2}>
+            <div className={s.panelCard}>
+              <h3>Latest 5-Track ML Trainset Builds</h3>
+              {!ingest?.trainset_builds.length ? (
+                <p style={{ color: "var(--dim)", fontSize: "0.84rem", margin: 0 }}>
+                  No trainset builds recorded yet. Run{" "}
+                  <code>python3.12 scripts/boresight_pipeline.py trainset</code>.
+                </p>
+              ) : (
+                ingest.trainset_builds.slice(0, 3).map((tb) => (
+                  <div
+                    key={tb.build_id}
+                    style={{
+                      paddingTop: 10,
+                      marginTop: 10,
+                      borderTop: "1px solid var(--line)",
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                      <strong className="mono" style={{ fontSize: "0.82rem" }}>
+                        {tb.build_id}
+                      </strong>
+                      <span className={p.badge} data-tone="local">
+                        seed={tb.seed}
+                      </span>
+                    </div>
+                    <p style={{ fontSize: "0.75rem", color: "var(--dim)", margin: "4px 0 6px" }}>
+                      manifest sha256: <code>{shortHash(tb.manifest_sha256, 10, 6)}</code>
+                    </p>
+                    <pre
+                      style={{
+                        margin: 0,
+                        padding: 8,
+                        background: "var(--bg)",
+                        fontSize: "0.72rem",
+                        overflowX: "auto",
+                      }}
+                    >
+                      {JSON.stringify(tb.counts, null, 2)}
+                    </pre>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className={s.panelCard}>
+              <h3>Latest 360° Portable Packs</h3>
+              {!ingest?.portable_packs.length ? (
+                <p style={{ color: "var(--dim)", fontSize: "0.84rem", margin: 0 }}>
+                  No portable packs exported yet. Run{" "}
+                  <code>python3.12 scripts/boresight_pipeline.py pack</code>.
+                </p>
+              ) : (
+                ingest.portable_packs.slice(0, 3).map((pk) => (
+                  <div
+                    key={pk.pack_id}
+                    style={{
+                      paddingTop: 10,
+                      marginTop: 10,
+                      borderTop: "1px solid var(--line)",
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                      <strong className="mono" style={{ fontSize: "0.82rem" }}>
+                        {pk.pack_id}
+                      </strong>
+                      <span className={p.badge} data-tone="local">
+                        v{pk.format_version}
+                      </span>
+                    </div>
+                    <dl className={s.kv} style={{ marginTop: 8, fontSize: "0.75rem" }}>
+                      <dt>Output Dir</dt>
+                      <dd>{pk.output_dir}</dd>
+                      <dt>DB SHA-256</dt>
+                      <dd>{shortHash(pk.db_sha256, 10, 6)}</dd>
+                      <dt>Manifest SHA-256</dt>
+                      <dd>{shortHash(pk.manifest_sha256, 10, 6)}</dd>
+                    </dl>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          {/* 5. Recent Ingestion Runs Ledger */}
+          {ingest && ingest.fetch_runs.length > 0 && (
+            <>
+              <h2>Ingestion &amp; Pipeline Ledger (fetch_runs)</h2>
+              <div className={s.tableWrap}>
+                <table className={s.table}>
+                  <thead>
+                    <tr>
+                      <th>Source</th>
+                      <th>Status</th>
+                      <th>Succeeded</th>
+                      <th>404/410</th>
+                      <th>Failed</th>
+                      <th>Started</th>
+                      <th>Notes</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {ingest.fetch_runs.slice(0, 14).map((fr) => (
+                      <tr key={fr.id}>
+                        <td style={{ color: "var(--ink)" }}>{fr.source}</td>
+                        <td>
+                          <span
+                            className={p.badge}
+                            data-tone={
+                              fr.status === "completed"
+                                ? "local"
+                                : fr.status === "running"
+                                  ? "signal"
+                                  : "amber"
+                            }
+                          >
+                            {fr.status}
+                          </span>
+                        </td>
+                        <td>{num(fr.items_succeeded)}</td>
+                        <td>{num(fr.items_not_found)}</td>
+                        <td>{num(fr.items_failed)}</td>
+                        <td>{fr.started_at?.replace("T", " ").slice(0, 19)}</td>
+                        <td className={s.wrap}>{fr.error_summary || "—"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+
+          {/* 6. Cryptographic HMAC-SHA256 Tool Receipt Audit Log */}
+          <h2 data-local="">
+            Cryptographic Receipt Audit Log (HMAC-SHA256)
+            {chainValid !== undefined && (
+              <span
+                className={p.badge}
+                data-tone={chainValid ? "local" : "kev"}
+                style={{ marginLeft: 8 }}
+              >
+                {chainValid ? "Hash Chain Verified ✓" : "Chain Tamper Warning"}
+              </span>
+            )}
+          </h2>
+          {receipts.length === 0 ? (
+            <div className={p.emptyState}>
+              No tool receipts logged yet. Execute a query in <Link to="/analyst">Analyst</Link>,{" "}
+              <Link to="/triage">Triage</Link>, or Hybrid Search to emit verifiable HMAC-SHA256
+              receipts.
+            </div>
+          ) : (
+            <div className={s.tableWrap}>
+              <table className={s.table}>
+                <thead>
+                  <tr>
+                    <th>Receipt</th>
+                    <th>Caller</th>
+                    <th>Tool</th>
+                    <th>Duration</th>
+                    <th>Summary</th>
+                    <th>Timestamp</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {receipts.map((rc) => (
+                    <tr key={rc.receipt_id}>
+                      <td>
+                        <ReceiptChip receipt={rc} />
+                      </td>
+                      <td>{rc.caller || "—"}</td>
+                      <td style={{ color: "var(--signal)" }}>{rc.tool_name}</td>
+                      <td>{typeof rc.duration_ms === "number" ? `${rc.duration_ms}ms` : "—"}</td>
+                      <td className={s.wrap}>{rc.result_summary || "—"}</td>
+                      <td>{rc.created_at?.replace("T", " ").slice(0, 19) || "—"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      )}
+    </Sheet>
+  );
+}

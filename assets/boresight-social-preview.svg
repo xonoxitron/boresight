@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="BORESIGHT: Every disclosed bug, zeroed to bare metal.">
+  <defs>
+    <pattern id="socialDot" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.75" fill="#EFE6D0" fill-opacity="0.08"/>
+    </pattern>
+    <radialGradient id="socialWarmGlow" cx="17%" cy="43%" r="36%">
+      <stop offset="0%" stop-color="#FF622E" stop-opacity="0.14"/>
+      <stop offset="55%" stop-color="#FF622E" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#FF622E" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="socialBgVignette" cx="50%" cy="45%" r="72%">
+      <stop offset="0%" stop-color="#151410"/>
+      <stop offset="100%" stop-color="#0E0E0B"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Ground + dot matrix + subtle warm optical focal depth -->
+  <rect x="0" y="0" width="1280" height="640" fill="url(#socialBgVignette)"/>
+  <rect x="0" y="0" width="1280" height="640" fill="url(#socialDot)"/>
+  <rect x="0" y="0" width="1280" height="640" fill="url(#socialWarmGlow)"/>
+
+  <!-- Subtle Radial Atlas calibration backdrop rings behind emblem -->
+  <g fill="none" stroke="#4D4839" stroke-opacity="0.28">
+    <circle cx="210" cy="274" r="200" stroke-width="1"/>
+    <circle cx="210" cy="274" r="264" stroke-width="0.9" stroke-dasharray="4 8"/>
+    <path d="M210.0 74.0L210.0 59.0 M224.4 68.5L225.0 59.5 M238.7 70.0L239.9 61.1 M252.8 72.5L254.7 63.7 M266.8 76.0L269.3 67.3 M278.4 86.1L283.5 72.0 M293.8 85.8L297.4 77.6 M306.7 92.1L310.9 84.2 M319.2 99.3L323.9 91.7 M331.1 107.3L336.4 100.1 M338.6 120.8L348.2 109.3 M353.1 125.8L359.4 119.3 M363.1 136.2L369.8 130.1 M372.3 147.2L379.4 141.6 M380.8 158.8L388.2 153.8 M383.2 174.0L396.2 166.5 M395.2 183.7L403.2 179.8 M401.0 196.8L409.3 193.5 M405.9 210.3L414.5 207.6 M409.9 224.2L418.6 222.0 M407.0 239.3L421.7 236.7 M414.9 252.5L423.8 251.5 M415.9 266.8L424.9 266.5 M415.9 281.2L424.9 281.5 M414.9 295.5L423.8 296.5 M407.0 308.7L421.7 311.3 M409.9 323.8L418.6 326.0 M405.9 337.7L414.5 340.4 M401.0 351.2L409.3 354.5 M395.2 364.3L403.2 368.2 M383.2 374.0L396.2 381.5 M380.8 389.2L388.2 394.2 M372.3 400.8L379.4 406.4 M363.1 411.8L369.8 417.9 M353.1 422.2L359.4 428.7 M338.6 427.2L348.2 438.7 M331.1 440.7L336.4 447.9 M319.2 448.7L323.9 456.3 M306.7 455.9L310.9 463.8 M293.8 462.2L297.4 470.4 M278.4 461.9L283.5 476.0 M266.8 472.0L269.3 480.7 M252.8 475.5L254.7 484.3 M238.7 478.0L239.9 486.9 M224.4 479.5L225.0 488.5 M210.0 474.0L210.0 489.0 M195.6 479.5L195.0 488.5 M181.3 478.0L180.1 486.9 M167.2 475.5L165.3 484.3 M153.2 472.0L150.7 480.7 M141.6 461.9L136.5 476.0 M126.2 462.2L122.6 470.4 M113.3 455.9L109.1 463.8 M100.8 448.7L96.1 456.3 M88.9 440.7L83.6 447.9 M81.4 427.2L71.8 438.7 M66.9 422.2L60.6 428.7 M56.9 411.8L50.2 417.9 M47.7 400.8L40.6 406.4 M39.2 389.2L31.8 394.2 M36.8 374.0L23.8 381.5 M24.8 364.3L16.8 368.2 M19.0 351.2L10.7 354.5 M14.1 337.7L5.5 340.4 M10.1 323.8L1.4 326.0 M13.0 308.7L-1.7 311.3 M5.1 295.5L-3.8 296.5 M4.1 281.2L-4.9 281.5 M4.1 266.8L-4.9 266.5 M5.1 252.5L-3.8 251.5 M13.0 239.3L-1.7 236.7 M10.1 224.2L1.4 222.0 M14.1 210.3L5.5 207.6 M19.0 196.8L10.7 193.5 M24.8 183.7L16.8 179.8 M36.8 174.0L23.8 166.5 M39.2 158.8L31.8 153.8 M47.7 147.2L40.6 141.6 M56.9 136.2L50.2 130.1 M66.9 125.8L60.6 119.3 M81.4 120.8L71.8 109.3 M88.9 107.3L83.6 100.1 M100.8 99.3L96.1 91.7 M113.3 92.1L109.1 84.2 M126.2 85.8L122.6 77.6 M141.6 86.1L136.5 72.0 M153.2 76.0L150.7 67.3 M167.2 72.5L165.3 63.7 M181.3 70.0L180.1 61.1 M195.6 68.5L195.0 59.5" stroke-width="1"/>
+    <path d="M210.0 10.0L210.0 0.0 M264.9 15.8L267.0 6.0 M317.4 32.8L321.4 23.7 M365.2 60.4L371.1 52.3 M406.2 97.3L413.6 90.7 M438.6 142.0L447.3 137.0 M461.1 192.4L470.6 189.3 M472.6 246.4L482.5 245.4 M472.6 301.6L482.5 302.6 M461.1 355.6L470.6 358.7 M438.6 406.0L447.3 411.0 M406.2 450.7L413.6 457.3 M365.2 487.6L371.1 495.7 M317.4 515.2L321.4 524.3 M264.9 532.2L267.0 542.0 M210.0 538.0L210.0 548.0 M155.1 532.2L153.0 542.0 M102.6 515.2L98.6 524.3 M54.8 487.6L48.9 495.7 M13.8 450.7L6.4 457.3 M-18.6 406.0L-27.3 411.0 M-41.1 355.6L-50.6 358.7 M-52.6 301.6L-62.5 302.6 M-52.6 246.4L-62.5 245.4 M-41.1 192.4L-50.6 189.3 M-18.6 142.0L-27.3 137.0 M13.8 97.3L6.4 90.7 M54.8 60.4L48.9 52.3 M102.6 32.8L98.6 23.7 M155.1 15.8L153.0 6.0" stroke-width="1" stroke-opacity="0.6"/>
+  </g>
+
+  <!-- Precision corner crop brackets -->
+  <path d="M 24 46 L 24 24 L 46 24 M 1234 24 L 1256 24 L 1256 46 M 24 594 L 24 616 L 46 616 M 1234 616 L 1256 616 L 1256 594" fill="none" stroke="#4D4839" stroke-width="1.4" stroke-opacity="0.72"/>
+
+  <!-- TOP STATUS BAR -->
+  <circle cx="76" cy="70" r="6.5" fill="#5EC98B" fill-opacity="0.20"/>
+  <circle cx="76" cy="70" r="3.6" fill="#5EC98B"/>
+  <text x="94" y="74.5"
+        font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+        font-size="13" font-weight="700" letter-spacing="2.2" fill="#B8B09C">OFFENSIVE SECURITY INTELLIGENCE ENGINE · ASMIE v0.4.0</text>
+
+  <rect x="1004" y="50" width="204" height="38" rx="8" fill="#171612" stroke="#4D4839" stroke-width="1.2"/>
+  <text x="1106" y="74" text-anchor="middle"
+        font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+        font-size="13.5" font-weight="600" letter-spacing="1.4" fill="#EFE6D0">v0.1.0 · MIT LICENSE</text>
+
+  <!-- CENTER STAGE: LEFT RETICLE + RIGHT HERO LOCKUP -->
+<g transform="translate(210.00, 274.00) scale(0.71000)">
+  <circle cx="0" cy="0" r="172" fill="none" stroke="#4D4839" stroke-width="1.6" stroke-opacity="0.72"/>
+  <path d="M14.64 -167.36L15.51 -177.32 M29.17 -165.45L30.91 -175.30 M57.46 -157.87L60.88 -167.27 M71.00 -152.26L75.23 -161.32 M96.36 -137.62L102.10 -145.81 M107.99 -128.70L114.42 -136.36 M128.70 -107.99L136.36 -114.42 M137.62 -96.36L145.81 -102.10 M152.26 -71.00L161.32 -75.23 M157.87 -57.46L167.27 -60.88 M165.45 -29.17L175.30 -30.91 M167.36 -14.64L177.32 -15.51 M167.36 14.64L177.32 15.51 M165.45 29.17L175.30 30.91 M157.87 57.46L167.27 60.88 M152.26 71.00L161.32 75.23 M137.62 96.36L145.81 102.10 M128.70 107.99L136.36 114.42 M107.99 128.70L114.42 136.36 M96.36 137.62L102.10 145.81 M71.00 152.26L75.23 161.32 M57.46 157.87L60.88 167.27 M29.17 165.45L30.91 175.30 M14.64 167.36L15.51 177.32 M-14.64 167.36L-15.51 177.32 M-29.17 165.45L-30.91 175.30 M-57.46 157.87L-60.88 167.27 M-71.00 152.26L-75.23 161.32 M-96.36 137.62L-102.10 145.81 M-107.99 128.70L-114.42 136.36 M-128.70 107.99L-136.36 114.42 M-137.62 96.36L-145.81 102.10 M-152.26 71.00L-161.32 75.23 M-157.87 57.46L-167.27 60.88 M-165.45 29.17L-175.30 30.91 M-167.36 14.64L-177.32 15.51 M-167.36 -14.64L-177.32 -15.51 M-165.45 -29.17L-175.30 -30.91 M-157.87 -57.46L-167.27 -60.88 M-152.26 -71.00L-161.32 -75.23 M-137.62 -96.36L-145.81 -102.10 M-128.70 -107.99L-136.36 -114.42 M-107.99 -128.70L-114.42 -136.36 M-96.36 -137.62L-102.10 -145.81 M-71.00 -152.26L-75.23 -161.32 M-57.46 -157.87L-60.88 -167.27 M-29.17 -165.45L-30.91 -175.30 M-14.64 -167.36L-15.51 -177.32" fill="none" stroke="#4D4839" stroke-width="1.5" stroke-opacity="0.70" stroke-linecap="butt"/>
+  <path d="M42.45 -158.41L46.85 -174.83 M82.00 -142.03L90.50 -156.75 M113.14 -113.14L130.11 -130.11 M142.03 -82.00L156.75 -90.50 M158.41 -42.45L174.83 -46.85 M158.41 42.45L174.83 46.85 M142.03 82.00L156.75 90.50 M113.14 113.14L130.11 130.11 M82.00 142.03L90.50 156.75 M42.45 158.41L46.85 174.83 M-42.45 158.41L-46.85 174.83 M-82.00 142.03L-90.50 156.75 M-113.14 113.14L-130.11 130.11 M-142.03 82.00L-156.75 90.50 M-158.41 42.45L-174.83 46.85 M-158.41 -42.45L-174.83 -46.85 M-142.03 -82.00L-156.75 -90.50 M-113.14 -113.14L-130.11 -130.11 M-82.00 -142.03L-90.50 -156.75 M-42.45 -158.41L-46.85 -174.83" fill="none" stroke="#918A77" stroke-width="2.2" stroke-opacity="0.92" stroke-linecap="butt"/>
+  <path d="M 28.34 -122.77 A 126.00 126.00 0 0 1 122.77 -28.34 M 122.77 28.34 A 126.00 126.00 0 0 1 28.34 122.77 M -28.34 122.77 A 126.00 126.00 0 0 1 -122.77 28.34 M -122.77 -28.34 A 126.00 126.00 0 0 1 -28.34 -122.77" fill="none" stroke="#EFE6D0" stroke-width="10.5" stroke-linecap="butt"/>
+  <path d="M 71.48 19.15 A 74.00 74.00 0 0 1 19.15 71.48 M -19.15 71.48 A 74.00 74.00 0 0 1 -71.48 19.15 M -71.48 -19.15 A 74.00 74.00 0 0 1 -19.15 -71.48" fill="none" stroke="#918A77" stroke-width="2.6" stroke-opacity="0.65" stroke-linecap="butt"/>
+  <path d="M 19.15 -71.48 A 74.00 74.00 0 0 1 71.48 -19.15" fill="none" stroke="#5EC98B" stroke-width="5.5" stroke-linecap="butt"/>
+  <path d="M 0 -178 L 0 -104 M 0 104 L 0 178 M -178 0 L -104 0 M 104 0 L 178 0" fill="none" stroke="#EFE6D0" stroke-width="10.5" stroke-linecap="butt"/>
+  <path d="M 0 -104 L 0 -36 M 0 36 L 0 104 M -104 0 L -36 0 M 36 0 L 104 0" fill="none" stroke="#EFE6D0" stroke-width="2.6" stroke-opacity="0.82" stroke-linecap="butt"/>
+  <path d="M -7 -56 L 7 -56 M -7 56 L 7 56 M -56 -7 L -56 7 M 56 -7 L 56 7 M -4.5 -84 L 4.5 -84 M -4.5 84 L 4.5 84 M -84 -4.5 L -84 4.5 M 84 -4.5 L 84 4.5" fill="none" stroke="#918A77" stroke-width="2.0" stroke-opacity="0.85" stroke-linecap="butt"/>
+  <circle cx="0" cy="0" r="27" fill="#FF622E" fill-opacity="0.14" stroke="#FF622E" stroke-opacity="0.55" stroke-width="1.8"/>
+  <circle cx="0" cy="0" r="14.5" fill="#FF622E"/>
+</g>
+
+  <text x="394" y="264"
+        font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif"
+        font-size="96" font-weight="700" letter-spacing="10" fill="#EFE6D0">BORESIGHT</text>
+
+  <text x="398" y="324"
+        font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif"
+        font-size="30" font-weight="500" fill="#EFE6D0">Every disclosed bug, zeroed to bare metal.</text>
+
+  <text x="398" y="368"
+        font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+        font-size="15.5" font-weight="400" fill="#918A77">Radial Atlas · Stdio &amp; HTTP MCP · OpenAI /v1 · ARAG v1 · 60K LoRA</text>
+
+  <!-- BOTTOM 4-METRIC INSTRUMENT TELEMETRY DOCK -->
+  <rect x="72" y="446" width="1136" height="124" rx="12" fill="#171612" stroke="#322F25" stroke-width="1.2"/>
+  <line x1="356" y1="464" x2="356" y2="552" stroke="#322F25" stroke-width="1"/>
+  <line x1="640" y1="464" x2="640" y2="552" stroke="#322F25" stroke-width="1"/>
+  <line x1="924" y1="464" x2="924" y2="552" stroke="#322F25" stroke-width="1"/>
+
+  <!-- Cell 1 -->
+  <text x="98" y="500" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="30" font-weight="700" fill="#FF622E">15,316 H1</text>
+  <text x="98" y="534" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="12.5" font-weight="500" fill="#918A77">430 Programs · $4.98M Bounties</text>
+
+  <!-- Cell 2 -->
+  <text x="382" y="500" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="30" font-weight="700" fill="#EFE6D0">11 Corpora</text>
+  <text x="382" y="534" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="12.5" font-weight="500" fill="#918A77">ATT&amp;CK · OWASP · KEV · Nuclei</text>
+
+  <!-- Cell 3 -->
+  <text x="666" y="500" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="30" font-weight="700" fill="#EFE6D0">74,840 Int8</text>
+  <text x="666" y="534" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="12.5" font-weight="500" fill="#918A77">384d Hybrid RAG · ARAG v1</text>
+
+  <!-- Cell 4 -->
+  <text x="950" y="500" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="30" font-weight="700" fill="#5EC98B">0 Cloud</text>
+  <text x="950" y="534" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="12.5" font-weight="500" fill="#918A77">ASMIE v0.4.0 · AVX2 · HMAC</text>
+
+  <!-- MICRO FOOTER RAIL -->
+  <text x="72" y="608" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="12.5" font-weight="500" letter-spacing="0.8" fill="#6B6557">github.com/xonoxitron/boresight</text>
+  <circle cx="914" cy="603.5" r="3.4" fill="#5EC98B"/>
+  <text x="1208" y="608" text-anchor="end" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="12.5" font-weight="600" letter-spacing="1.2" fill="#918A77">100% LOCAL · BARE-METAL ASSEMBLY</text>
+</svg>

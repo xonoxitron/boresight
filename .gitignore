@@ -1,0 +1,82 @@
+# ============================================================================
+# Boresight — Bulletproof Repository Ignore Rules
+# Never commit runtime corpora, model weights, SQLite DBs, secrets, or builds.
+# ============================================================================
+
+# Local runtime data, corpus, models, portable packs, trainsets & HMAC secret
+data/*
+data/.*
+data/.receipt_key
+.receipt_key
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Model weights, adapters, prefix caches, binary vector indices & datasets
+*.gguf
+*.onnx
+*.onnx.data
+*.safetensors
+*.asmie
+*.asmn
+*.asml
+*.aspx
+*.jsonl
+*.jsonl.gz
+*.bin
+*.npy
+*.npz
+
+# Python virtualenvs, bytecode, packaging & test caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Frontend dependencies & compiled bundle
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+npm-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Upstream ASMIE submodule build artifacts
+asmie/build/
+asmie/build-*/
+
+# Compiled native examples & temporary binaries
+examples/**/c_arag_vector_search
+examples/**/*.o
+examples/**/*.out
+examples/**/*.exe
+
+# Environment files, secrets, local keys & OS/IDE clutter
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*.tmp
+*.bak
+*~
+.idea/
+.vscode/
+.cache/

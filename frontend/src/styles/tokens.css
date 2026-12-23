@@ -1,0 +1,37 @@
+/* Boresight Canonical Color & Instrument Tokens (docs/BRANDING.md §3.1) */
+:root {
+  --bg: #11110e;
+  --panel: #171612;
+  --raise: #201e18;
+  --line: #322f25;
+  --line-hi: #4d4839;
+  --ink: #efe6d0;
+  --dim: #918a77;
+  --signal: #ff622e;
+  --hot: #ff622e;
+  --kev: #ff3b30;
+  --red: #ff3b30;
+  --amber: #e6a83a;
+  --local: #5ec98b;
+
+  /* RGB triplets for canvas & alpha layers */
+  --bg-rgb: 17, 17, 14;
+  --ink-rgb: 239, 230, 208;
+  --signal-rgb: 255, 98, 46;
+  --kev-rgb: 255, 59, 48;
+  --amber-rgb: 230, 168, 58;
+  --local-rgb: 94, 201, 139;
+
+  /* Severity & CVE risk scale */
+  --sev-0: #696354;
+  --sev-1: #918a77;
+  --sev-2: #e6a83a;
+  --sev-3: #ff622e;
+  --sev-4: #ff3b30;
+
+  /* Typography */
+  --font-sans: "Recursive", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "Recursive", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  color-scheme: dark;
+}

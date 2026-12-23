@@ -1,0 +1,73 @@
+# Boresight
+
+> 100% local, zero-cloud offensive-security intelligence engine and radial vulnerability atlas (`v0.1.0`, MIT License), powered natively by ASMIE `v0.4.0` (ISO C99 + hand-tuned AVX2/NEON/RVV assembly). Unifies `15,316` disclosed HackerOne reports (`43,082` fence-aware passages, `2,676` recovered summary-only write-ups), `10,088` lateral infosec entries across `11` sources (`Exploit-DB`, `HackTricks`, `PayloadsAllTheThings`, `OWASP-CheatSheets`, `MITRE-CWE`, `MITRE-ATTACK`, `OWASP-WSTG`, `MITRE-CAPEC`, `GTFOBins`, `SigmaHQ`, `LOLBAS`), `6,354` CVEs (`5,111` Nuclei YAML, `1,863` CISA KEV, `6,351` FIRST EPSS), `2,006,593` Chaos subdomains, `74,840` 384d symmetric Int8 vectors (`ARAG v1`), and a `60,380`-record 5-track leakage-free ML trainset into one `295 MiB` SQLite database and `372 MiB` SHA-256-verified portable pack accessible via 5 offline surfaces.
+
+- Repository: https://github.com/xonoxitron/boresight
+- Core Engine Submodule: https://github.com/xonoxitron/asmie (`v0.4.0`, `8bf2c1b`)
+- Version: `0.1.0`
+- License: MIT (authorized use only; see `DISCLAIMER.md`)
+- Core invariants: `BORESIGHT_OFFLINE=1` default (0 runtime outbound sockets, 0 remote fonts/CDNs), mandatory HF Rust `tokenizers` (`0.64 ms`) + `ctx.generate_tokens(stop_token_id=151645)` + `threads=6` + `kv_dtype="i8"`, `89.8x` `ASPX` prefix restore, `1.32 us/op` `.asml` LoRA hot-swap, RFC 8259 JSON & 18-class ENUM FSMs (`6/6` exact), `<untrusted_report_content>` prompt-injection fencing, hash-chained `HMAC-SHA256` receipts, `30/30` verification tests PASS.
+
+## Core Documentation & Specifications
+- [README.md](README.md): Overview, Visual Tour, Quickstart, ASMIE `v0.4.0` 5-pillar correlation, 11 lateral sources, 5-surface 360° embeddability, benchmarks snapshot, ecosystem
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): System blueprint, ASMIE calibration, SQLite/FTS5/vector contracts, API/MCP/SDK specs, ingestion rules
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md): Verified hardware benchmarks (ASMIE Q4_0 `33.44/11.61 tok/s`, `ASPX` `89.8x`, `.asml` `1.32 us/op`, ONNX INT8 `98.8%`, C99 `3.44 ms` / Go `10.34 ms` / Node `14.47 ms` `ARAG v1`, SQLite FTS5 `3.87 ms`, disk/RAM footprint)
+- [docs/VERIFICATION.md](docs/VERIFICATION.md): Independent 30/30 Pass 2 audit, 5-way zero-leakage proof, offline Playwright/XSS verification
+- [docs/BRANDING.md](docs/BRANDING.md): Product identity, collision audit, color tokens, optical reticle mark
+- [docs/BRAND_AND_SEO.md](docs/BRAND_AND_SEO.md): Asset inventory, dark/light palettes, GitHub metadata (`gh repo edit`), SEO keywords & launch kit
+- [db/schema.sql](db/schema.sql): Canonical SQLite WAL schema, 6× FTS5 triggers, Int8 vector tables, `custom_docs`, `tool_receipts`
+- [AGENTS.md](AGENTS.md): Machine-readable engineering invariants, repo map, `ARAG v1` binary spec, and verification commands
+- [skills/boresight/SKILL.md](skills/boresight/SKILL.md): Installable Agent Skill (`npx skills add xonoxitron/boresight`)
+- [SECURITY.md](SECURITY.md): Threat model, prompt-injection fencing, HTTP MCP guards, HMAC key hygiene, private disclosure
+- [DISCLAIMER.md](DISCLAIMER.md): Authorized offensive/defensive research terms
+- [CHANGELOG.md](CHANGELOG.md): Version history (`v0.1.0`)
+- [CONTRIBUTING.md](CONTRIBUTING.md): Contributor guidelines and PR checks
+
+## CLI Machine Contract (`boresight`)
+- Entrypoint: `.venv/bin/boresight` (Python 3.12, `backend/boresight/cli.py`).
+- Exit codes: `0` = success, `1` = runtime / SHA-256 / integrity / pack-verify error, `2` = CLI usage/argument error (or CI policy breach in `examples/02_python_sdk/08_ci_security_gate.py`).
+- Commands:
+  - `boresight serve [--host 127.0.0.1] [--port 8787] [--db PATH] [--lora PATH] [--lora-sha256 HEX] [--threads N]`
+  - `boresight mcp-stdio [--db PATH] [--readonly]`
+  - `boresight search <query> [--scope all|reports|sections|techniques|cves|custom_docs] [--source SRC] [--mode hybrid|semantic|lexical] [--rrf-k 60] [--alpha 0.5] [--topic T] [--program P] [--min-severity S] [--status ST] [--limit 10] [--format table|json|jsonl|md]`
+  - `boresight ask <question> [--program P] [--topic T] [--scope all] [--mode hybrid] [--limit 6] [--max-tokens 512] [--format md|json]`
+  - `boresight triage --title T [--desc D | --desc-file F] [--program P] [--weakness W] [--severity S] [--format md|json]`
+  - `boresight add-doc <file.md> [--slug S] [--title T] [--program P] [--class C] [--severity S] [--tags a,b] [--no-embed]`
+  - `boresight pack export|verify|import [args...]`
+  - `boresight doctor [--db PATH] [--fast] [--json]`
+
+## All 14 MCP Tools (`boresight mcp-stdio` & `POST /api/mcp`)
+Protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`; all 14 tools are read-only, accept `hexbrain_*` and unprefixed aliases, and attach `HMAC-SHA256` receipts (`structuredContent._receipt`). Built-in prompts: `hunt_program`, `check_finding`.
+1. `boresight_list_classes`: Enumerate 18 vulnerability classes, counts, bounties, weaknesses
+2. `boresight_search_reports`: FTS5 lexical report search with topic/program/severity/bounty/status filters
+3. `boresight_get_report`: Full offline report write-up, CVSS/CWE, duplicate/bypass links, HTTP requests
+4. `boresight_get_testing_playbook`: Reproduction-scored reports and chained vulnerability classes
+5. `boresight_get_program_history`: Program bug distribution, bounties, informative/N/A rates, attack surface
+6. `boresight_find_bypasses`: 18 defense categories, bypass passages, quoted payloads, fix-regression chains
+7. `boresight_find_payloads`: Source-filterable payloads and tradecraft across all 11 lateral feeds
+8. `boresight_plan_tests`: Lift-ranked vulnerability classes to test for a described feature
+9. `boresight_find_cves`: Version-aware CVE lookup with CISA KEV, FIRST EPSS, and Nuclei checks
+10. `boresight_get_attack_surface`: Local Chaos subdomains by program/domain/substring (`in_scope_guaranteed: false`)
+11. `boresight_get_cve`: Full CVE record including embedded Nuclei YAML template
+12. `boresight_semantic_search`: Hybrid Int8 cosine + FTS5 BM25 RRF search across reports/passages/11 feeds/CVEs/docs
+13. `boresight_similar_reports`: Int8 cosine nearest neighbors + duplicate cluster + fix-regression links
+14. `boresight_search_custom_docs`: Hybrid search over private user-ingested Markdown notes (`custom_docs`)
+
+## Python SDK, OpenAI `/v1/*`, REST & Portable `ARAG v1`
+- In-process SDK ([backend/boresight/sdk.py](backend/boresight/sdk.py)): `BoresightKB("data/boresight.db", readonly=True)` exposing all 14 tools + `hybrid_search`, `semantic_search`, `similar_reports`, `add_custom_doc`, `graph`, `attack_chains`, `ingest_status`.
+- OpenAI API ([backend/boresight/api/openai_compat.py](backend/boresight/api/openai_compat.py)): `GET /v1/models`, `POST /v1/chat/completions` (`boresight-analyst` RAG or `qwen2.5-coder-3b-instruct` raw, SSE/JSON), `POST /v1/embeddings` (`all-MiniLM-L6-v2` / `bge-small-en-v1.5`, 384d).
+- REST v1 ([backend/boresight/api/v1.py](backend/boresight/api/v1.py)): `POST /api/v1/ask`, `POST /api/v1/agent/run` (ReAct SSE + HMAC chain), `GET /api/v1/agent/sessions/{id}`, `POST /api/v1/triage`, `GET|POST /api/v1/semantic_search`, `GET /api/v1/similar/{id}`, `GET|POST /api/v1/{tool}`, `GET|POST /api/v1/docs`, `GET /api/v1/system/health`, `GET /api/v1/ingest/status`, `GET /api/v1/openapi.json`.
+- Portable Pack (`data/portable/latest/`): `manifest.json` (`23/23` SHA-256), standalone `DELETE`-mode `boresight.db`, `jsonl/*.jsonl.gz`, raw Int8 arrays, and 64B-aligned `vectors/asmie_rag_v1.bin` (`ARAG v1`, `74,840` vectors, trailing SHA-256).
+
+## Examples Suite (`examples/`, 54 Files Across 9 Tracks)
+- [examples/README.md](examples/README.md): Master use-case decision matrix indexing all 54 files
+- [examples/run_all_smoke.sh](examples/run_all_smoke.sh): 1-command offline smoke runner (`--with-server`, `--with-llm`, `--all`)
+- [examples/01_quickstart_bootstrap/README.md](examples/01_quickstart_bootstrap/README.md): Bootstrap, offline audit, 60s SDK showcase (4 files)
+- [examples/02_python_sdk/README.md](examples/02_python_sdk/README.md): 8 zero-server SDK scripts incl. recon, RRF, chains, bypasses, CVEs, purple team, private notes, CI SARIF gate (9 files)
+- [examples/03_cli_workflows/README.md](examples/03_cli_workflows/README.md): Hunt dossier, purple-team brief, `jq`/JSONL pipelines, air-gap sync/pack (5 files)
+- [examples/04_mcp_clients/README.md](examples/04_mcp_clients/README.md): 6 IDE JSON configs + `bootstrap_mcp.sh` + Stdio/HTTP MCP clients (10 files)
+- [examples/05_openai_and_rest/README.md](examples/05_openai_and_rest/README.md): OpenAI chat/embeddings, SSE `/ask`, ReAct `/agent/run`, `/triage`, `curl` cheatsheet (6 files)
+- [examples/06_agent_frameworks/README.md](examples/06_agent_frameworks/README.md): Custom ASMIE ReAct agent, 14-tool OpenAI/LangChain/CrewAI/AutoGen adapters, Red vs Blue tabletop (4 files)
+- [examples/07_portable_360_embed/README.md](examples/07_portable_360_embed/README.md): Zero-dep C99, Go, and Node 25 `ARAG v1` / SQLite consumers + analytics + air-gap transfer (7 files)
+- [examples/08_trainset_and_lora/README.md](examples/08_trainset_and_lora/README.md): 60K trainset audit, Axolotl/Unsloth/TRL/HF config generator, embedder fine-tuning, live `.asml` LoRA hot-swap (5 files)
+- [examples/09_bare_metal_asmie/README.md](examples/09_bare_metal_asmie/README.md): Direct `libasmie.so` + `ASPX` cache, RFC 8259 JSON & 18-class ENUM FSMs, ONNX embedder comparison (4 files)

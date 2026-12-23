@@ -1,0 +1,174 @@
+.tabs {
+  display: inline-flex;
+  background: var(--raise);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 3px;
+  gap: 3px;
+  margin-bottom: 22px;
+}
+
+.tabs button {
+  padding: 6px 14px;
+  border-radius: 5px;
+  font-size: 0.8rem;
+  font-variation-settings: "MONO" 0.5;
+  color: var(--dim);
+}
+
+.tabs button[aria-selected="true"] {
+  background: var(--ink);
+  color: var(--bg);
+}
+
+.searchBar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  padding: 14px 16px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  margin-bottom: 16px;
+}
+
+.searchInput {
+  flex: 1 1 260px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 9px 12px;
+  font-size: 0.94rem;
+}
+
+.searchInput:focus {
+  outline: none;
+  border-color: var(--signal);
+}
+
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-bottom: 18px;
+}
+
+.filters select,
+.filters input {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 6px 10px;
+  font-size: 0.8rem;
+  font-variation-settings: "MONO" 0.45;
+}
+
+.alphaWrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.74rem;
+  color: var(--dim);
+  font-variation-settings: "MONO" 0.55;
+  font-variant-numeric: tabular-nums;
+}
+
+.alphaWrap input[type="range"] {
+  accent-color: var(--signal);
+  cursor: pointer;
+}
+
+.notesGrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
+  gap: 30px;
+  align-items: start;
+}
+
+.noteForm {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+}
+
+.noteForm label {
+  display: block;
+  font-size: 0.7rem;
+  color: var(--dim);
+  font-variation-settings: "MONO" 0.55;
+  text-transform: uppercase;
+  margin-bottom: 4px;
+}
+
+.noteForm input,
+.noteForm textarea,
+.noteForm select {
+  width: 100%;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 8px 10px;
+  font-size: 0.88rem;
+}
+
+.noteForm textarea {
+  min-height: 150px;
+  resize: vertical;
+  font-variation-settings: "MONO" 0.6;
+}
+
+.noteCard {
+  padding: 14px 16px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.noteHead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.noteHead strong {
+  font-weight: 500;
+  font-size: 1rem;
+}
+
+.noteActions {
+  display: flex;
+  gap: 8px;
+}
+
+.noteActions button {
+  font-size: 0.72rem;
+  font-variation-settings: "MONO" 0.55;
+  padding: 3px 8px;
+  border-radius: 4px;
+  background: var(--raise);
+  border: 1px solid var(--line);
+}
+
+.noteActions button:hover {
+  border-color: var(--signal);
+  color: var(--signal);
+}
+
+.notePreview {
+  margin-top: 12px;
+  padding: 14px 16px;
+  background: var(--panel);
+  border-left: 2px solid var(--local);
+}
+
+@media (max-width: 900px) {
+  .notesGrid {
+    grid-template-columns: 1fr;
+  }
+}

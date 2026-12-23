@@ -1,0 +1,15 @@
+# Boresight v0.1.0 — Weekly Corpus & Portable Pack Refresh Timer
+# Runs once per week with randomized jitter so upstream feeds are polled politely.
+
+[Unit]
+Description=Weekly Boresight Corpus Sync & Offline Pipeline Refresh
+Documentation=https://github.com/xonoxitron/boresight
+
+[Timer]
+OnCalendar=Sun *-*-* 03:30:00
+RandomizedDelaySec=45m
+Persistent=true
+Unit=boresight-refresh.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,197 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 580" width="1280" height="580" role="img" aria-label="Boresight System Architecture">
+  <defs>
+    <clipPath id="archClipD">
+      <rect x="0.5" y="0.5" width="1279" height="579" rx="14"/>
+    </clipPath>
+    <pattern id="archDotD" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.65" fill="#EFE6D0" fill-opacity="0.09"/>
+    </pattern>
+  </defs>
+
+  <g clip-path="url(#archClipD)">
+    <!-- Canvas surface-0 + dot-matrix grid -->
+    <rect x="0" y="0" width="1280" height="580" fill="#11110E"/>
+    <rect x="0" y="64" width="1280" height="516" fill="url(#archDotD)"/>
+    <line x1="16" y1="1.5" x2="1264" y2="1.5" stroke="#EFE6D0" stroke-opacity="0.07" stroke-width="1"/>
+
+    <!-- HEADER BAR (y=0..64) -->
+    <rect x="0" y="0" width="1280" height="64" fill="#171612"/>
+    <line x1="0" y1="64" x2="1280" y2="64" stroke="#322F25" stroke-width="1"/>
+
+<g transform="translate(48.00, 32.00) scale(0.08800)">
+  <circle cx="0" cy="0" r="172" fill="none" stroke="#4D4839" stroke-width="1.6" stroke-opacity="0.72"/>
+  <path d="M 28.34 -122.77 A 126.00 126.00 0 0 1 122.77 -28.34 M 122.77 28.34 A 126.00 126.00 0 0 1 28.34 122.77 M -28.34 122.77 A 126.00 126.00 0 0 1 -122.77 28.34 M -122.77 -28.34 A 126.00 126.00 0 0 1 -28.34 -122.77" fill="none" stroke="#EFE6D0" stroke-width="10.5" stroke-linecap="butt"/>
+  <path d="M 71.48 19.15 A 74.00 74.00 0 0 1 19.15 71.48 M -19.15 71.48 A 74.00 74.00 0 0 1 -71.48 19.15 M -71.48 -19.15 A 74.00 74.00 0 0 1 -19.15 -71.48" fill="none" stroke="#918A77" stroke-width="2.6" stroke-opacity="0.65" stroke-linecap="butt"/>
+  <path d="M 19.15 -71.48 A 74.00 74.00 0 0 1 71.48 -19.15" fill="none" stroke="#5EC98B" stroke-width="5.5" stroke-linecap="butt"/>
+  <path d="M 0 -178 L 0 -104 M 0 104 L 0 178 M -178 0 L -104 0 M 104 0 L 178 0" fill="none" stroke="#EFE6D0" stroke-width="10.5" stroke-linecap="butt"/>
+  <path d="M 0 -104 L 0 -36 M 0 36 L 0 104 M -104 0 L -36 0 M 36 0 L 104 0" fill="none" stroke="#EFE6D0" stroke-width="2.6" stroke-opacity="0.82" stroke-linecap="butt"/>
+  <circle cx="0" cy="0" r="27" fill="#FF622E" fill-opacity="0.14" stroke="#FF622E" stroke-opacity="0.55" stroke-width="1.8"/>
+  <circle cx="0" cy="0" r="14.5" fill="#FF622E"/>
+</g>
+
+    <text x="76" y="36.5"
+          font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+          font-size="12.5" font-weight="700" letter-spacing="1.8" fill="#EFE6D0">SYSTEM ARCHITECTURE</text>
+    <line x1="270" y1="24" x2="270" y2="40" stroke="#4D4839" stroke-width="1"/>
+    <text x="286" y="36.5"
+          font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif"
+          font-size="13" font-weight="400" fill="#B8B09C">100% Local Offensive-Security Intelligence Stack</text>
+
+    <circle cx="886" cy="32" r="3.5" fill="#5EC98B"/>
+    <text x="1244" y="36.5" text-anchor="end"
+          font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+          font-size="11" font-weight="600" letter-spacing="0.9" fill="#5EC98B">BORESIGHT_OFFLINE=1 · ZERO CLOUD · HMAC-SHA256</text>
+
+    <!-- ================================================================ -->
+    <!-- TIER 01: OFFLINE INGESTION & LATERAL ENRICHMENT (y=84..164) -->
+    <!-- ================================================================ -->
+    <g>
+      <text x="36" y="110" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="11" font-weight="700" letter-spacing="1.4" fill="#918A77">01</text>
+      <text x="36" y="130" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.4" fill="#EFE6D0">OFFLINE CORPUS</text>
+      <text x="36" y="148" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="11" font-weight="400" fill="#918A77">Explicit CLI sync only</text>
+    </g>
+
+    <g font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" text-anchor="middle">
+      <rect x="204" y="84" width="196" height="80" rx="8" fill="#171612" stroke="#322F25" stroke-width="1"/>
+      <text x="302" y="118" font-size="13.5" font-weight="600" fill="#EFE6D0">HackerOne Corpus</text>
+      <text x="302" y="140" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#918A77">15,316 · 43K Passages</text>
+
+      <rect x="415" y="84" width="196" height="80" rx="8" fill="#171612" stroke="#322F25" stroke-width="1"/>
+      <text x="513" y="118" font-size="13.5" font-weight="600" fill="#EFE6D0">11 Lateral Feeds</text>
+      <text x="513" y="140" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#918A77">10,088 · 312 Topics</text>
+
+      <rect x="626" y="84" width="196" height="80" rx="8" fill="#171612" stroke="#322F25" stroke-width="1"/>
+      <text x="724" y="118" font-size="13.5" font-weight="600" fill="#EFE6D0">CVEs · KEV · EPSS</text>
+      <text x="724" y="140" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#918A77">6,354 CVEs · 5,111 Nuclei</text>
+
+      <rect x="837" y="84" width="196" height="80" rx="8" fill="#171612" stroke="#322F25" stroke-width="1"/>
+      <text x="935" y="118" font-size="13.5" font-weight="600" fill="#EFE6D0">Chaos &amp; Bypasses</text>
+      <text x="935" y="140" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#918A77">2.0M Hosts · 2,194 Tags</text>
+
+      <rect x="1048" y="84" width="196" height="80" rx="8" fill="#201E18" stroke="#4D4839" stroke-width="1"/>
+      <text x="1146" y="118" font-size="13.5" font-weight="600" fill="#EFE6D0">Private Notes</text>
+      <text x="1146" y="140" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#B8B09C">custom_docs · Auto-Int8</text>
+    </g>
+
+    <!-- Connector 01 -> 02 (Symmetric Swiss orthogonal bus: 5 -> 4) -->
+    <g stroke="#4D4839" stroke-width="1" fill="none">
+      <line x1="302" y1="164" x2="302" y2="179"/><line x1="513" y1="164" x2="513" y2="179"/><line x1="724" y1="164" x2="724" y2="179"/><line x1="935" y1="164" x2="935" y2="179"/><line x1="1146" y1="164" x2="1146" y2="179"/>
+      <line x1="302" y1="179" x2="1146" y2="179"/>
+      <line x1="328" y1="179" x2="328" y2="194"/><line x1="592" y1="179" x2="592" y2="194"/><line x1="856" y1="179" x2="856" y2="194"/><line x1="1120" y1="179" x2="1120" y2="194"/>
+    </g>
+    <g fill="#918A77">
+      <circle cx="302" cy="164" r="2.1"/><circle cx="513" cy="164" r="2.1"/><circle cx="724" cy="164" r="2.1"/><circle cx="935" cy="164" r="2.1"/><circle cx="1146" cy="164" r="2.1"/>
+      <circle cx="328" cy="194" r="2.2"/><circle cx="592" cy="194" r="2.2"/><circle cx="856" cy="194" r="2.2"/><circle cx="1120" cy="194" r="2.2"/>
+    </g>
+
+    <!-- ================================================================ -->
+    <!-- TIER 02: 360° PORTABLE KNOWLEDGE CORE & ML PIPELINE (y=194..310) -->
+    <!-- ================================================================ -->
+    <g>
+      <text x="36" y="224" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="11" font-weight="700" letter-spacing="1.4" fill="#918A77">02</text>
+      <text x="36" y="244" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.4" fill="#EFE6D0">PORTABLE CORE</text>
+      <text x="36" y="262" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="11" font-weight="400" fill="#918A77">SQLite + Int8 + ML</text>
+    </g>
+
+    <g font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" text-anchor="middle">
+      <rect x="204" y="194" width="248" height="74" rx="8" fill="#171612" stroke="#322F25" stroke-width="1"/>
+      <text x="328" y="225" font-size="13.5" font-weight="600" fill="#EFE6D0">Single-File SQLite WAL</text>
+      <text x="328" y="247" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#B8B09C">boresight.db · 295 MiB · 6× FTS5</text>
+
+      <rect x="468" y="194" width="248" height="74" rx="8" fill="#171612" stroke="#322F25" stroke-width="1"/>
+      <text x="592" y="225" font-size="13.5" font-weight="600" fill="#EFE6D0">Hybrid Int8 Vector RAG</text>
+      <text x="592" y="247" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#B8B09C">74,840 × 384d · &lt;15 ms · RRF</text>
+
+      <rect x="732" y="194" width="248" height="74" rx="8" fill="#171612" stroke="#322F25" stroke-width="1"/>
+      <text x="856" y="225" font-size="13.5" font-weight="600" fill="#EFE6D0">5-Track ML Trainsets</text>
+      <text x="856" y="247" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#B8B09C">60,380 Recs · 0 Leaks · LoRA/DPO</text>
+
+      <rect x="996" y="194" width="248" height="74" rx="8" fill="#171612" stroke="#322F25" stroke-width="1"/>
+      <text x="1120" y="225" font-size="13.5" font-weight="600" fill="#EFE6D0">Verified Portable Pack</text>
+      <text x="1120" y="247" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#B8B09C">372 MiB · 23× SHA-256 · ARAG v1</text>
+    </g>
+
+    <!-- Lateral Infosec Feeds Strip inside Tier 02 -->
+    <rect x="204" y="278" width="1040" height="32" rx="6" fill="#171612" stroke="#322F25" stroke-width="1"/>
+    <text x="220" y="298" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" font-weight="700" letter-spacing="1.4" fill="#918A77">11 SOURCES</text>
+    <line x1="316" y1="286" x2="316" y2="302" stroke="#322F25" stroke-width="1"/>
+    <text x="332" y="298" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="11" font-weight="500" fill="#B8B09C">Exploit-DB · HackTricks · PATT · OWASP CheatSheets &amp; WSTG · MITRE ATT&amp;CK / CWE / CAPEC · GTFOBins · SigmaHQ · LOLBAS</text>
+
+    <!-- Connector 02 -> 03 (Signature Bore Vermilion hot-path bus) -->
+    <line x1="724" y1="310" x2="724" y2="340" stroke="#FF622E" stroke-width="1.4"/>
+    <circle cx="724" cy="310" r="3" fill="#FF622E"/>
+    <circle cx="724" cy="340" r="3" fill="#FF622E"/>
+
+    <!-- ================================================================ -->
+    <!-- TIER 03: BARE-METAL ASMIE v0.4.0 ENGINE (SINGLE VERMILION FOCAL TIER, y=340..426) -->
+    <!-- ================================================================ -->
+    <g>
+      <text x="36" y="368" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="11" font-weight="700" letter-spacing="1.4" fill="#FF622E">03</text>
+      <text x="36" y="388" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.4" fill="#EFE6D0">ASMIE v0.4.0</text>
+      <text x="36" y="406" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="11" font-weight="400" fill="#918A77">Bare-metal runtime</text>
+    </g>
+
+    <rect x="204" y="340" width="1040" height="86" rx="8" fill="#FF622E" fill-opacity="0.09"/>
+    <path d="M 207.5 342.0 A 7.5 7.5 0 0 0 204.5 348.0 L 204.5 418.0 A 7.5 7.5 0 0 0 207.5 424.0 Z" fill="#FF622E"/>
+    <rect x="204" y="340" width="1040" height="86" rx="8" fill="none" stroke="#FF622E" stroke-opacity="0.45" stroke-width="1"/>
+
+    <text x="228" y="374" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="14" font-weight="700" fill="#FF622E">libasmie.so</text>
+    <line x1="338" y1="361" x2="338" y2="378" stroke="#FF622E" stroke-opacity="0.40" stroke-width="1"/>
+    <text x="354" y="374" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="12.5" font-weight="600" fill="#EFE6D0">x86_64-avx2-fma · AArch64 NEON · RVV · Qwen2.5-Coder-3B Q4_0 · HF Rust Tokenizer</text>
+
+    <rect x="1044" y="357" width="180" height="24" rx="4" fill="#171612" stroke="#FF622E" stroke-opacity="0.48" stroke-width="1"/>
+    <text x="1134" y="373" text-anchor="middle" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10" font-weight="700" letter-spacing="0.9" fill="#FF622E">ZERO MALLOC · 114 ABI</text>
+
+    <text x="228" y="403" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="11.2" font-weight="400" fill="#B8B09C">89.8× ASPX Prefix Cache · 1.3 µs .asml LoRA Hot-Swap · JSON / ENUM FSM · ONNX INT8 Embed · HMAC-SHA256 Receipts</text>
+
+    <!-- Connector 03 -> 04 (Signature Vermilion distribution manifold -> 5 surfaces) -->
+    <g stroke="#FF622E" stroke-opacity="0.72" stroke-width="1.25" fill="none">
+      <line x1="724" y1="426" x2="724" y2="441"/>
+      <line x1="302" y1="441" x2="1146" y2="441"/>
+      <line x1="302" y1="441" x2="302" y2="456"/><line x1="513" y1="441" x2="513" y2="456"/><line x1="724" y1="441" x2="724" y2="456"/><line x1="935" y1="441" x2="935" y2="456"/><line x1="1146" y1="441" x2="1146" y2="456"/>
+    </g>
+    <g fill="#FF622E">
+      <circle cx="724" cy="426" r="3"/>
+      <circle cx="302" cy="456" r="2.3"/><circle cx="513" cy="456" r="2.3"/><circle cx="724" cy="456" r="2.3"/><circle cx="935" cy="456" r="2.3"/><circle cx="1146" cy="456" r="2.3"/>
+    </g>
+
+    <!-- ================================================================ -->
+    <!-- TIER 04: 5 ZERO-CLOUD CONSUMPTION SURFACES (y=456..550) -->
+    <!-- ================================================================ -->
+    <g>
+      <text x="36" y="486" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="11" font-weight="700" letter-spacing="1.4" fill="#5EC98B">04</text>
+      <text x="36" y="506" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.4" fill="#EFE6D0">5 SURFACES</text>
+      <text x="36" y="524" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="11" font-weight="400" fill="#918A77">Zero cloud · 360°</text>
+    </g>
+
+    <g font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" text-anchor="middle">
+      <rect x="204" y="456" width="196" height="94" rx="8" fill="#171612" stroke="#322F25" stroke-width="1"/>
+      <text x="302" y="488" font-size="13.5" font-weight="700" fill="#EFE6D0">Radial Atlas &amp; UI</text>
+      <text x="302" y="510" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#B8B09C">4-Lens Canvas + SVG</text>
+      <text x="302" y="528" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#918A77">Workbench · Triage</text>
+
+      <rect x="415" y="456" width="196" height="94" rx="8" fill="#171612" stroke="#322F25" stroke-width="1"/>
+      <text x="513" y="488" font-size="13.5" font-weight="700" fill="#EFE6D0">Dual MCP Servers</text>
+      <text x="513" y="510" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#B8B09C">Stdio &amp; HTTP JSON-RPC</text>
+      <text x="513" y="528" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#918A77">14 Tools · HMAC</text>
+
+      <rect x="626" y="456" width="196" height="94" rx="8" fill="#171612" stroke="#322F25" stroke-width="1"/>
+      <text x="724" y="488" font-size="13.5" font-weight="700" fill="#EFE6D0">OpenAI /v1 &amp; REST</text>
+      <text x="724" y="510" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#B8B09C">/v1/chat · /embeddings</text>
+      <text x="724" y="528" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#918A77">OpenAPI 3.1 · SSE</text>
+
+      <rect x="837" y="456" width="196" height="94" rx="8" fill="#171612" stroke="#322F25" stroke-width="1"/>
+      <text x="935" y="488" font-size="13.5" font-weight="700" fill="#EFE6D0">Zero-Server SDKs</text>
+      <text x="935" y="510" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#B8B09C">Py · C99 · Go · Node</text>
+      <text x="935" y="528" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#918A77">mmap ARAG v1 · 3.4ms</text>
+
+      <rect x="1048" y="456" width="196" height="94" rx="8" fill="#201E18" stroke="#5EC98B" stroke-opacity="0.52" stroke-width="1"/>
+      <text x="1146" y="488" font-size="13.5" font-weight="700" fill="#EFE6D0">CLI &amp; Air-Gap Pack</text>
+      <text x="1146" y="510" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#5EC98B">boresight ask · triage</text>
+      <text x="1146" y="528" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#918A77">pack export / verify</text>
+    </g>
+  </g>
+
+  <!-- Crisp continuous outer card border drawn LAST -->
+  <rect x="0.5" y="0.5" width="1279" height="579" rx="14" fill="none" stroke="#322F25" stroke-width="1.2"/>
+</svg>

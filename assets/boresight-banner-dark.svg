@@ -1,0 +1,135 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 320" width="1280" height="320" role="img" aria-label="BORESIGHT: Every disclosed bug, zeroed to bare metal.">
+  <defs>
+    <clipPath id="bannerClipD">
+      <rect x="0.5" y="0.5" width="1279" height="319" rx="14"/>
+    </clipPath>
+    <clipPath id="emblemBayClipD">
+      <rect x="0" y="0" width="256" height="252"/>
+    </clipPath>
+    <pattern id="dotGridD" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.7" fill="#EFE6D0" fill-opacity="0.09"/>
+    </pattern>
+    <radialGradient id="emblemGlowD" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FF622E" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#FF622E" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <g clip-path="url(#bannerClipD)">
+    <!-- Canvas surface-0 + architectural dot-matrix grid -->
+    <rect x="0" y="0" width="1280" height="320" fill="#11110E"/>
+    <rect x="0" y="0" width="1280" height="252" fill="url(#dotGridD)"/>
+    <line x1="16" y1="1.5" x2="1264" y2="1.5" stroke="#EFE6D0" stroke-opacity="0.07" stroke-width="1"/>
+
+    <!-- Subtle optical instrument fiducial marks -->
+    <path d="M 18 18 L 26 18 M 22 14 L 22 22 M 1254 18 L 1262 18 M 1258 14 L 1258 22 M 18 234 L 26 234 M 22 230 L 22 238 M 1254 234 L 1262 234 M 1258 230 L 1258 238" fill="none" stroke="#4D4839" stroke-width="1" stroke-opacity="0.55"/>
+
+    <!-- ZONE 1: Left Optical Emblem Bay (x=0..256, y=0..252) -->
+    <g clip-path="url(#emblemBayClipD)">
+      <circle cx="128" cy="126" r="118" fill="url(#emblemGlowD)"/>
+      <circle cx="128" cy="126" r="114" fill="none" stroke="#322F25" stroke-width="0.8" stroke-opacity="0.55"/>
+      <path d="M128.0 12.0L128.0 3.0 M140.3 8.6L140.9 3.7 M152.5 10.6L153.6 5.7 M164.5 13.8L166.0 9.0 M176.0 18.2L178.0 13.6 M185.0 27.3L189.5 19.5 M197.4 30.5L200.3 26.5 M207.0 38.3L210.3 34.6 M215.7 47.0L219.4 43.7 M223.5 56.6L227.5 53.7 M226.7 69.0L234.5 64.5 M235.8 78.0L240.4 76.0 M240.2 89.5L245.0 88.0 M243.4 101.5L248.3 100.4 M245.4 113.7L250.3 113.1 M242.0 126.0L251.0 126.0 M245.4 138.3L250.3 138.9 M243.4 150.5L248.3 151.6 M240.2 162.5L245.0 164.0 M235.8 174.0L240.4 176.0 M226.7 183.0L234.5 187.5 M223.5 195.4L227.5 198.3 M215.7 205.0L219.4 208.3 M207.0 213.7L210.3 217.4 M197.4 221.5L200.3 225.5 M185.0 224.7L189.5 232.5 M176.0 233.8L178.0 238.4 M164.5 238.2L166.0 243.0 M152.5 241.4L153.6 246.3 M140.3 243.4L140.9 248.3 M128.0 240.0L128.0 249.0 M115.7 243.4L115.1 248.3 M103.5 241.4L102.4 246.3 M91.5 238.2L90.0 243.0 M80.0 233.8L78.0 238.4 M71.0 224.7L66.5 232.5 M58.6 221.5L55.7 225.5 M49.0 213.7L45.7 217.4 M40.3 205.0L36.6 208.3 M32.5 195.4L28.5 198.3 M29.3 183.0L21.5 187.5 M20.2 174.0L15.6 176.0 M15.8 162.5L11.0 164.0 M12.6 150.5L7.7 151.6 M10.6 138.3L5.7 138.9 M14.0 126.0L5.0 126.0 M10.6 113.7L5.7 113.1 M12.6 101.5L7.7 100.4 M15.8 89.5L11.0 88.0 M20.2 78.0L15.6 76.0 M29.3 69.0L21.5 64.5 M32.5 56.6L28.5 53.7 M40.3 47.0L36.6 43.7 M49.0 38.3L45.7 34.6 M58.6 30.5L55.7 26.5 M71.0 27.3L66.5 19.5 M80.0 18.2L78.0 13.6 M91.5 13.8L90.0 9.0 M103.5 10.6L102.4 5.7 M115.7 8.6L115.1 3.7" fill="none" stroke="#4D4839" stroke-width="0.9" stroke-opacity="0.32"/>
+      <!-- Precision cardinal hairline axes extending to bay edge -->
+      <line x1="128" y1="12" x2="128" y2="38" stroke="#4D4839" stroke-width="0.9" stroke-opacity="0.50"/>
+      <line x1="128" y1="214" x2="128" y2="240" stroke="#4D4839" stroke-width="0.9" stroke-opacity="0.50"/>
+      <line x1="14" y1="126" x2="40" y2="126" stroke="#4D4839" stroke-width="0.9" stroke-opacity="0.50"/>
+      <line x1="216" y1="126" x2="242" y2="126" stroke="#4D4839" stroke-width="0.9" stroke-opacity="0.50"/>
+<g transform="translate(128.00, 126.00) scale(0.45500)">
+  <circle cx="0" cy="0" r="172" fill="none" stroke="#4D4839" stroke-width="1.6" stroke-opacity="0.72"/>
+  <path d="M14.64 -167.36L15.51 -177.32 M29.17 -165.45L30.91 -175.30 M57.46 -157.87L60.88 -167.27 M71.00 -152.26L75.23 -161.32 M96.36 -137.62L102.10 -145.81 M107.99 -128.70L114.42 -136.36 M128.70 -107.99L136.36 -114.42 M137.62 -96.36L145.81 -102.10 M152.26 -71.00L161.32 -75.23 M157.87 -57.46L167.27 -60.88 M165.45 -29.17L175.30 -30.91 M167.36 -14.64L177.32 -15.51 M167.36 14.64L177.32 15.51 M165.45 29.17L175.30 30.91 M157.87 57.46L167.27 60.88 M152.26 71.00L161.32 75.23 M137.62 96.36L145.81 102.10 M128.70 107.99L136.36 114.42 M107.99 128.70L114.42 136.36 M96.36 137.62L102.10 145.81 M71.00 152.26L75.23 161.32 M57.46 157.87L60.88 167.27 M29.17 165.45L30.91 175.30 M14.64 167.36L15.51 177.32 M-14.64 167.36L-15.51 177.32 M-29.17 165.45L-30.91 175.30 M-57.46 157.87L-60.88 167.27 M-71.00 152.26L-75.23 161.32 M-96.36 137.62L-102.10 145.81 M-107.99 128.70L-114.42 136.36 M-128.70 107.99L-136.36 114.42 M-137.62 96.36L-145.81 102.10 M-152.26 71.00L-161.32 75.23 M-157.87 57.46L-167.27 60.88 M-165.45 29.17L-175.30 30.91 M-167.36 14.64L-177.32 15.51 M-167.36 -14.64L-177.32 -15.51 M-165.45 -29.17L-175.30 -30.91 M-157.87 -57.46L-167.27 -60.88 M-152.26 -71.00L-161.32 -75.23 M-137.62 -96.36L-145.81 -102.10 M-128.70 -107.99L-136.36 -114.42 M-107.99 -128.70L-114.42 -136.36 M-96.36 -137.62L-102.10 -145.81 M-71.00 -152.26L-75.23 -161.32 M-57.46 -157.87L-60.88 -167.27 M-29.17 -165.45L-30.91 -175.30 M-14.64 -167.36L-15.51 -177.32" fill="none" stroke="#4D4839" stroke-width="1.5" stroke-opacity="0.70" stroke-linecap="butt"/>
+  <path d="M42.45 -158.41L46.85 -174.83 M82.00 -142.03L90.50 -156.75 M113.14 -113.14L130.11 -130.11 M142.03 -82.00L156.75 -90.50 M158.41 -42.45L174.83 -46.85 M158.41 42.45L174.83 46.85 M142.03 82.00L156.75 90.50 M113.14 113.14L130.11 130.11 M82.00 142.03L90.50 156.75 M42.45 158.41L46.85 174.83 M-42.45 158.41L-46.85 174.83 M-82.00 142.03L-90.50 156.75 M-113.14 113.14L-130.11 130.11 M-142.03 82.00L-156.75 90.50 M-158.41 42.45L-174.83 46.85 M-158.41 -42.45L-174.83 -46.85 M-142.03 -82.00L-156.75 -90.50 M-113.14 -113.14L-130.11 -130.11 M-82.00 -142.03L-90.50 -156.75 M-42.45 -158.41L-46.85 -174.83" fill="none" stroke="#918A77" stroke-width="2.2" stroke-opacity="0.92" stroke-linecap="butt"/>
+  <path d="M 28.34 -122.77 A 126.00 126.00 0 0 1 122.77 -28.34 M 122.77 28.34 A 126.00 126.00 0 0 1 28.34 122.77 M -28.34 122.77 A 126.00 126.00 0 0 1 -122.77 28.34 M -122.77 -28.34 A 126.00 126.00 0 0 1 -28.34 -122.77" fill="none" stroke="#EFE6D0" stroke-width="10.5" stroke-linecap="butt"/>
+  <path d="M 71.48 19.15 A 74.00 74.00 0 0 1 19.15 71.48 M -19.15 71.48 A 74.00 74.00 0 0 1 -71.48 19.15 M -71.48 -19.15 A 74.00 74.00 0 0 1 -19.15 -71.48" fill="none" stroke="#918A77" stroke-width="2.6" stroke-opacity="0.65" stroke-linecap="butt"/>
+  <path d="M 19.15 -71.48 A 74.00 74.00 0 0 1 71.48 -19.15" fill="none" stroke="#5EC98B" stroke-width="5.5" stroke-linecap="butt"/>
+  <path d="M 0 -178 L 0 -104 M 0 104 L 0 178 M -178 0 L -104 0 M 104 0 L 178 0" fill="none" stroke="#EFE6D0" stroke-width="10.5" stroke-linecap="butt"/>
+  <path d="M 0 -104 L 0 -36 M 0 36 L 0 104 M -104 0 L -36 0 M 36 0 L 104 0" fill="none" stroke="#EFE6D0" stroke-width="2.6" stroke-opacity="0.82" stroke-linecap="butt"/>
+  <path d="M -7 -56 L 7 -56 M -7 56 L 7 56 M -56 -7 L -56 7 M 56 -7 L 56 7 M -4.5 -84 L 4.5 -84 M -4.5 84 L 4.5 84 M -84 -4.5 L -84 4.5 M 84 -4.5 L 84 4.5" fill="none" stroke="#918A77" stroke-width="2.0" stroke-opacity="0.85" stroke-linecap="butt"/>
+  <circle cx="0" cy="0" r="27" fill="#FF622E" fill-opacity="0.14" stroke="#FF622E" stroke-opacity="0.55" stroke-width="1.8"/>
+  <circle cx="0" cy="0" r="14.5" fill="#FF622E"/>
+</g>
+    </g>
+    <line x1="256" y1="30" x2="256" y2="222" stroke="#322F25" stroke-width="1"/>
+
+    <!-- ZONE 2: Center Editorial Column (x=292..852) -->
+    <circle cx="297" cy="57.5" r="6" fill="#5EC98B" fill-opacity="0.18"/>
+    <circle cx="297" cy="57.5" r="3.2" fill="#5EC98B"/>
+    <text x="311" y="61.5"
+          font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+          font-size="11.5" font-weight="700" letter-spacing="2.0" fill="#918A77">OFFENSIVE SECURITY INTELLIGENCE ENGINE</text>
+
+    <text x="291" y="138"
+          font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif"
+          font-size="70" font-weight="700" letter-spacing="8" fill="#EFE6D0">BORESIGHT</text>
+
+    <text x="294" y="179"
+          font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif"
+          font-size="20.5" font-weight="500" fill="#EFE6D0">Every disclosed bug, zeroed to bare metal.</text>
+
+    <text x="294" y="210"
+          font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif"
+          font-size="13" font-weight="400" fill="#B8B09C">Powered by ASMIE v0.4.0 · 100% Local · Zero Cloud · 360° Portable</text>
+
+    <!-- ZONE 3: Right Swiss Telemetry Bay (x=866..1280) -->
+    <line x1="866" y1="30" x2="866" y2="222" stroke="#322F25" stroke-width="1"/>
+
+    <text x="896" y="61.5"
+          font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+          font-size="10.5" font-weight="600" letter-spacing="1.6" fill="#918A77">RELEASE</text>
+
+    <rect x="1130" y="45" width="114" height="24" rx="4" fill="#201E18" stroke="#4D4839" stroke-width="1"/>
+    <text x="1187" y="61" text-anchor="middle"
+          font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+          font-size="11" font-weight="600" fill="#EFE6D0">v0.1.0 · MIT</text>
+
+    <!-- Tabular telemetry rows with crisp 1px hairlines -->
+    <line x1="896" y1="84"  x2="1244" y2="84"  stroke="#322F25" stroke-width="1"/>
+    <text x="896"  y="110"
+          font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+          font-size="10.5" font-weight="600" letter-spacing="1.4" fill="#918A77">CORPUS</text>
+    <text x="1244" y="110" text-anchor="end"
+          font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+          font-size="13" font-weight="700" fill="#FF622E">15,316 H1 + 11 Feeds</text>
+
+    <line x1="896" y1="128" x2="1244" y2="128" stroke="#322F25" stroke-width="1"/>
+    <text x="896"  y="154"
+          font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+          font-size="10.5" font-weight="600" letter-spacing="1.4" fill="#918A77">VECTORS</text>
+    <text x="1244" y="154" text-anchor="end"
+          font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+          font-size="13" font-weight="600" fill="#EFE6D0">74,840 Int8 (ARAG v1)</text>
+
+    <line x1="896" y1="172" x2="1244" y2="172" stroke="#322F25" stroke-width="1"/>
+    <text x="896"  y="198"
+          font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+          font-size="10.5" font-weight="600" letter-spacing="1.4" fill="#918A77">RUNTIME</text>
+    <text x="1244" y="198" text-anchor="end"
+          font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+          font-size="13" font-weight="700" fill="#5EC98B">ASMIE AVX2 · 0 Cloud</text>
+    <line x1="896" y1="216" x2="1244" y2="216" stroke="#322F25" stroke-width="1"/>
+
+    <!-- DOCKED INSTRUMENT RAIL (y=252..320) -->
+    <rect x="0" y="252" width="1280" height="68" fill="#171612"/>
+    <line x1="0" y1="252" x2="1280" y2="252" stroke="#322F25" stroke-width="1"/>
+
+    <rect x="38" y="283" width="6" height="6" fill="#FF622E"/>
+    <text x="54" y="290.5"
+          font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+          font-size="11" font-weight="700" letter-spacing="1.8" fill="#918A77">SURFACES</text>
+
+    <g font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="12.5" font-weight="600" fill="#EFE6D0" text-anchor="middle">
+      <line x1="164" y1="274" x2="164" y2="298" stroke="#322F25" stroke-width="1"/>
+      <text x="266" y="290.5">Radial Atlas</text>
+      <line x1="368" y1="274" x2="368" y2="298" stroke="#322F25" stroke-width="1"/>
+      <text x="482" y="290.5">Stdio / HTTP MCP</text>
+      <line x1="596" y1="274" x2="596" y2="298" stroke="#322F25" stroke-width="1"/>
+      <text x="698" y="290.5">OpenAI /v1</text>
+      <line x1="800" y1="274" x2="800" y2="298" stroke="#322F25" stroke-width="1"/>
+      <text x="928" y="290.5">Py · C99 · Go · Node</text>
+      <line x1="1056" y1="274" x2="1056" y2="298" stroke="#322F25" stroke-width="1"/>
+      <text x="1156" y="290.5">60K LoRA Pack</text>
+    </g>
+  </g>
+
+  <!-- Crisp continuous 1px outer card border drawn LAST -->
+  <rect x="0.5" y="0.5" width="1279" height="319" rx="14" fill="none" stroke="#322F25" stroke-width="1.2"/>
+</svg>

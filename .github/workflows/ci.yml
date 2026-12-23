@@ -1,0 +1,350 @@
+name: Boresight CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  repo-hygiene:
+    name: Repo Hygiene, Brand Assets, Links & Shell Checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+
+      - name: Run repository quality, asset, JSON, link & secret gate
+        run: python3 scripts/check_repo.py
+
+      - name: Validate bash syntax across scripts and examples
+        run: |
+          for f in scripts/*.sh examples/*/*.sh examples/*.sh; do
+            if [ -f "$f" ]; then
+              echo "Checking syntax: $f"
+              bash -n "$f"
+            fi
+          done
+          shellcheck -S warning scripts/sync_corpus.sh scripts/build_knowledge_pack.sh
+
+  asmie-native:
+    name: ASMIE v0.4.0 Submodule Build, CTest & Python ctypes ABI
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install native C99/ASM toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc g++ cmake ninja-build
+
+      - name: Build ASMIE v0.4.0 shared library + CLI & run CTest
+        run: make asmie
+
+      - name: Verify Python ctypes loads libasmie.so (ASMIE_0.1..0.4)
+        run: |
+          ASMIE_LIB_PATH="$(pwd)/asmie/build/libasmie.so" python3 - << 'EOF'
+          import sys
+          sys.path.insert(0, "asmie/bindings/python")
+          import asmie
+          info = asmie.cpu_info()
+          print("ASMIE loaded:", asmie.__version__, info, "frontier:", asmie.frontier_backend_name())
+          assert asmie.__version__ == "0.4.0"
+          assert info.num_cores >= 1
+          assert asmie.turboquant_packed_bytes(128) == 50
+          EOF
+
+  backend-offline-tests:
+    name: Backend Schema, SDK, MCP & OpenAI/REST Offline Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc cmake ninja-build
+
+      - name: Build ASMIE shared library (fast runtime target)
+        run: |
+          cmake -S asmie -B asmie/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DASMIE_BUILD_SHARED=ON \
+            -DASMIE_BUILD_EXAMPLES=OFF \
+            -DASMIE_BUILD_TESTS=OFF \
+            -DASMIE_BUILD_BENCHES=OFF
+          cmake --build asmie/build --parallel
+
+      - name: Install Boresight editable package + dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Compile-check backend & scripts Python modules
+        run: python -m compileall -q backend scripts
+
+      - name: Run offline synthetic-fixture schema, FTS5, SDK, MCP, API & Pack verification
+        env:
+          BORESIGHT_OFFLINE: "1"
+        run: |
+          python - << 'EOF'
+          import json
+          import sqlite3
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          from fastapi.testclient import TestClient
+
+          from boresight.config import BoresightSettings
+          from boresight.main import create_app
+          from boresight.pipeline.pack_exporter import export_portable_pack, verify_portable_pack
+          from boresight.sdk import BoresightKB
+
+          root = Path.cwd()
+          schema_sql = (root / "db" / "schema.sql").read_text(encoding="utf-8")
+
+          with tempfile.TemporaryDirectory(prefix="boresight-ci-") as td:
+              tmp = Path(td)
+              db_path = tmp / "boresight.db"
+              conn = sqlite3.connect(str(db_path))
+              conn.executescript(schema_sql)
+
+              # Seed synthetic HackerOne report, passage, lateral feeds, CVE & custom doc
+              conn.execute(
+                  """
+                  INSERT INTO reports(
+                      id, title, program_name, severity, state, bounty, votes,
+                      weakness, cwe_id, vuln_class, body, summary, disclosed_at
+                  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  """,
+                  (
+                      999001,
+                      "SSRF in webhook preview allows reading cloud metadata",
+                      "AcmeCorp",
+                      "high",
+                      "resolved",
+                      5000.0,
+                      120,
+                      "Server-Side Request Forgery (SSRF)",
+                      "CWE-918",
+                      "SSRF",
+                      "## Reproduction\nSend a 302 redirect to http://169.254.169.254/latest/meta-data/.",
+                      "Webhook URL validator bypassed via HTTP 302 redirect.",
+                      "2026-01-15T00:00:00Z",
+                  ),
+              )
+              conn.execute(
+                  """
+                  INSERT INTO sections(report_id, idx, heading, body, origin)
+                  VALUES (?, ?, ?, ?, ?)
+                  """,
+                  (
+                      999001,
+                      0,
+                      "Reproduction",
+                      "Redirect bypass hits IMDSv1 endpoint at 169.254.169.254.",
+                      "body",
+                  ),
+              )
+              conn.execute(
+                  """
+                  INSERT INTO techniques(source, topic, title, content, path)
+                  VALUES (?, ?, ?, ?, ?)
+                  """,
+                  (
+                      "OWASP-CheatSheets",
+                      "ssrf-prevention",
+                      "Server Side Request Forgery Prevention",
+                      "Enforce strict DNS resolution pinning and deny link-local ranges.",
+                      "cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.md",
+                  ),
+              )
+              conn.execute(
+                  """
+                  INSERT INTO techniques(source, topic, title, content, path)
+                  VALUES (?, ?, ?, ?, ?)
+                  """,
+                  (
+                      "MITRE-ATTACK",
+                      "credential-access",
+                      "T1552.005 Cloud Instance Metadata API",
+                      "Adversaries query instance metadata services for temporary IAM tokens.",
+                      "attack/T1552.005.md",
+                  ),
+              )
+              conn.execute(
+                  """
+                  INSERT INTO cves(
+                      id, name, severity, description, product, is_kev, epss_score, has_check
+                  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                  """,
+                  (
+                      "CVE-2026-0001",
+                      "Acme Webhook SSRF",
+                      "high",
+                      "Server-side request forgery via redirect following in Acme Gateway.",
+                      "acme-gateway",
+                      1,
+                      0.82,
+                      1,
+                  ),
+              )
+              conn.commit()
+
+              # 1. SQLite & 6x FTS5 integrity checks
+              assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+              assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+              for tbl in (
+                  "reports_fts",
+                  "sections_fts",
+                  "techniques_fts",
+                  "cves_fts",
+                  "cve_info_fts",
+                  "custom_docs_fts",
+              ):
+                  conn.execute(f"INSERT INTO {tbl}({tbl}) VALUES('integrity-check')")
+              conn.close()
+
+              # 2. In-process Python SDK verification (read + write private note)
+              with BoresightKB(db_path, readonly=False) as kb:
+                  hits = kb.hybrid_search("SSRF 169.254 metadata", mode="lexical", limit=5)
+                  assert len(hits["results"]) >= 1
+                  owasp = kb.hybrid_search(
+                      "DNS resolution pinning",
+                      scope="techniques",
+                      source="OWASP-CheatSheets",
+                      mode="lexical",
+                      limit=5,
+                  )
+                  assert owasp["results"] and owasp["results"][0]["source"] == "OWASP-CheatSheets"
+                  kb.add_custom_doc(
+                      slug="ci-note",
+                      title="CI OAuth Note",
+                      content="Verified redirect_uri strict prefix check.",
+                      program="AcmeCorp",
+                      vuln_class="AUTH",
+                      severity="medium",
+                      tags=["oauth", "ci"],
+                      embed=False,
+                  )
+
+              # 3. FastAPI REST + OpenAI + Streamable HTTP MCP + origin guard
+              settings = BoresightSettings.from_env(db_path=db_path)
+              app = create_app(settings=settings)
+              with TestClient(app) as client:
+                  r = client.get("/api/v1/system/health")
+                  assert r.status_code == 200
+                  assert r.json()["offline"] is True
+
+                  r = client.get("/v1/models")
+                  assert r.status_code == 200
+                  assert len(r.json()["data"]) >= 1
+
+                  r = client.get("/api/payloads", params={"source": "MITRE-ATTACK"})
+                  assert r.status_code == 200
+
+                  # MCP initialize + tools/list + cross-origin guard
+                  mcp_init = client.post(
+                      "/api/mcp",
+                      headers={"Origin": "http://127.0.0.1:8787"},
+                      json={
+                          "jsonrpc": "2.0",
+                          "id": 1,
+                          "method": "initialize",
+                          "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "ci", "version": "1"}},
+                      },
+                  )
+                  assert mcp_init.status_code == 200
+                  assert "result" in mcp_init.json()
+
+                  mcp_tools = client.post(
+                      "/api/mcp",
+                      headers={"Origin": "http://127.0.0.1:8787"},
+                      json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                  )
+                  assert mcp_tools.status_code == 200
+                  assert len(mcp_tools.json()["result"]["tools"]) >= 14
+
+                  evil = client.post(
+                      "/api/mcp",
+                      headers={"Origin": "https://evil.example"},
+                      json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+                  )
+                  assert evil.status_code == 403
+
+              # 4. Stdio MCP live handshake
+              proc = subprocess.run(
+                  [sys.executable, "-m", "boresight.cli", "mcp-stdio", "--db", str(db_path), "--readonly"],
+                  input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}) + "\n",
+                  text=True,
+                  capture_output=True,
+                  check=True,
+                  timeout=15,
+              )
+              stdio_resp = json.loads(proc.stdout.strip().splitlines()[0])
+              assert len(stdio_resp["result"]["tools"]) >= 14
+
+              # 5. Portable pack export + cryptographic SHA-256 verification
+              pack_root = tmp / "portable"
+              export_res = export_portable_pack(db_path=db_path, out_root=pack_root, include_private=False)
+              verify_res = verify_portable_pack(Path(export_res["pack_dir"]))
+              assert verify_res["ok"] is True, verify_res
+
+              print("CI synthetic offline verification PASSED (SQLite+6xFTS5, SDK, REST, OpenAI, HTTP+Stdio MCP, Portable Pack)!")
+          EOF
+
+  frontend-offline-build:
+    name: Frontend Typecheck, Vite Production Build & Zero-CDN Gate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install frontend dependencies, typecheck & build
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+
+      - name: Enforce zero remote fonts / CDN references in built frontend/dist
+        run: python3 scripts/check_repo.py --check-frontend-dist

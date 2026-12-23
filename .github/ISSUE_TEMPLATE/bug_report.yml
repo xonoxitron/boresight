@@ -1,0 +1,65 @@
+name: Bug Report
+description: Report a bug in Boresight's offline engine, hybrid search, MCP/OpenAI API, Radial Atlas UI, or ingestion pipeline.
+title: "[bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug in **Boresight**.
+        **Security vulnerabilities must NOT be filed publicly** — please use Private Vulnerability Reporting per `SECURITY.md`.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Clear, concise description of the unexpected behavior.
+      placeholder: e.g. `boresight search --source MITRE-ATTACK` returns 0 hits when combined with `--mode semantic`.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - ASMIE v0.4.0 Runtime / LoRA / ASPX Cache
+        - Hybrid Search / ONNX Embeddings / ARAG v1 Pack
+        - MCP Server (Stdio / Streamable HTTP)
+        - OpenAI /v1 or REST v1 API
+        - Python SDK / CLI
+        - Radial Atlas & Analyst Workbench UI
+        - Corpus Ingest / Lateral Feeds / Trainset Pipeline
+        - Build / Docker / systemd / Packaging
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment & Doctor Output
+      description: Paste `boresight doctor --fast --json` (redacting any private paths) plus OS, CPU ISA, and Python/Node versions.
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal Reproduction Steps
+      description: Exact commands, flags, or API payload that reproduce the issue.
+      placeholder: |
+        1. Run `...`
+        2. Send request `...`
+        3. Observe error `...`
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Expected vs. Actual Behavior & Logs
+      description: Include tracebacks or JSON responses.
+      render: text
+    validations:
+      required: false

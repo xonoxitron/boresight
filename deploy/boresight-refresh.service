@@ -1,0 +1,55 @@
+# Boresight v0.1.0 — Scheduled Corpus Refresh & Offline Pipeline Unit
+# Triggered by deploy/boresight-refresh.timer (explicitly allowed outbound sync only).
+#
+# Installation:
+#   sudo install -m 0644 deploy/boresight-refresh.service deploy/boresight-refresh.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now boresight-refresh.timer
+
+[Unit]
+Description=Boresight Corpus Sync, Incremental Int8 Embedding & Portable Pack Refresh
+Documentation=https://github.com/xonoxitron/boresight
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=boresight
+Group=boresight
+WorkingDirectory=/opt/boresight
+EnvironmentFile=-/etc/boresight/boresight.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+Environment=BORESIGHT_PYTHON=/opt/boresight/.venv/bin/python
+Environment=BORESIGHT_DATA_DIR=/var/lib/boresight/data
+Environment=BORESIGHT_DB=/var/lib/boresight/data/boresight.db
+ExecStart=/bin/bash /opt/boresight/scripts/sync_corpus.sh --full
+ExecStart=/bin/bash /opt/boresight/scripts/build_knowledge_pack.sh
+
+# Least-Privilege Hardening (write restricted to /var/lib/boresight/data)
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ReadOnlyPaths=/opt/boresight
+ReadWritePaths=/var/lib/boresight/data
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @reboot @swap @module @raw-io @debug
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=4G

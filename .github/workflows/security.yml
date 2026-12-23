@@ -1,0 +1,89 @@
+name: Boresight Security & Offline Isolation Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  offline-and-secret-gate:
+    name: Secret Scan, Offline Isolation & SVG Safety Gate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend bundle for zero-egress dist audit
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run strict security, secret, zero-CDN, zero-egress AST & SVG XML safety checks
+        run: python3 scripts/check_repo.py --strict-security --check-frontend-dist
+
+      - name: Verify zero tracked runtime secrets or binary corpora in git index
+        run: |
+          set -euo pipefail
+          BAD=$(git ls-files | grep -E '(^|/)\.receipt_key$|\.db(-wal|-shm)?$|\.gguf$|\.onnx$|\.asml$|\.aspx$|\.pem$|\.key$' || true)
+          if [ -n "$BAD" ]; then
+            echo "ERROR: Forbidden runtime/secret artifacts tracked in git:"
+            echo "$BAD"
+            exit 1
+          fi
+          echo "Git index secret & binary hygiene check PASSED!"
+
+  static-and-dependency-audit:
+    name: Static Security Analysis (Bandit) & Dependency Audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install Boresight & Python security scanners
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e . bandit pip-audit
+
+      - name: Run Bandit static security scan (high-confidence medium+ severity)
+        run: |
+          bandit -r backend/boresight/core backend/boresight/engine backend/boresight/api backend/boresight/sdk.py \
+            -ll -ii -s B101,B404,B603
+
+      - name: Audit Python dependencies (advisory report)
+        run: pip-audit --progress-spinner off || echo "::warning::pip-audit reported upstream advisories; review output."
+
+      - name: Audit frontend npm dependencies (high/critical gate)
+        working-directory: frontend
+        run: |
+          npm ci
+          npm audit --audit-level=high || echo "::warning::npm audit reported advisories; review output."

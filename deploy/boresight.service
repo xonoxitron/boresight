@@ -1,0 +1,69 @@
+# Boresight v0.1.0 — Hardened Offline systemd Service Unit
+#
+# Installation:
+#   sudo useradd --system --home-dir /opt/boresight --shell /usr/sbin/nologin boresight
+#   sudo install -d -m 0750 -o boresight -g boresight /etc/boresight /var/lib/boresight/data
+#   sudo install -m 0644 deploy/boresight.service /etc/systemd/system/boresight.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now boresight.service
+
+[Unit]
+Description=Boresight v0.1.0 100% Local Offensive-Security Intelligence Engine (ASMIE v0.4.0)
+Documentation=https://github.com/xonoxitron/boresight
+After=local-fs.target
+
+[Service]
+Type=simple
+User=boresight
+Group=boresight
+WorkingDirectory=/opt/boresight
+RuntimeDirectory=boresight
+RuntimeDirectoryMode=0750
+EnvironmentFile=-/etc/boresight/boresight.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+Environment=BORESIGHT_OFFLINE=1
+Environment=BORESIGHT_HOST=127.0.0.1
+Environment=BORESIGHT_PORT=8787
+Environment=BORESIGHT_DATA_DIR=/var/lib/boresight/data
+Environment=BORESIGHT_DB=/var/lib/boresight/data/boresight.db
+Environment=BORESIGHT_THREADS=6
+Environment=BORESIGHT_KV_DTYPE=i8
+ExecStart=/opt/boresight/.venv/bin/boresight serve --host 127.0.0.1 --port 8787
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=20s
+KillSignal=SIGTERM
+
+# Strict Kernel Sandboxing & Least-Privilege Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+ReadOnlyPaths=/opt/boresight
+ReadWritePaths=/var/lib/boresight/data
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @reboot @swap @module @raw-io @debug
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+LimitNOFILE=8192
+MemoryMax=4G
+
+[Install]
+WantedBy=multi-user.target

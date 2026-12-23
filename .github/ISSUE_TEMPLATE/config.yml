@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability (Private)
+    url: https://github.com/xonoxitron/boresight/security/advisories/new
+    about: Privately disclose prompt-injection escapes, XSS, MCP auth/origin bypasses, SQLi, or credential issues.
+  - name: Questions & Community Discussions
+    url: https://github.com/xonoxitron/boresight/discussions
+    about: Ask corpus, ASMIE v0.4.0 tuning, MCP client setup, LoRA training, or air-gapped deployment questions.
+  - name: Upstream ASMIE Engine Issues
+    url: https://github.com/xonoxitron/asmie/issues
+    about: Report native C99/assembly microkernel or libasmie.so issues directly to xonoxitron/asmie.

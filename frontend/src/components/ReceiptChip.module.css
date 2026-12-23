@@ -1,0 +1,62 @@
+.wrap {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid rgba(94, 201, 139, 0.42);
+  background: rgba(94, 201, 139, 0.08);
+  color: var(--local);
+  font-size: 0.6875rem;
+  font-variation-settings: "MONO" 0.8;
+  font-variant-numeric: tabular-nums;
+  width: fit-content;
+}
+
+.chip:hover {
+  background: rgba(94, 201, 139, 0.16);
+  border-color: var(--local);
+}
+
+.chip[data-error] {
+  color: var(--kev);
+  border-color: rgba(255, 59, 48, 0.45);
+  background: rgba(255, 59, 48, 0.08);
+}
+
+.dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.detail {
+  padding: 10px 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--local);
+  font-size: 0.72rem;
+  font-variation-settings: "MONO" 0.85;
+  font-variant-numeric: tabular-nums;
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr);
+  gap: 4px 10px;
+}
+
+.detail dt {
+  color: var(--dim);
+}
+
+.detail dd {
+  margin: 0;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
