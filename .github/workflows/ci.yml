@@ -117,6 +117,7 @@ jobs:
         run: |
           python - << 'EOF'
           import json
+          import os
           import sqlite3
           import subprocess
           import sys
@@ -127,7 +128,7 @@ jobs:
 
           from boresight.config import BoresightSettings
           from boresight.main import create_app
-          from boresight.pipeline.pack_exporter import export_portable_pack, verify_portable_pack
+          from boresight.pipeline.pack_exporter import export_pack, verify_pack
           from boresight.sdk import BoresightKB
 
           root = Path.cwd()
@@ -136,6 +137,8 @@ jobs:
           with tempfile.TemporaryDirectory(prefix="boresight-ci-") as td:
               tmp = Path(td)
               db_path = tmp / "boresight.db"
+              os.environ["BORESIGHT_DATA_DIR"] = str(tmp)
+              os.environ["BORESIGHT_RECEIPT_KEY"] = str(tmp / ".receipt_key")
               conn = sqlite3.connect(str(db_path))
               conn.executescript(schema_sql)
 
@@ -143,13 +146,14 @@ jobs:
               conn.execute(
                   """
                   INSERT INTO reports(
-                      id, title, program_name, severity, state, bounty, votes,
-                      weakness, cwe_id, vuln_class, body, summary, disclosed_at
+                      id, title, program, program_name, severity, substate, bounty, votes,
+                      weakness, cwe_id, body, summary, disclosed_at
                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                   """,
                   (
                       999001,
                       "SSRF in webhook preview allows reading cloud metadata",
+                      "acmecorp",
                       "AcmeCorp",
                       "high",
                       "resolved",
@@ -157,7 +161,6 @@ jobs:
                       120,
                       "Server-Side Request Forgery (SSRF)",
                       "CWE-918",
-                      "SSRF",
                       "## Reproduction\nSend a 302 redirect to http://169.254.169.254/latest/meta-data/.",
                       "Webhook URL validator bypassed via HTTP 302 redirect.",
                       "2026-01-15T00:00:00Z",
@@ -165,47 +168,49 @@ jobs:
               )
               conn.execute(
                   """
-                  INSERT INTO sections(report_id, idx, heading, body, origin)
+                  INSERT INTO sections(report_id, seq, origin, heading, text)
                   VALUES (?, ?, ?, ?, ?)
                   """,
                   (
                       999001,
                       0,
+                      "body",
                       "Reproduction",
                       "Redirect bypass hits IMDSv1 endpoint at 169.254.169.254.",
-                      "body",
                   ),
               )
               conn.execute(
                   """
-                  INSERT INTO techniques(source, topic, title, content, path)
-                  VALUES (?, ?, ?, ?, ?)
+                  INSERT INTO techniques(source, topic, class_id, path, text, url)
+                  VALUES (?, ?, ?, ?, ?, ?)
                   """,
                   (
                       "OWASP-CheatSheets",
                       "ssrf-prevention",
-                      "Server Side Request Forgery Prevention",
-                      "Enforce strict DNS resolution pinning and deny link-local ranges.",
+                      "ssrf",
                       "cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.md",
+                      "Enforce strict DNS resolution pinning and deny link-local ranges.",
+                      "https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html",
                   ),
               )
               conn.execute(
                   """
-                  INSERT INTO techniques(source, topic, title, content, path)
-                  VALUES (?, ?, ?, ?, ?)
+                  INSERT INTO techniques(source, topic, class_id, path, text, url)
+                  VALUES (?, ?, ?, ?, ?, ?)
                   """,
                   (
                       "MITRE-ATTACK",
                       "credential-access",
-                      "T1552.005 Cloud Instance Metadata API",
-                      "Adversaries query instance metadata services for temporary IAM tokens.",
+                      "ssrf",
                       "attack/T1552.005.md",
+                      "Adversaries query instance metadata services for temporary IAM tokens.",
+                      "https://attack.mitre.org/techniques/T1552/005/",
                   ),
               )
               conn.execute(
                   """
                   INSERT INTO cves(
-                      id, name, severity, description, product, is_kev, epss_score, has_check
+                      id, name, severity, description, product, kev, epss, template
                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                   """,
                   (
@@ -216,7 +221,7 @@ jobs:
                       "acme-gateway",
                       1,
                       0.82,
-                      1,
+                      "id: CVE-2026-0001\ninfo:\n  name: Acme Webhook SSRF\n",
                   ),
               )
               conn.commit()
@@ -261,10 +266,10 @@ jobs:
               # 3. FastAPI REST + OpenAI + Streamable HTTP MCP + origin guard
               settings = BoresightSettings.from_env(db_path=db_path)
               app = create_app(settings=settings)
-              with TestClient(app) as client:
+              with TestClient(app, base_url="http://127.0.0.1:8787") as client:
                   r = client.get("/api/v1/system/health")
                   assert r.status_code == 200
-                  assert r.json()["offline"] is True
+                  assert r.json()["offline_mode"] is True
 
                   r = client.get("/v1/models")
                   assert r.status_code == 200
@@ -316,9 +321,9 @@ jobs:
 
               # 5. Portable pack export + cryptographic SHA-256 verification
               pack_root = tmp / "portable"
-              export_res = export_portable_pack(db_path=db_path, out_root=pack_root, include_private=False)
-              verify_res = verify_portable_pack(Path(export_res["pack_dir"]))
-              assert verify_res["ok"] is True, verify_res
+              export_res = export_pack(db_path=db_path, out_dir=pack_root, exclude_private=True)
+              verify_res = verify_pack(Path(export_res["pack_dir"]))
+              assert verify_res["passed"] is True, verify_res
 
               print("CI synthetic offline verification PASSED (SQLite+6xFTS5, SDK, REST, OpenAI, HTTP+Stdio MCP, Portable Pack)!")
           EOF
