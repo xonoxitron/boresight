@@ -6,7 +6,7 @@
   min-width: 0;
   min-height: 0;
   overflow: hidden;
-  background: radial-gradient(circle at 50% 48%, rgba(28, 26, 20, 0.55) 0%, var(--bg) 72%);
+  background: radial-gradient(circle at 50% 48%, rgba(var(--raise-rgb), 0.55) 0%, var(--bg) 74%);
   user-select: none;
 }
 
@@ -49,10 +49,10 @@
   width: 276px;
   max-width: calc(100% - 24px);
   padding: 10px 12px;
-  background: rgba(23, 22, 18, 0.96);
+  background: rgba(var(--panel-rgb), 0.96);
   border: 1px solid var(--line-hi);
   border-radius: 6px;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
+  box-shadow: 0 12px 32px rgba(var(--shadow-rgb), 0.35);
   backdrop-filter: blur(8px);
 }
 
@@ -134,10 +134,11 @@
   gap: 6px 12px;
   max-width: calc(100% - 220px);
   padding: 7px 11px;
-  background: rgba(17, 17, 14, 0.86);
+  background: rgba(var(--bg-rgb), 0.94);
   border: 1px solid var(--line);
   border-radius: 6px;
-  backdrop-filter: blur(6px);
+  box-shadow: 0 2px 10px rgba(var(--shadow-rgb), 0.14);
+  transform: translateZ(0);
   font-size: 0.7rem;
   font-variation-settings: "MONO" 0.5;
   font-variant-numeric: tabular-nums;
@@ -202,10 +203,11 @@
   align-items: center;
   gap: 10px;
   padding: 6px 10px;
-  background: rgba(17, 17, 14, 0.86);
+  background: rgba(var(--bg-rgb), 0.94);
   border: 1px solid var(--line);
   border-radius: 6px;
-  backdrop-filter: blur(6px);
+  box-shadow: 0 2px 10px rgba(var(--shadow-rgb), 0.14);
+  transform: translateZ(0);
   font-size: 0.69rem;
   font-variation-settings: "MONO" 0.6;
   font-variant-numeric: tabular-nums;
@@ -257,7 +259,7 @@
 .tile {
   position: absolute;
   overflow: hidden;
-  border: 1px solid rgba(17, 17, 14, 0.92);
+  border: 1px solid rgba(var(--bg-rgb), 0.92);
   border-radius: 4px;
   padding: 7px 8px;
   display: flex;
@@ -271,13 +273,13 @@
 .tile:hover {
   z-index: 3;
   border-color: var(--ink);
-  filter: brightness(1.12);
+  filter: brightness(1.06);
 }
 
 .tileSelected {
   z-index: 4;
   border-color: var(--signal) !important;
-  box-shadow: inset 0 0 0 1px var(--signal), 0 0 18px rgba(255, 98, 46, 0.25);
+  box-shadow: inset 0 0 0 1px var(--signal), 0 0 18px rgba(var(--signal-rgb), 0.25);
 }
 
 .tileHead {
@@ -296,7 +298,6 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
 }
 
 .tileClassTag {
@@ -305,8 +306,8 @@
   font-variation-settings: "MONO" 0.65;
   padding: 1px 4px;
   border-radius: 3px;
-  background: rgba(17, 17, 14, 0.62);
-  border: 1px solid rgba(239, 230, 208, 0.18);
+  background: rgba(var(--bg-rgb), 0.72);
+  border: 1px solid rgba(var(--ink-rgb), 0.18);
   color: var(--ink);
 }
 
@@ -318,12 +319,11 @@
   font-size: 0.68rem;
   font-variation-settings: "MONO" 0.55;
   font-variant-numeric: tabular-nums;
-  color: rgba(239, 230, 208, 0.86);
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+  color: rgba(var(--ink-rgb), 0.86);
 }
 
 .tileSub {
-  color: rgba(239, 230, 208, 0.68);
+  color: rgba(var(--ink-rgb), 0.68);
   font-size: 0.64rem;
 }
 
@@ -361,7 +361,7 @@
 .railHead {
   padding: 12px 14px;
   border-bottom: 1px solid var(--line);
-  background: rgba(17, 17, 14, 0.55);
+  background: rgba(var(--bg-rgb), 0.65);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -390,21 +390,21 @@
 }
 
 .railTypeBadge[data-tone="signal"] {
-  border-color: rgba(255, 98, 46, 0.5);
+  border-color: rgba(var(--signal-rgb), 0.5);
   color: var(--signal);
-  background: rgba(255, 98, 46, 0.08);
+  background: rgba(var(--signal-rgb), 0.09);
 }
 
 .railTypeBadge[data-tone="local"] {
-  border-color: rgba(94, 201, 139, 0.5);
+  border-color: rgba(var(--local-rgb), 0.5);
   color: var(--local);
-  background: rgba(94, 201, 139, 0.08);
+  background: rgba(var(--local-rgb), 0.09);
 }
 
 .railTypeBadge[data-tone="kev"] {
-  border-color: rgba(255, 59, 48, 0.55);
+  border-color: rgba(var(--kev-rgb), 0.55);
   color: var(--kev);
-  background: rgba(255, 59, 48, 0.1);
+  background: rgba(var(--kev-rgb), 0.1);
 }
 
 .railClose {
@@ -577,7 +577,7 @@
   margin: 0;
   font-size: 0.78rem;
   line-height: 1.5;
-  color: rgba(239, 230, 208, 0.86);
+  color: rgba(var(--ink-rgb), 0.88);
   background: var(--bg);
   border: 1px solid var(--line);
   border-radius: 5px;
@@ -618,8 +618,8 @@
 }
 
 .lateralTabs button[aria-pressed="true"] {
-  background: rgba(94, 201, 139, 0.12);
-  border-color: rgba(94, 201, 139, 0.5);
+  background: rgba(var(--local-rgb), 0.12);
+  border-color: rgba(var(--local-rgb), 0.5);
   color: var(--local);
 }
 
@@ -643,7 +643,7 @@
 
 .lateralCard:hover {
   border-color: var(--local);
-  background: rgba(94, 201, 139, 0.05);
+  background: rgba(var(--local-rgb), 0.06);
 }
 
 .lateralCardHead {
@@ -794,9 +794,9 @@
 .kevBanner {
   padding: 8px 10px;
   border-radius: 5px;
-  background: rgba(255, 59, 48, 0.1);
-  border: 1px solid rgba(255, 59, 48, 0.45);
-  color: #ffb8b3;
+  background: rgba(var(--kev-rgb), 0.1);
+  border: 1px solid rgba(var(--kev-rgb), 0.45);
+  color: var(--kev-ink);
   font-size: 0.74rem;
   line-height: 1.4;
 }

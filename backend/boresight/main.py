@@ -1,4 +1,4 @@
-"""FastAPI application factory, optional bearer auth, CORS, and offline SPA mount."""
+"""FastAPI application factory, pure ASGI security headers & optional bearer auth, CORS, and offline SPA mount."""
 
 from __future__ import annotations
 
@@ -6,9 +6,9 @@ import hmac
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncIterator, Optional
+from typing import Any, AsyncIterator, Callable, Optional
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
@@ -26,6 +26,85 @@ from .core.tools import ToolRuntime
 from .engine.asmie_runtime import AsmieRuntime
 from .engine.embeddings import HybridSearchEngine
 
+_OFFLINE_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "font-src 'self' data:; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'"
+)
+
+_SECURITY_HEADERS = (
+    (b"content-security-policy", _OFFLINE_CSP.encode("ascii")),
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-frame-options", b"DENY"),
+    (b"referrer-policy", b"no-referrer"),
+    (b"permissions-policy", b"geolocation=(), microphone=(), camera=()"),
+)
+
+
+class _SecurityHeadersMiddleware:
+    """Pure ASGI security headers middleware (zero StreamingResponse/receive wrapping)."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Dict[str, Any], receive: Callable[..., Any], send: Callable[..., Any]) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def _send_with_headers(message: Dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                headers = list(message.get("headers") or [])
+                present = {k.lower() for k, _ in headers}
+                for hk, hv in _SECURITY_HEADERS:
+                    if hk not in present:
+                        headers.append((hk, hv))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, _send_with_headers)
+
+
+class _BearerAuthMiddleware:
+    """Pure ASGI Bearer / x-api-key auth middleware preserving native streaming disconnect."""
+
+    def __init__(self, app: Any, expected_token: str) -> None:
+        self.app = app
+        self.expected = expected_token
+
+    async def __call__(self, scope: Dict[str, Any], receive: Callable[..., Any], send: Callable[..., Any]) -> None:
+        if scope.get("type") != "http" or scope.get("method") == "OPTIONS":
+            await self.app(scope, receive, send)
+            return
+
+        path = str(scope.get("path") or "")
+        if (path.startswith("/api/") or path.startswith("/v1/")) and path != "/api/v1/system/health":
+            hdrs = {k.lower(): v.decode("latin-1") for k, v in (scope.get("headers") or [])}
+            auth = hdrs.get(b"authorization", "")
+            x_api_key = hdrs.get(b"x-api-key", "").strip()
+            token: Optional[str] = None
+            if auth.lower().startswith("bearer "):
+                token = auth[7:].strip()
+            elif x_api_key:
+                token = x_api_key
+            if not token:
+                resp = JSONResponse({"error": "Missing Bearer token or x-api-key header."}, status_code=401)
+                await resp(scope, receive, send)
+                return
+            if not hmac.compare_digest(token, self.expected):
+                resp = JSONResponse({"error": "Invalid API token."}, status_code=403)
+                await resp(scope, receive, send)
+                return
+
+        await self.app(scope, receive, send)
+
 
 def create_app(
     settings: Optional[BoresightSettings] = None,
@@ -34,7 +113,8 @@ def create_app(
     readonly: bool = False,
 ) -> FastAPI:
     cfg = settings or (BoresightSettings.from_env(db_path=db_path) if db_path is not None else get_settings())
-    db = Database(cfg.db_path, readonly=readonly, settings=cfg)
+    effective_readonly = bool(readonly or getattr(cfg, "readonly", False))
+    db = Database(cfg.db_path, readonly=effective_readonly, settings=cfg)
     search_engine = HybridSearchEngine(db, embedder_dir=cfg.embedder_dir, settings=cfg)
     subdomains = SubdomainStore(db)
     tools = ToolRuntime(db, search_engine, subdomains)
@@ -89,31 +169,9 @@ def create_app(
         allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
         allow_headers=["*"],
     )
-
     if cfg.api_token:
-        expected = cfg.api_token
-
-        @app.middleware("http")
-        async def _bearer_auth(request: Request, call_next: Any) -> Response:
-            if request.method == "OPTIONS":
-                return await call_next(request)
-            path = request.url.path
-            if (path.startswith("/api/") or path.startswith("/v1/")) and path != "/api/v1/system/health":
-                auth = request.headers.get("authorization") or ""
-                x_api_key = (request.headers.get("x-api-key") or "").strip()
-                token: Optional[str] = None
-                if auth.lower().startswith("bearer "):
-                    token = auth[7:].strip()
-                elif x_api_key:
-                    token = x_api_key
-                if not token:
-                    return JSONResponse(
-                        {"error": "Missing Bearer token or x-api-key header."},
-                        status_code=401,
-                    )
-                if not hmac.compare_digest(token, expected):
-                    return JSONResponse({"error": "Invalid API token."}, status_code=403)
-            return await call_next(request)
+        app.add_middleware(_BearerAuthMiddleware, expected_token=cfg.api_token)
+    app.add_middleware(_SecurityHeadersMiddleware)
 
     app.include_router(build_mcp_router())
     app.include_router(build_openai_router())
@@ -141,8 +199,11 @@ def create_app(
                         "ingest_status": "/api/v1/ingest/status",
                         "openapi": "/api/v1/openapi.json",
                         "mcp": "/api/mcp",
+                        "hunt": "/api/v1/hunt",
+                        "enrich": "/api/v1/enrich",
                         "openai_models": "/v1/models",
                         "anthropic_messages": "/v1/messages",
+                        "anthropic_count_tokens": "/v1/messages/count_tokens",
                         "ollama_tags": "/api/tags",
                         "semantic_map": "/api/semantic-map",
                         "program_matrix": "/api/program-matrix",

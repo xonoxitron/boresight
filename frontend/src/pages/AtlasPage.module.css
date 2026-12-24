@@ -63,13 +63,13 @@
 .header {
   flex: none;
   height: 52px;
-  padding: 0 22px;
-  background: #14130f;
+  padding: 0 16px;
+  background: var(--panel);
   border-bottom: 1px solid var(--line);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
   z-index: 20;
   min-width: 0;
 }
@@ -77,24 +77,24 @@
 .brandGroup {
   display: inline-flex;
   align-items: center;
-  gap: 9px;
+  gap: 7px;
   flex: none;
   text-decoration: none;
 }
 
 .brandName {
-  font-size: 0.98rem;
+  font-size: 0.92rem;
   font-weight: 600;
-  letter-spacing: 0.28em;
+  letter-spacing: 0.24em;
   text-transform: uppercase;
   color: var(--ink);
   white-space: nowrap;
 }
 
 .verPill {
-  font-size: 0.64rem;
+  font-size: 0.62rem;
   font-variation-settings: "MONO" 0.65;
-  padding: 2px 6px;
+  padding: 2px 5px;
   border-radius: 4px;
   background: var(--raise);
   border: 1px solid var(--line);
@@ -111,17 +111,17 @@
   background: var(--bg);
   border: 1px solid var(--line);
   border-radius: 7px;
-  min-width: 0;
+  flex: none;
 }
 
 .lensBtn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   height: 28px;
-  padding: 0 10px;
+  padding: 0 8px;
   border-radius: 5px;
-  font-size: 0.74rem;
+  font-size: 0.72rem;
   font-variation-settings: "MONO" 0.5;
   color: var(--dim);
   white-space: nowrap;
@@ -130,7 +130,7 @@
 
 .lensBtn:hover {
   color: var(--ink);
-  background: rgba(239, 230, 208, 0.04);
+  background: rgba(var(--ink-rgb), 0.06);
 }
 
 .lensBtn[aria-pressed="true"] {
@@ -151,9 +151,9 @@
 }
 
 .lensBtn[aria-pressed="true"] kbd {
-  border-color: rgba(17, 17, 14, 0.35);
+  border-color: rgba(var(--bg-rgb), 0.35);
   color: var(--bg);
-  background: rgba(17, 17, 14, 0.1);
+  background: rgba(var(--bg-rgb), 0.12);
 }
 
 .shortLabel {
@@ -164,21 +164,21 @@
 .actions {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex: none;
 }
 
 .actBtn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   height: 29px;
-  padding: 0 9px;
+  padding: 0 8px;
   border-radius: 5px;
   background: var(--raise);
   border: 1px solid var(--line);
   color: var(--ink);
-  font-size: 0.72rem;
+  font-size: 0.71rem;
   font-variation-settings: "MONO" 0.5;
   text-decoration: none;
   white-space: nowrap;
@@ -187,7 +187,13 @@
 
 .actBtn:hover {
   border-color: var(--line-hi);
-  background: #27251e;
+  background: var(--line);
+}
+
+.actBtnCompact {
+  width: 28px;
+  padding: 0;
+  justify-content: center;
 }
 
 .actBtn kbd {
@@ -201,9 +207,9 @@
 }
 
 .actBtnPrimary {
-  border-color: rgba(255, 98, 46, 0.55);
+  border-color: rgba(var(--signal-rgb), 0.55);
   color: var(--signal);
-  background: rgba(255, 98, 46, 0.08);
+  background: rgba(var(--signal-rgb), 0.08);
 }
 
 .actBtnPrimary[aria-pressed="true"],
@@ -216,7 +222,7 @@
 .actBtnPrimary[aria-pressed="true"] kbd,
 .actBtnPrimary:hover kbd {
   color: var(--bg);
-  border-color: rgba(17, 17, 14, 0.35);
+  border-color: rgba(var(--bg-rgb), 0.35);
 }
 
 .localBadge {
@@ -226,14 +232,20 @@
   height: 29px;
   padding: 0 9px;
   border-radius: 5px;
-  background: rgba(94, 201, 139, 0.08);
-  border: 1px solid rgba(94, 201, 139, 0.38);
+  background: rgba(var(--local-rgb), 0.09);
+  border: 1px solid rgba(var(--local-rgb), 0.38);
   color: var(--local);
   font-size: 0.7rem;
   font-variation-settings: "MONO" 0.55;
   font-variant-numeric: tabular-nums;
   text-decoration: none;
   white-space: nowrap;
+}
+
+.localBadge[data-embedder] {
+  background: rgba(var(--amber-rgb), 0.1);
+  border-color: rgba(var(--amber-rgb), 0.42);
+  color: var(--amber);
 }
 
 .localBadge:hover {
@@ -245,7 +257,15 @@
   height: 6px;
   border-radius: 50%;
   background: var(--local);
-  box-shadow: 0 0 6px rgba(94, 201, 139, 0.7);
+  box-shadow: 0 0 6px rgba(var(--local-rgb), 0.7);
+  flex: none;
+}
+
+.amberDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--amber);
   flex: none;
 }
 
@@ -356,20 +376,20 @@
 
 .toggle[aria-pressed="true"] {
   color: var(--ink);
-  border-color: rgba(255, 98, 46, 0.55);
-  background: rgba(255, 98, 46, 0.09);
+  border-color: rgba(var(--signal-rgb), 0.55);
+  background: rgba(var(--signal-rgb), 0.09);
 }
 
 .toggle[data-tone="local"][aria-pressed="true"] {
   color: var(--local);
-  border-color: rgba(94, 201, 139, 0.55);
-  background: rgba(94, 201, 139, 0.09);
+  border-color: rgba(var(--local-rgb), 0.55);
+  background: rgba(var(--local-rgb), 0.09);
 }
 
 .toggle[data-tone="kev"][aria-pressed="true"] {
   color: var(--kev);
-  border-color: rgba(255, 59, 48, 0.55);
-  background: rgba(255, 59, 48, 0.1);
+  border-color: rgba(var(--kev-rgb), 0.55);
+  background: rgba(var(--kev-rgb), 0.1);
 }
 
 .stripSelect {
@@ -419,8 +439,8 @@
   height: 27px;
   padding: 0 9px;
   border-radius: 5px;
-  background: rgba(255, 98, 46, 0.1);
-  border: 1px solid rgba(255, 98, 46, 0.45);
+  background: rgba(var(--signal-rgb), 0.1);
+  border: 1px solid rgba(var(--signal-rgb), 0.45);
   color: var(--signal);
   font-size: 0.7rem;
   font-variation-settings: "MONO" 0.55;
@@ -482,7 +502,7 @@
   flex: none;
   height: 28px;
   padding: 0 22px;
-  background: #14130f;
+  background: var(--panel);
   border-top: 1px solid var(--line);
   display: flex;
   align-items: center;
@@ -557,11 +577,8 @@
   color: var(--ink);
 }
 
-/* --- Responsive Tightening for 1024x768 (Zero horizontal overflow!) --- */
-@media (max-width: 1320px) {
-  .verPill {
-    display: none;
-  }
+/* --- Responsive Tightening for 1380px / 1260px / 1024x768 (Zero horizontal overflow or clipping!) --- */
+@media (max-width: 1410px) {
   .localFull {
     display: none;
   }
@@ -570,14 +587,20 @@
   }
 }
 
-@media (max-width: 1220px) {
+@media (max-width: 1320px) {
+  .verPill {
+    display: none;
+  }
+}
+
+@media (max-width: 1260px) {
   .header {
-    padding: 0 16px;
-    gap: 8px;
+    padding: 0 14px;
+    gap: 6px;
   }
   .brandName {
-    font-size: 0.86rem;
-    letter-spacing: 0.22em;
+    font-size: 0.84rem;
+    letter-spacing: 0.2em;
   }
   .fullLabel {
     display: none;
@@ -586,13 +609,16 @@
     display: inline;
   }
   .lensBtn {
-    padding: 0 8px;
+    padding: 0 7px;
     gap: 4px;
-    font-size: 0.72rem;
+    font-size: 0.71rem;
   }
   .actBtn {
-    padding: 0 7px;
-    font-size: 0.7rem;
+    padding: 0 6px;
+    font-size: 0.69rem;
+  }
+  .desktopLink {
+    display: none;
   }
   .strip {
     padding: 5px 12px;
@@ -601,6 +627,6 @@
     width: 155px;
   }
   .footer {
-    padding: 0 16px;
+    padding: 0 14px;
   }
 }

@@ -137,7 +137,7 @@
 
 .delBtn:hover {
   color: var(--kev);
-  background: rgba(255, 59, 48, 0.12);
+  background: rgba(var(--kev-rgb), 0.12);
 }
 
 .main {
@@ -181,13 +181,41 @@
 
 .hudChip[data-local] {
   color: var(--local);
-  border-color: rgba(94, 201, 139, 0.4);
-  background: rgba(94, 201, 139, 0.08);
+  border-color: rgba(var(--local-rgb), 0.4);
+  background: rgba(var(--local-rgb), 0.08);
 }
 
 .hudChip[data-signal] {
   color: var(--signal);
-  border-color: rgba(255, 98, 46, 0.45);
+  border-color: rgba(var(--signal-rgb), 0.45);
+}
+
+.hudChip[data-amber] {
+  color: var(--amber);
+  border-color: rgba(var(--amber-rgb), 0.45);
+  background: rgba(var(--amber-rgb), 0.08);
+}
+
+.hudActions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.exportBtn {
+  padding: 3px 9px;
+  border-radius: 4px;
+  background: var(--raise);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  font-size: 0.7rem;
+  font-variation-settings: "MONO" 0.55;
+}
+
+.exportBtn:hover {
+  border-color: var(--signal);
+  color: var(--signal);
 }
 
 .presets {
@@ -196,7 +224,7 @@
   gap: 8px;
   padding: 12px 24px;
   border-bottom: 1px solid var(--line);
-  background: rgba(23, 22, 18, 0.55);
+  background: rgba(var(--panel-rgb), 0.65);
 }
 
 .presetBtn {
@@ -386,8 +414,8 @@
 
 .errBox {
   padding: 12px 14px;
-  background: rgba(255, 59, 48, 0.08);
-  border: 1px solid rgba(255, 59, 48, 0.45);
+  background: rgba(var(--kev-rgb), 0.08);
+  border: 1px solid rgba(var(--kev-rgb), 0.45);
   border-radius: 6px;
   color: var(--kev);
   font-size: 0.85rem;
@@ -476,7 +504,7 @@
 .stopBtn {
   padding: 8px 16px;
   border-radius: 6px;
-  background: rgba(255, 59, 48, 0.14);
+  background: rgba(var(--kev-rgb), 0.14);
   border: 1px solid var(--kev);
   color: var(--kev);
   font-size: 0.8125rem;

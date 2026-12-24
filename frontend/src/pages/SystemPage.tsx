@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import Sheet from "@/components/Sheet";
 import Bars, { Meter } from "@/components/Bars";
 import ReceiptChip from "@/components/ReceiptChip";
+import { SkeletonLines } from "@/components/Skeleton";
 import { getIngestStatus, getReceipts, getSystemHealth } from "@/lib/api";
 import { num, pct, shortHash } from "@/lib/format";
 import { useSystemHealth } from "@/lib/SystemContext";
@@ -104,9 +105,19 @@ export default function SystemPage() {
       )}
 
       {loading && !health ? (
-        <p style={{ color: "var(--dim)" }}>Polling local Boresight engine…</p>
+        <SkeletonLines lines={6} />
       ) : (
         <>
+          {health?.asmie && !health.asmie.available && (
+            <div className={p.plate} data-amber="">
+              <p>
+                <b>Embedder-Only Mode (LLM GGUF optional):</b> Hybrid Int8 vector + FTS5 search,
+                Command Deck, Target Hunt, Scanner Enricher, and deterministic Triage are active
+                offline. Provision a local GGUF model with <code>boresight models pull</code> to
+                enable freeform ASMIE synthesis.
+              </p>
+            </div>
+          )}
           {/* 1. ASMIE v0.4.0 Hardware & Engine Telemetry */}
           <h2 data-local="">ASMIE v0.4.0 Bare-Metal Runtime &amp; Storage</h2>
           <div className={s.grid2}>

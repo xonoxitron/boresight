@@ -5,6 +5,7 @@ import ReportList, { StatusFilter } from "@/components/ReportList";
 import { Sev } from "@/components/Bars";
 import Writeup from "@/components/Writeup";
 import ReceiptChip from "@/components/ReceiptChip";
+import { SkeletonLines, SkeletonRows } from "@/components/Skeleton";
 import {
   createCustomDoc,
   deleteCustomDoc,
@@ -47,6 +48,7 @@ export default function BrowsePage() {
 
   // Custom notes state
   const [notes, setNotes] = useState<CustomDoc[]>([]);
+  const [noteSearch, setNoteSearch] = useState("");
   const [notesLoading, setNotesLoading] = useState(false);
   const [activeNote, setActiveNote] = useState<CustomDoc | null>(null);
   const [noteTitle, setNoteTitle] = useState("");
@@ -147,17 +149,19 @@ export default function BrowsePage() {
     };
   }, [tab, debouncedQ, mode, scope, alpha, cls, program, minSev, minBounty, status, sort]);
 
-  const loadNotes = useCallback(() => {
+  const loadNotes = useCallback((q = "") => {
     setNotesLoading(true);
-    getCustomDocs()
+    getCustomDocs(q)
       .then((list) => setNotes(list))
       .catch(() => setNotes([]))
       .finally(() => setNotesLoading(false));
   }, []);
 
   useEffect(() => {
-    if (tab === "notes") loadNotes();
-  }, [tab, loadNotes]);
+    if (tab !== "notes") return;
+    const t = setTimeout(() => loadNotes(noteSearch.trim()), 180);
+    return () => clearTimeout(t);
+  }, [tab, noteSearch, loadNotes]);
 
   const handleCreateNote = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -356,7 +360,9 @@ export default function BrowsePage() {
             </div>
           </div>
 
-          {semHits ? (
+          {loading && !semHits && rows.length === 0 ? (
+            <SkeletonRows rows={8} />
+          ) : semHits ? (
             semHits.length === 0 ? (
               <div className={p.emptyState}>
                 <b>No vector/hybrid matches found.</b> Try switching to Lexical mode or broadening
@@ -562,8 +568,25 @@ export default function BrowsePage() {
             <h2 style={{ marginTop: 0 }} data-local="">
               Stored Private Notes ({notes.length})
             </h2>
+            <div style={{ marginBottom: 12 }}>
+              <input
+                type="search"
+                value={noteSearch}
+                onChange={(e) => setNoteSearch(e.target.value)}
+                placeholder="Filter private notes (FTS5 / title / tag)..."
+                aria-label="Search custom notes"
+                style={{
+                  width: "100%",
+                  padding: "7px 11px",
+                  background: "var(--panel)",
+                  border: "1px solid var(--line)",
+                  borderRadius: 5,
+                  fontSize: "0.84rem",
+                }}
+              />
+            </div>
             {notesLoading ? (
-              <p style={{ color: "var(--dim)" }}>Loading local notes…</p>
+              <SkeletonLines lines={4} />
             ) : notes.length === 0 ? (
               <div className={p.emptyState}>
                 <b>No custom notes indexed yet.</b> Add a private pentest note on the left or via{" "}

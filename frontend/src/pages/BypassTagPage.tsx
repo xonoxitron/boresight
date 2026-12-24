@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import Sheet from "@/components/Sheet";
 import ReportList from "@/components/ReportList";
+import { SkeletonRows } from "@/components/Skeleton";
 import { getBypassTag } from "@/lib/api";
 import { num } from "@/lib/format";
 import type { ReportListItem } from "@/lib/types";
@@ -59,7 +60,7 @@ export default function BypassTagPage() {
       </div>
 
       {loading ? (
-        <p style={{ color: "var(--dim)" }}>Loading bypass reports…</p>
+        <SkeletonRows rows={6} />
       ) : !data || data.rows.length === 0 ? (
         <div className={p.emptyState}>No reports tagged under "{tagId}" yet.</div>
       ) : (

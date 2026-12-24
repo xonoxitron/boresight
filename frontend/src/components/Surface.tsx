@@ -1,5 +1,6 @@
 import type { CSSProperties } from "react";
 import { useEffect, useMemo, useState } from "react";
+import { copyText } from "@/lib/export";
 import { num } from "@/lib/format";
 import s from "./Surface.module.css";
 
@@ -29,6 +30,7 @@ export default function SurfaceDial({
   const [typed, setTyped] = useState("");
   const [list, setList] = useState<{ key: string; total: number; rows: string[] } | null>(null);
   const [rot, setRot] = useState(0);
+  const [copiedHosts, setCopiedHosts] = useState(false);
 
   const spokes = useMemo(() => {
     if (!branches.length) return [];
@@ -235,6 +237,20 @@ export default function SurfaceDial({
           </button>
         )}
         <div className={s.get}>
+          {ready && list.rows.length > 0 && (
+            <button
+              type="button"
+              onClick={async () => {
+                const ok = await copyText(list.rows.join("\n"));
+                if (ok) {
+                  setCopiedHosts(true);
+                  window.setTimeout(() => setCopiedHosts(false), 1600);
+                }
+              }}
+            >
+              {copiedHosts ? `Copied ${num(list.rows.length)} hosts` : `Copy visible (${num(list.rows.length)})`}
+            </button>
+          )}
           <a href={download("")} download>
             Download all {num(total)} (.txt)
           </a>

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import Sheet from "@/components/Sheet";
+import { SkeletonRows } from "@/components/Skeleton";
 import { getPayloads } from "@/lib/api";
 import { num } from "@/lib/format";
 import type { PayloadTopicSummary, TechniqueSourceSummary } from "@/lib/types";
@@ -135,7 +136,7 @@ export default function PayloadsPage() {
       </div>
 
       {loading ? (
-        <p style={{ color: "var(--dim)" }}>Loading knowledge topics…</p>
+        <SkeletonRows rows={6} />
       ) : visible.length === 0 ? (
         <div className={p.emptyState}>
           {topics.length === 0

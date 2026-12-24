@@ -2,12 +2,15 @@
 
 Allows Ollama clients (Open WebUI, Continue.dev, Aider, Obsidian Copilot, LangChain
 `ChatOllama`, LlamaIndex) to connect directly to Boresight on `http://127.0.0.1:8787`
-with zero outbound network calls (`BORESIGHT_OFFLINE=1`).
+with zero outbound network calls (`BORESIGHT_OFFLINE=1`), including `/api/chat` `tools`,
+`options.stop`, `options.repeat_penalty`, and clean disconnect cancellation.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,12 +18,12 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, Union
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from .. import __version__
 from ..config import EMBEDDER_PRESETS, KNOWN_MODEL_SHA256
 from ..engine.agent import prepare_openai_messages, prepare_prompt_messages
-from ..engine.asmie_runtime import AsmieRuntime, GenerationResult
+from ..engine.asmie_runtime import AsmiePoolTimeoutError, AsmieRuntime, GenerationResult
 from ..engine.embeddings import HybridSearchEngine, OnnxEmbedder
 
 _MAX_PROMPT_CHARS = 32_768
@@ -52,6 +55,19 @@ def _file_size(path: Optional[Path], fallback: int) -> int:
         except OSError:
             pass
     return fallback
+
+
+async def _watch_disconnect(request: Request, cancel: threading.Event) -> None:
+    try:
+        while not cancel.is_set():
+            if await request.is_disconnected():
+                cancel.set()
+                return
+            await asyncio.sleep(0.15)
+    except asyncio.CancelledError:
+        return
+    except Exception:
+        return
 
 
 def _catalog_entries(settings: Any) -> List[Dict[str, Any]]:
@@ -192,7 +208,10 @@ def _resolve_embedder_preset(req_model: str) -> Optional[str]:
     return None
 
 
-def _extract_options(options: Optional[Dict[str, Any]], default_max_tokens: int = 512) -> Tuple[int, float, float, int, int]:
+def _extract_options(
+    options: Optional[Dict[str, Any]],
+    default_max_tokens: int = 512,
+) -> Tuple[int, float, float, int, int, float, Optional[List[str]]]:
     opts = options if isinstance(options, dict) else {}
 
     def _f(key: str, dflt: float, lo: float, hi: float) -> float:
@@ -222,7 +241,15 @@ def _extract_options(options: Optional[Dict[str, Any]], default_max_tokens: int 
     top_p = _f("top_p", 0.9, 0.05, 1.0)
     top_k = _i("top_k", 40, 1, 200)
     seed = _i("seed", 42, 0, 2_147_483_647)
-    return max_tokens, temperature, top_p, top_k, seed
+    repeat_penalty = _f("repeat_penalty", 1.08, 0.5, 2.0)
+    raw_stop = opts.get("stop")
+    stop_seqs: Optional[List[str]] = None
+    if isinstance(raw_stop, str) and raw_stop:
+        stop_seqs = [raw_stop]
+    elif isinstance(raw_stop, list):
+        cleaned = [str(s) for s in raw_stop if isinstance(s, str) and s]
+        stop_seqs = cleaned[:16] if cleaned else None
+    return max_tokens, temperature, top_p, top_k, seed, repeat_penalty, stop_seqs
 
 
 def _done_reason(finish_reason: str) -> str:
@@ -259,7 +286,10 @@ class OllamaGenerateRequest(BaseModel):
 
 class OllamaChatMessage(BaseModel):
     role: str
-    content: Union[str, List[Dict[str, Any]]] = ""
+    content: Optional[Union[str, List[Dict[str, Any]]]] = ""
+    tool_calls: Optional[List[Dict[str, Any]]] = None
+    tool_call_id: Optional[str] = None
+    name: Optional[str] = None
 
 
 class OllamaChatRequest(BaseModel):
@@ -268,6 +298,7 @@ class OllamaChatRequest(BaseModel):
     stream: bool = True
     format: Optional[Union[str, Dict[str, Any]]] = None
     options: Optional[Dict[str, Any]] = None
+    tools: Optional[List[Dict[str, Any]]] = None
 
 
 def build_ollama_router() -> APIRouter:
@@ -279,7 +310,6 @@ def build_ollama_router() -> APIRouter:
         settings = request.app.state.settings
         preset_name = _resolve_embedder_preset(req_model)
         if preset_name is None:
-            # Default cleanly to active embedder if caller omitted or passed LLM alias; reject path traversal
             if any(bad in (req_model or "") for bad in ("..", "/", "\\", "\x00")):
                 raise HTTPException(status_code=400, detail="Invalid embedding model name.")
             preset_name = search_engine.embedder.name
@@ -391,7 +421,7 @@ def build_ollama_router() -> APIRouter:
                 "boresight.offline": settings.offline,
                 "boresight.version": __version__,
             },
-            "capabilities": ["completion", "chat"],
+            "capabilities": ["completion", "chat", "tools"],
         }
 
     @router.post("/embed")
@@ -441,62 +471,78 @@ def build_ollama_router() -> APIRouter:
             raise HTTPException(status_code=400, detail=f"prompt exceeds maximum length of {_MAX_PROMPT_CHARS} characters.")
 
         msgs = prepare_prompt_messages(rt, body.model, prompt_text, system=body.system)
-        max_tokens, temperature, top_p, top_k, seed = _extract_options(body.options)
+        max_tokens, temperature, top_p, top_k, seed, repeat_penalty, stop_seqs = _extract_options(body.options)
         json_mode = body.format == "json" or isinstance(body.format, dict)
 
         if body.stream:
             async def _ndjson() -> AsyncIterator[str]:
+                cancel = threading.Event()
+                watcher = asyncio.create_task(_watch_disconnect(request, cancel))
                 t0 = time.perf_counter_ns()
-                async for ev in llm.generate_stream(
-                    msgs,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    top_p=top_p,
-                    top_k=top_k,
-                    seed=seed,
-                    json_mode=json_mode,
-                ):
-                    if ev["type"] == "token":
-                        chunk = {
-                            "model": body.model,
-                            "created_at": _now_iso(),
-                            "response": ev["text"],
-                            "done": False,
-                        }
-                        yield json.dumps(chunk, ensure_ascii=False) + "\n"
-                    elif ev["type"] == "done":
-                        gen: GenerationResult = ev["result"]
-                        total_ns = max(1, time.perf_counter_ns() - t0)
-                        end = {
-                            "model": body.model,
-                            "created_at": _now_iso(),
-                            "response": "",
-                            "done": True,
-                            "done_reason": _done_reason(gen.finish_reason),
-                            "context": [],
-                            "total_duration": total_ns,
-                            "load_duration": 0,
-                            "prompt_eval_count": gen.prompt_tokens,
-                            "prompt_eval_duration": int(gen.prompt_tokens / max(gen.prefill_tok_per_sec, 0.1) * 1e9) if gen.prefill_tok_per_sec > 0 else 0,
-                            "eval_count": gen.completion_tokens,
-                            "eval_duration": int(gen.completion_tokens / max(gen.decode_tok_per_sec, 0.1) * 1e9) if gen.decode_tok_per_sec > 0 else total_ns,
-                        }
-                        yield json.dumps(end, ensure_ascii=False) + "\n"
-                    elif ev["type"] == "error":
-                        yield json.dumps({"error": ev["error"]}, ensure_ascii=False) + "\n"
+                try:
+                    async for ev in llm.generate_stream(
+                        msgs,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        top_p=top_p,
+                        top_k=top_k,
+                        repeat_penalty=repeat_penalty,
+                        seed=seed,
+                        json_mode=json_mode,
+                        stop_sequences=stop_seqs,
+                        cancel_event=cancel,
+                    ):
+                        if cancel.is_set():
+                            break
+                        if ev["type"] == "token":
+                            chunk = {
+                                "model": body.model,
+                                "created_at": _now_iso(),
+                                "response": ev["text"],
+                                "done": False,
+                            }
+                            yield json.dumps(chunk, ensure_ascii=False) + "\n"
+                        elif ev["type"] == "done":
+                            gen: GenerationResult = ev["result"]
+                            total_ns = max(1, time.perf_counter_ns() - t0)
+                            end = {
+                                "model": body.model,
+                                "created_at": _now_iso(),
+                                "response": "",
+                                "done": True,
+                                "done_reason": _done_reason(gen.finish_reason),
+                                "context": [],
+                                "total_duration": total_ns,
+                                "load_duration": 0,
+                                "prompt_eval_count": gen.prompt_tokens,
+                                "prompt_eval_duration": int(gen.prompt_tokens / max(gen.prefill_tok_per_sec, 0.1) * 1e9) if gen.prefill_tok_per_sec > 0 else 0,
+                                "eval_count": gen.completion_tokens,
+                                "eval_duration": int(gen.completion_tokens / max(gen.decode_tok_per_sec, 0.1) * 1e9) if gen.decode_tok_per_sec > 0 else total_ns,
+                            }
+                            yield json.dumps(end, ensure_ascii=False) + "\n"
+                        elif ev["type"] == "error":
+                            yield json.dumps({"error": ev["error"]}, ensure_ascii=False) + "\n"
+                finally:
+                    cancel.set()
+                    watcher.cancel()
 
             return StreamingResponse(_ndjson(), media_type="application/x-ndjson")
 
         t0 = time.perf_counter_ns()
-        gen = await llm.generate_async(
-            msgs,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            seed=seed,
-            json_mode=json_mode,
-        )
+        try:
+            gen = await llm.generate_async(
+                msgs,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                repeat_penalty=repeat_penalty,
+                seed=seed,
+                json_mode=json_mode,
+                stop_sequences=stop_seqs,
+            )
+        except AsmiePoolTimeoutError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         total_ns = max(1, time.perf_counter_ns() - t0)
         return JSONResponse(
             {
@@ -531,61 +577,132 @@ def build_ollama_router() -> APIRouter:
         if sum(len(m["content"]) for m in msgs) > _MAX_PROMPT_CHARS:
             raise HTTPException(status_code=400, detail=f"messages exceed maximum length of {_MAX_PROMPT_CHARS} characters.")
 
-        max_tokens, temperature, top_p, top_k, seed = _extract_options(body.options)
+        max_tokens, temperature, top_p, top_k, seed, repeat_penalty, stop_seqs = _extract_options(body.options)
         json_mode = body.format == "json" or isinstance(body.format, dict)
+
+        if body.tools:
+            t0 = time.perf_counter_ns()
+            loop = asyncio.get_running_loop()
+            try:
+                tc_res = await loop.run_in_executor(
+                    None,
+                    lambda: llm.generate_tool_call_sync(
+                        msgs,
+                        body.tools or [],
+                        tool_choice="auto",
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        top_p=top_p,
+                        top_k=top_k,
+                        repeat_penalty=repeat_penalty,
+                        seed=seed,
+                    ),
+                )
+            except AsmiePoolTimeoutError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+            gen_tc: GenerationResult = tc_res["gen"]
+            total_ns = max(1, time.perf_counter_ns() - t0)
+            if tc_res["kind"] == "tool_calls" and tc_res["tool_calls"]:
+                msg_obj: Dict[str, Any] = {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"function": {"name": tc["name"], "arguments": tc.get("arguments") or {}}}
+                        for tc in tc_res["tool_calls"]
+                    ],
+                }
+            else:
+                msg_obj = {"role": "assistant", "content": tc_res.get("content") or gen_tc.text}
+
+            payload = {
+                "model": body.model,
+                "created_at": _now_iso(),
+                "message": msg_obj,
+                "done": True,
+                "done_reason": _done_reason(gen_tc.finish_reason),
+                "total_duration": total_ns,
+                "load_duration": 0,
+                "prompt_eval_count": gen_tc.prompt_tokens,
+                "prompt_eval_duration": int(gen_tc.prompt_tokens / max(gen_tc.prefill_tok_per_sec, 0.1) * 1e9) if gen_tc.prefill_tok_per_sec > 0 else 0,
+                "eval_count": gen_tc.completion_tokens,
+                "eval_duration": int(gen_tc.completion_tokens / max(gen_tc.decode_tok_per_sec, 0.1) * 1e9) if gen_tc.decode_tok_per_sec > 0 else total_ns,
+            }
+            if body.stream:
+                async def _ndjson_tc() -> AsyncIterator[str]:
+                    yield json.dumps(payload, ensure_ascii=False) + "\n"
+
+                return StreamingResponse(_ndjson_tc(), media_type="application/x-ndjson")
+            return JSONResponse(payload)
 
         if body.stream:
             async def _ndjson() -> AsyncIterator[str]:
+                cancel = threading.Event()
+                watcher = asyncio.create_task(_watch_disconnect(request, cancel))
                 t0 = time.perf_counter_ns()
-                async for ev in llm.generate_stream(
-                    msgs,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    top_p=top_p,
-                    top_k=top_k,
-                    seed=seed,
-                    json_mode=json_mode,
-                ):
-                    if ev["type"] == "token":
-                        chunk = {
-                            "model": body.model,
-                            "created_at": _now_iso(),
-                            "message": {"role": "assistant", "content": ev["text"]},
-                            "done": False,
-                        }
-                        yield json.dumps(chunk, ensure_ascii=False) + "\n"
-                    elif ev["type"] == "done":
-                        gen: GenerationResult = ev["result"]
-                        total_ns = max(1, time.perf_counter_ns() - t0)
-                        end = {
-                            "model": body.model,
-                            "created_at": _now_iso(),
-                            "message": {"role": "assistant", "content": ""},
-                            "done": True,
-                            "done_reason": _done_reason(gen.finish_reason),
-                            "total_duration": total_ns,
-                            "load_duration": 0,
-                            "prompt_eval_count": gen.prompt_tokens,
-                            "prompt_eval_duration": int(gen.prompt_tokens / max(gen.prefill_tok_per_sec, 0.1) * 1e9) if gen.prefill_tok_per_sec > 0 else 0,
-                            "eval_count": gen.completion_tokens,
-                            "eval_duration": int(gen.completion_tokens / max(gen.decode_tok_per_sec, 0.1) * 1e9) if gen.decode_tok_per_sec > 0 else total_ns,
-                        }
-                        yield json.dumps(end, ensure_ascii=False) + "\n"
-                    elif ev["type"] == "error":
-                        yield json.dumps({"error": ev["error"]}, ensure_ascii=False) + "\n"
+                try:
+                    async for ev in llm.generate_stream(
+                        msgs,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        top_p=top_p,
+                        top_k=top_k,
+                        repeat_penalty=repeat_penalty,
+                        seed=seed,
+                        json_mode=json_mode,
+                        stop_sequences=stop_seqs,
+                        cancel_event=cancel,
+                    ):
+                        if cancel.is_set():
+                            break
+                        if ev["type"] == "token":
+                            chunk = {
+                                "model": body.model,
+                                "created_at": _now_iso(),
+                                "message": {"role": "assistant", "content": ev["text"]},
+                                "done": False,
+                            }
+                            yield json.dumps(chunk, ensure_ascii=False) + "\n"
+                        elif ev["type"] == "done":
+                            gen: GenerationResult = ev["result"]
+                            total_ns = max(1, time.perf_counter_ns() - t0)
+                            end = {
+                                "model": body.model,
+                                "created_at": _now_iso(),
+                                "message": {"role": "assistant", "content": ""},
+                                "done": True,
+                                "done_reason": _done_reason(gen.finish_reason),
+                                "total_duration": total_ns,
+                                "load_duration": 0,
+                                "prompt_eval_count": gen.prompt_tokens,
+                                "prompt_eval_duration": int(gen.prompt_tokens / max(gen.prefill_tok_per_sec, 0.1) * 1e9) if gen.prefill_tok_per_sec > 0 else 0,
+                                "eval_count": gen.completion_tokens,
+                                "eval_duration": int(gen.completion_tokens / max(gen.decode_tok_per_sec, 0.1) * 1e9) if gen.decode_tok_per_sec > 0 else total_ns,
+                            }
+                            yield json.dumps(end, ensure_ascii=False) + "\n"
+                        elif ev["type"] == "error":
+                            yield json.dumps({"error": ev["error"]}, ensure_ascii=False) + "\n"
+                finally:
+                    cancel.set()
+                    watcher.cancel()
 
             return StreamingResponse(_ndjson(), media_type="application/x-ndjson")
 
         t0 = time.perf_counter_ns()
-        gen = await llm.generate_async(
-            msgs,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            seed=seed,
-            json_mode=json_mode,
-        )
+        try:
+            gen = await llm.generate_async(
+                msgs,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                repeat_penalty=repeat_penalty,
+                seed=seed,
+                json_mode=json_mode,
+                stop_sequences=stop_seqs,
+            )
+        except AsmiePoolTimeoutError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         total_ns = max(1, time.perf_counter_ns() - t0)
         return JSONResponse(
             {

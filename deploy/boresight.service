@@ -1,4 +1,4 @@
-# Boresight v0.2.0: Hardened Offline systemd Service Unit
+# Boresight v0.3.0: Hardened Offline systemd Service Unit
 #
 # Installation:
 #   sudo useradd --system --home-dir /opt/boresight --shell /usr/sbin/nologin boresight
@@ -8,7 +8,7 @@
 #   sudo systemctl enable --now boresight.service
 
 [Unit]
-Description=Boresight v0.1.0 100% Local Offensive-Security Intelligence Engine (ASMIE v0.4.0)
+Description=Boresight v0.3.0 100% Local Offensive-Security Intelligence Engine (ASMIE v0.4.0)
 Documentation=https://github.com/xonoxitron/boresight
 After=local-fs.target
 

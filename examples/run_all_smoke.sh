@@ -5,11 +5,12 @@
 # Runs all fast deterministic/offline examples across `examples/01_`..`10_`,
 # including C99 (`c_arag_vector_search.c`), Go (`go_arag_reader.go`), Rust
 # (`03_rust_arag_reader`), Node 25 (`node_sqlite_and_vectors.mjs`), Python SDK
-# (`02_python_sdk/`), CLI workflows (`03_cli_workflows/`), Stdio MCP
-# (`04_mcp_clients/`), Agent Framework adapters (`06_agent_frameworks/`), 60K
-# Trainset audit (`08_trainset_and_lora/`), ONNX INT8 embedder comparison
-# (`09_bare_metal_asmie/03_swap_onnx_embedders.py`), and Broad Compatibility
-# bridges (`10_broad_compatibility/`).
+# (`02_python_sdk/`), CLI workflows (`03_cli_workflows/`, `boresight hunt`,
+# `boresight enrich`), Stdio MCP (`04_mcp_clients/`), Agent Framework adapters
+# (`06_agent_frameworks/`), 60K Trainset audit (`08_trainset_and_lora/`), ONNX
+# INT8 embedder comparison (`09_bare_metal_asmie/03_swap_onnx_embedders.py`),
+# retrieval benchmark (`scripts/eval_retrieval.py --quick`), and Broad
+# Compatibility bridges (`10_broad_compatibility/`).
 #
 # Guarantees:
 #   - Forces `BORESIGHT_OFFLINE=1` and unsets HTTP proxy vars
@@ -21,7 +22,7 @@
 #
 # Usage:
 #   bash examples/run_all_smoke.sh                  # Fast offline suite (~60-90s)
-#   bash examples/run_all_smoke.sh --with-server    # + isolated localhost HTTP MCP/OpenAI/REST
+#   bash examples/run_all_smoke.sh --with-server    # + isolated localhost HTTP MCP/OpenAI/Ollama/Anthropic/REST
 #   bash examples/run_all_smoke.sh --with-llm       # + live ASMIE v0.4.0 Qwen2.5-Coder-3B runs
 #   bash examples/run_all_smoke.sh --all            # Offline + server + live ASMIE
 #   bash examples/run_all_smoke.sh --verbose        # Stream full command output
@@ -51,8 +52,9 @@ Usage: bash examples/run_all_smoke.sh [OPTIONS]
 
 Options:
   --with-server    Start a temporary isolated localhost server (on /tmp DB copy)
-                   and run HTTP MCP, OpenAI /v1/embeddings, Ollama /api/*,
-                   Anthropic /v1/messages & curl cheatsheet
+                   and run HTTP MCP + Resources, OpenAI /v1/embeddings, Ollama
+                   /api/*, Anthropic /v1/messages, v0.3.0 tool calling &
+                   /api/v1/{hunt,enrich}, and curl cheatsheet
   --with-llm       Run live bare-metal ASMIE v0.4.0 Qwen2.5-Coder-3B examples
                    (LoRA hot-swap, ASPX cache, JSON/ENUM FSM, ReAct, Ask/Triage)
   --all            Enable both --with-server and --with-llm
@@ -182,13 +184,21 @@ run_step "02/08_ci_security_gate.py (--fail-on kev -> rc=2)" 2 "$PY" examples/02
 
 # --- Track 03: Composable CLI & Shell Pipelines ---
 echo ""
-echo "[Track 03] CLI & Shell Automation Workflows"
+echo "[Track 03] CLI & Shell Automation Workflows (incl. v0.3.0 hunt & enrich)"
 run_step "03/bug_bounty_hunt.sh" 0 bash examples/03_cli_workflows/bug_bounty_hunt.sh \
   --program Shopify --out "$TMP_DIR/hunt_dossier.md"
 run_step "03/purple_team_brief.sh" 0 bash examples/03_cli_workflows/purple_team_brief.sh \
   --topic "SSRF cloud metadata bypass" --out "$TMP_DIR/purple_brief.md"
 run_step "03/shell_pipelines_jq.sh" 0 bash examples/03_cli_workflows/shell_pipelines_jq.sh
 run_step "03/airgapped_sync_and_pack.sh (--dry-run)" 0 bash examples/03_cli_workflows/airgapped_sync_and_pack.sh
+run_step "03/CLI boresight hunt Shopify (json dossier)" 0 "$CLI" hunt Shopify \
+  --db "$DB_PATH" --focus "webhook SSRF" --tech "apache 2.4.49" --limit 4 \
+  --format json --out "$TMP_DIR/cli_hunt.json"
+printf '%s\n' '{"template-id":"CVE-2021-41773","matched-at":"https://edge.local/cgi-bin/.%2e/etc/passwd","info":{"name":"Apache 2.4.49 Path Traversal","severity":"critical","classification":{"cve-id":["CVE-2021-41773"],"cwe-id":["CWE-22"]}}}' >"$TMP_DIR/sample_nuclei.jsonl"
+run_step "03/CLI boresight enrich (Nuclei -> md/json/sarif)" 0 "$CLI" enrich "$TMP_DIR/sample_nuclei.jsonl" \
+  --db "$DB_PATH" --md-out "$TMP_DIR/cli_enrich.md" --json-out "$TMP_DIR/cli_enrich.json" --sarif-out "$TMP_DIR/cli_enrich.sarif"
+run_step "03/CLI boresight enrich (--fail-on kev -> rc=2)" 2 "$CLI" enrich "$TMP_DIR/sample_nuclei.jsonl" \
+  --db "$DB_PATH" --fail-on kev
 
 # --- Track 04: MCP Configs & Stdio Client ---
 echo ""
@@ -234,10 +244,11 @@ run_step "08/01_inspect_and_audit_trainset.py" 0 "$PY" examples/08_trainset_and_
 run_step "08/02_prepare_training_configs.py" 0 "$PY" examples/08_trainset_and_lora/02_prepare_training_configs.py --out-dir "$TMP_DIR/train-bootstrap"
 run_step "08/03_finetune_embedder_recipe.py (--validate-data)" 0 "$PY" examples/08_trainset_and_lora/03_finetune_embedder_recipe.py --validate-data
 
-# --- Track 09: Offline ONNX Embedder Comparison ---
+# --- Track 09: Offline ONNX Embedder Comparison & Retrieval Eval ---
 echo ""
-echo "[Track 09] Bare-Metal ASMIE & Offline ONNX Embedders"
+echo "[Track 09] Bare-Metal ASMIE, Offline ONNX Embedders & Retrieval Benchmark"
 run_step "09/03_swap_onnx_embedders.py" 0 "$PY" examples/09_bare_metal_asmie/03_swap_onnx_embedders.py
+run_step "scripts/eval_retrieval.py (--quick)" 0 "$PY" scripts/eval_retrieval.py --quick --db "$DB_PATH" --json-out "$TMP_DIR/eval_quick.json"
 
 # --- Track 10: Broad Ecosystem Compatibility & Native Rust ARAG v1 ---
 echo ""
@@ -289,6 +300,7 @@ src.close()
     run_step "05/05_curl_cheatsheet.sh (--with-server)" 0 bash examples/05_openai_and_rest/05_curl_cheatsheet.sh --base-url "$BASE_URL"
     run_step "10/01_ollama_compat_client.py --fast (--with-server)" 0 "$PY" examples/10_broad_compatibility/01_ollama_compat_client.py --fast --base-url "$BASE_URL"
     run_step "10/02_anthropic_messages_client.py --fast (--with-server)" 0 "$PY" examples/10_broad_compatibility/02_anthropic_messages_client.py --fast --base-url "$BASE_URL"
+    run_step "10/07_tool_calling_and_mcp_resources.py --fast" 0 "$PY" examples/10_broad_compatibility/07_tool_calling_and_mcp_resources.py --fast --base-url "$BASE_URL"
 
     if [[ "$WITH_LLM" -eq 1 ]]; then
       run_step "05/01_openai_chat_and_rag.py (--with-server --with-llm)" 0 "$PY" examples/05_openai_and_rest/01_openai_chat_and_rag.py \

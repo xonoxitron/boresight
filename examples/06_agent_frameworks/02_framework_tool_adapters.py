@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drop-in multi-framework tool adapters exposing all 14 Boresight tools 100% locally.
+"""Drop-in multi-framework tool adapters exposing all 16 Boresight tools 100% locally.
 
 Zero optional framework dependencies required (`langchain`, `crewai`, `autogen`,
 `openai` are NOT needed to import or execute this module; if any of them ARE
@@ -8,17 +8,17 @@ framework classes!).
 
 Exports:
   1. OpenAI Function Calling / OpenAI Agents SDK:
-       - `export_openai_tools()` -> list of 14 OpenAI `{"type":"function",...}` schemas
+       - `export_openai_tools()` -> list of 16 OpenAI `{"type":"function",...}` schemas
        - `dispatch_openai_tool_call(kb, name, arguments)` -> execute tool & return text/JSON
   2. LangChain / LangGraph:
-       - `build_langchain_tools(kb)` -> 14 `StructuredTool` (or duck-typed `BoresightStructuredTool`)
+       - `build_langchain_tools(kb)` -> 16 `StructuredTool` (or duck-typed `BoresightStructuredTool`)
   3. CrewAI:
-       - `build_crewai_tools(kb)` -> 14 `BaseTool` (or duck-typed `BoresightCrewTool`)
+       - `build_crewai_tools(kb)` -> 16 `BaseTool` (or duck-typed `BoresightCrewTool`)
   4. AutoGen:
-       - `build_autogen_callables(kb)` -> 14 typed Python functions with `inspect.Signature`
+       - `build_autogen_callables(kb)` -> 16 typed Python functions with `inspect.Signature`
          and `__annotations__` matching every tool's JSON Schema
 
-Run standalone to validate all 14 schemas and run live smoke calls through every adapter:
+Run standalone to validate all 16 schemas and run live smoke calls through every adapter:
     .venv/bin/python examples/06_agent_frameworks/02_framework_tool_adapters.py
     .venv/bin/python examples/06_agent_frameworks/02_framework_tool_adapters.py --dump-openai-schema
 """
@@ -106,7 +106,7 @@ def _execute_kb_tool(
 
 
 def export_openai_tools(tools: Sequence[ToolDef] = TOOLS) -> List[Dict[str, Any]]:
-    """Return all 14 Boresight tools as OpenAI Chat Completions `tools=[...]` JSON schemas."""
+    """Return all 16 Boresight tools as OpenAI Chat Completions `tools=[...]` JSON schemas."""
     return [
         {
             "type": "function",
@@ -176,7 +176,7 @@ def build_langchain_tools(
     tools: Sequence[ToolDef] = TOOLS,
     output: str = "text",
 ) -> List[Any]:
-    """Return 14 LangChain/LangGraph tools (`langchain_core.tools.StructuredTool` if installed)."""
+    """Return 16 LangChain/LangGraph tools (`langchain_core.tools.StructuredTool` if installed)."""
     try:
         from langchain_core.tools import StructuredTool as LC_StructuredTool  # type: ignore
     except ImportError:
@@ -253,7 +253,7 @@ def build_crewai_tools(
     tools: Sequence[ToolDef] = TOOLS,
     output: str = "text",
 ) -> List[Any]:
-    """Return 14 CrewAI tools (`crewai.tools.BaseTool` subclasses if installed)."""
+    """Return 16 CrewAI tools (`crewai.tools.BaseTool` subclasses if installed)."""
     try:
         from crewai.tools import BaseTool as CrewBaseTool  # type: ignore
     except ImportError:
@@ -300,7 +300,7 @@ def build_autogen_callables(
     tools: Sequence[ToolDef] = TOOLS,
     output: str = "text",
 ) -> List[Callable[..., str]]:
-    """Build 14 typed Python functions with exact `inspect.Signature` for AutoGen `FunctionTool`."""
+    """Build 16 typed Python functions with exact `inspect.Signature` for AutoGen `FunctionTool`."""
     callables: List[Callable[..., str]] = []
     for t in tools:
         props = t.input_schema.get("properties") or {}
@@ -356,9 +356,9 @@ def build_autogen_callables(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Validate & smoke-test all 14 Boresight framework adapters")
+    parser = argparse.ArgumentParser(description="Validate & smoke-test all 16 Boresight framework adapters")
     parser.add_argument("--db", default=str(DEFAULT_DB), help="Path to boresight.db")
-    parser.add_argument("--dump-openai-schema", action="store_true", help="Print the 14 OpenAI tool schemas as JSON")
+    parser.add_argument("--dump-openai-schema", action="store_true", help="Print the 16 OpenAI tool schemas as JSON")
     args = parser.parse_args()
 
     openai_tools = export_openai_tools()
@@ -375,7 +375,7 @@ def main() -> int:
         crew_tools = build_crewai_tools(kb)
         ag_funcs = build_autogen_callables(kb)
 
-        assert len(openai_tools) == len(lc_tools) == len(crew_tools) == len(ag_funcs) == 14
+        assert len(openai_tools) == len(lc_tools) == len(crew_tools) == len(ag_funcs) == len(TOOLS) == 16
         print(f"[PASS] OpenAI Function Calling schemas: {len(openai_tools)} tools")
         print(f"[PASS] LangChain/LangGraph tools:       {len(lc_tools)} tools (class={type(lc_tools[0]).__name__})")
         print(f"[PASS] CrewAI tools:                    {len(crew_tools)} tools (class={type(crew_tools[0]).__name__})")
@@ -421,7 +421,7 @@ def main() -> int:
         for line in ag_out.splitlines()[:5]:
             print(f"  {line}")
 
-    print("\n[OK] All 14 Boresight tools validated and executed across OpenAI, LangChain, CrewAI & AutoGen adapters.")
+    print(f"\n[OK] All {len(TOOLS)} Boresight tools validated and executed across OpenAI, LangChain, CrewAI & AutoGen adapters.")
     return 0
 
 

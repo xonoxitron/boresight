@@ -2,7 +2,7 @@
   position: fixed;
   inset: 0;
   z-index: 40;
-  background: rgba(17, 17, 14, 0.86);
+  background: rgba(var(--bg-rgb), 0.84);
   backdrop-filter: blur(4px);
   display: flex;
   justify-content: center;
@@ -19,7 +19,7 @@
   border: 1px solid var(--line-hi);
   border-radius: 10px;
   overflow: hidden;
-  box-shadow: 0 32px 84px rgba(0, 0, 0, 0.65);
+  box-shadow: 0 32px 84px rgba(var(--shadow-rgb), 0.52);
 }
 
 .bar {
@@ -131,7 +131,7 @@
   font-style: normal;
   font-size: 0.65rem;
   color: var(--signal);
-  border: 1px solid rgba(255, 98, 46, 0.55);
+  border: 1px solid rgba(var(--signal-rgb), 0.55);
   border-radius: 4px;
   padding: 1px 6px;
   flex: none;
@@ -141,12 +141,12 @@
 
 .item i[data-kind="local"] {
   color: var(--local);
-  border-color: rgba(94, 201, 139, 0.5);
+  border-color: rgba(var(--local-rgb), 0.5);
 }
 
 .item i[data-kind="kev"] {
   color: var(--kev);
-  border-color: rgba(255, 59, 48, 0.55);
+  border-color: rgba(var(--kev-rgb), 0.55);
 }
 
 .item small {

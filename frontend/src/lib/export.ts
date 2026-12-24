@@ -1,0 +1,294 @@
+import { money, num } from "./format";
+import type {
+  AgentMessageRecord,
+  AgentSessionSummary,
+  CveDetail,
+  DeckSelection,
+  ReceiptRecord,
+  ReportDetail,
+  SemanticCluster,
+  SemanticNeighborNode,
+  TriageResponse,
+} from "./types";
+
+/** Copy arbitrary text to the clipboard with an offline execCommand fallback. */
+export async function copyText(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    /* fall through to legacy textarea copy */
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+/** Trigger a client-side offline file download using Blob URLs. */
+export function downloadText(filename: string, content: string, mime = "text/markdown;charset=utf-8") {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function downloadJson(filename: string, data: unknown) {
+  downloadText(filename, JSON.stringify(data, null, 2) + "\n", "application/json;charset=utf-8");
+}
+
+export function safeSlug(raw: string): string {
+  return (raw || "boresight")
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64) || "boresight";
+}
+
+export function buildReportMarkdown(report: ReportDetail): string {
+  const lines: string[] = [];
+  lines.push(`# Report #${report.id}: ${report.title}`);
+  lines.push("");
+  const meta: string[] = [];
+  if (report.program_name || report.program) meta.push(`- **Program**: ${report.program_name || report.program}`);
+  if (report.severity) meta.push(`- **Severity**: ${report.severity}`);
+  if (report.bounty) meta.push(`- **Bounty**: ${money(report.bounty)}`);
+  if (report.weakness || report.weakness_guess) meta.push(`- **Weakness**: ${report.weakness || report.weakness_guess}`);
+  if (report.cwe_id) meta.push(`- **CWE**: ${report.cwe_id}`);
+  if (report.cvss_score != null) {
+    meta.push(`- **CVSS**: ${report.cvss_score}${report.cvss_vector ? ` (${report.cvss_vector})` : ""}`);
+  }
+  if (report.substate) meta.push(`- **State**: ${report.substate}`);
+  if (report.disclosed_at) meta.push(`- **Disclosed**: ${report.disclosed_at}`);
+  if (report.reporter) meta.push(`- **Reporter**: @${report.reporter}`);
+  if (report.asset) meta.push(`- **Asset**: ${report.asset}${report.asset_type ? ` (${report.asset_type})` : ""}`);
+  if (report.defence_tags?.length) meta.push(`- **Defence Tags**: ${report.defence_tags.join(", ")}`);
+  lines.push(...meta);
+
+  if (report.summary) {
+    lines.push("", "## Summary", "", report.summary.trim());
+  }
+  if (report.body) {
+    lines.push("", "## Disclosure Write-up", "", report.body.trim());
+  }
+  if (report.requests_seen && report.requests_seen.length > 0) {
+    lines.push("", "## HTTP Requests Observed", "", "```http", ...report.requests_seen, "```");
+  }
+  lines.push("", "---", "*Exported locally from Boresight (100% offline).*");
+  return lines.join("\n") + "\n";
+}
+
+export function buildSessionMarkdown(
+  session: AgentSessionSummary | null,
+  messages: AgentMessageRecord[],
+  receipts: ReceiptRecord[],
+  chainValid: boolean,
+): string {
+  const lines: string[] = [];
+  lines.push(`# Boresight Analyst Session${session?.title ? `: ${session.title}` : ""}`);
+  lines.push("");
+  if (session) {
+    lines.push(`- **Session ID**: \`${session.id}\``);
+    lines.push(`- **Mode**: ${session.mode}`);
+    if (session.program) lines.push(`- **Program Scope**: ${session.program}`);
+    if (session.model_id) lines.push(`- **Model**: ${session.model_id}`);
+    lines.push(`- **Created**: ${session.created_at}`);
+    lines.push(`- **Receipt Chain Valid**: ${chainValid ? "YES" : "NO"} (${receipts.length} receipts)`);
+  }
+  lines.push("");
+  for (const m of messages) {
+    lines.push(`## ${m.role === "user" ? "Operator" : "Boresight Analyst"}`);
+    if (m.tok_per_sec) {
+      lines.push(`*Telemetry: ${m.tok_per_sec.toFixed(1)} tok/s${m.latency_ms ? ` · ${m.latency_ms}ms` : ""}*`);
+    }
+    lines.push("");
+    if (m.steps && m.steps.length > 0) {
+      lines.push("### Tool Trace");
+      for (const st of m.steps) {
+        lines.push(`- \`${st.tool}(${JSON.stringify(st.arguments)})\` [${st.status}${st.duration_ms != null ? ` · ${st.duration_ms}ms` : ""}]${st.receipt ? ` (HMAC \`${st.receipt.receipt_hmac.slice(0, 16)}...\`)` : ""}`);
+      }
+      lines.push("");
+    }
+    lines.push(m.content || "");
+    lines.push("");
+  }
+  if (receipts.length > 0) {
+    lines.push("## Cryptographic HMAC-SHA256 Receipt Chain", "");
+    lines.push("| Receipt ID | Tool | Duration (ms) | Receipt HMAC | Prev HMAC |");
+    lines.push("| :--- | :--- | ---: | :--- | :--- |");
+    for (const r of receipts) {
+      lines.push(
+        `| \`${r.receipt_id}\` | \`${r.tool_name}\` | ${r.duration_ms ?? 0} | \`${r.receipt_hmac}\` | \`${r.prev_receipt_hmac || "GENESIS"}\` |`,
+      );
+    }
+  }
+  lines.push("", "---", "*Exported locally from Boresight Analyst Workbench (100% offline).*");
+  return lines.join("\n") + "\n";
+}
+
+export function buildTriageDraftFallback(
+  input: { title: string; description: string; program?: string; weakness?: string; severity_claim?: string },
+  result: TriageResponse,
+): string {
+  const lines: string[] = [];
+  lines.push(`# ${input.title.trim() || "Vulnerability Report Draft"}`);
+  lines.push("");
+  lines.push(`- **Program**: ${input.program?.trim() || "Unspecified"}`);
+  lines.push(`- **Predicted Class**: ${result.predicted_class}${result.predicted_cwe ? ` (${result.predicted_cwe})` : ""}`);
+  lines.push(`- **Predicted Severity**: ${result.predicted_severity}`);
+  lines.push(`- **Duplicate Risk**: ${Math.round(result.duplicate_risk * 100)}%`);
+  lines.push(`- **Informative Risk**: ${Math.round(result.informative_risk * 100)}%`);
+  lines.push("");
+  lines.push("## Technical Summary", "", input.description.trim());
+  if (result.impact_strengthening_steps.length > 0) {
+    lines.push("", "## Impact & Proof-of-Concept Checklist", "");
+    result.impact_strengthening_steps.forEach((step, idx) => {
+      lines.push(`${idx + 1}. ${step}`);
+    });
+  }
+  if (result.nearest_neighbors.length > 0) {
+    lines.push("", "## Comparable Disclosed Precedents", "");
+    for (const n of result.nearest_neighbors.slice(0, 5)) {
+      lines.push(
+        `- **#${n.id}** (${n.program || "unknown"} · ${n.severity || "unrated"}${n.bounty ? ` · ${money(n.bounty)}` : ""}): ${n.title}`,
+      );
+    }
+  }
+  lines.push("", "---", "*Drafted locally via Boresight Pre-Report Triage (100% offline).*");
+  return lines.join("\n") + "\n";
+}
+
+export function buildRailMarkdown(opts: {
+  selection: DeckSelection;
+  reportDetail: ReportDetail | null;
+  neighbors: SemanticNeighborNode[];
+  cveDetail: CveDetail | null;
+  cluster: SemanticCluster | null;
+}): { filename: string; content: string } | null {
+  const { selection, reportDetail, neighbors, cveDetail, cluster } = opts;
+  if (!selection) return null;
+
+  if (selection.kind === "report") {
+    if (reportDetail) {
+      let md = buildReportMarkdown(reportDetail);
+      if (neighbors.length > 0) {
+        md += "\n## Semantic Vector Neighbors\n\n";
+        for (const n of neighbors.slice(0, 8)) {
+          md += `- **#${n.id}** (${(n.similarity * 100).toFixed(0)}% cosine · ${n.program || "unknown"}): ${n.title}\n`;
+        }
+      }
+      return { filename: `boresight-report-${selection.id}.md`, content: md };
+    }
+    return {
+      filename: `boresight-report-${selection.id}.md`,
+      content: `# Report #${selection.id}\n\n${selection.title || ""}\n`,
+    };
+  }
+
+  if (selection.kind === "cve") {
+    const lines: string[] = [`# ${selection.id}`];
+    if (cveDetail?.title || cveDetail?.name || selection.point?.name) {
+      lines.push("", `**${cveDetail?.title || cveDetail?.name || selection.point?.name}**`);
+    }
+    const meta: string[] = [];
+    if (cveDetail?.cvss != null || selection.point?.cvss != null) {
+      meta.push(`- **CVSS**: ${(cveDetail?.cvss ?? selection.point?.cvss)?.toFixed(1)}`);
+    }
+    const epss = cveDetail?.epss ?? selection.point?.epss;
+    if (epss != null) meta.push(`- **EPSS**: ${(epss * 100).toFixed(2)}%`);
+    if (cveDetail?.kev || selection.point?.kev) meta.push(`- **CISA KEV**: Exploited in the wild`);
+    if (cveDetail?.vendor || cveDetail?.product || selection.point?.product) {
+      meta.push(`- **Product**: ${cveDetail?.vendor || cveDetail?.product || selection.point?.product}`);
+    }
+    if (cveDetail?.cwe) meta.push(`- **CWE**: ${cveDetail.cwe}`);
+    if (meta.length) lines.push("", ...meta);
+    if (cveDetail?.description) lines.push("", "## Description", "", cveDetail.description);
+    if (cveDetail?.remediation) lines.push("", "## Remediation", "", cveDetail.remediation);
+    if (cveDetail?.template_path) {
+      lines.push("", "## Local Nuclei Template", "", "```bash", `nuclei -t ${cveDetail.template_path} -u https://target.example`, "```");
+    }
+    return { filename: `boresight-${safeSlug(selection.id)}.md`, content: lines.join("\n") + "\n" };
+  }
+
+  if (selection.kind === "class") {
+    const lines = [
+      `# Vulnerability Class: ${selection.name || selection.id} (${selection.id})`,
+      "",
+    ];
+    if (cluster) {
+      lines.push(`- **Disclosed Reports**: ${num(cluster.count)}`);
+      if (cluster.bounty) lines.push(`- **Disclosed Bounties**: ${money(cluster.bounty)}`);
+      if (cluster.top_cwe) lines.push(`- **Primary CWE**: ${cluster.top_cwe}`);
+      if (cluster.lateral_links.attack.length > 0) {
+        lines.push("", "## MITRE ATT&CK");
+        cluster.lateral_links.attack.forEach((l) => lines.push(`- ${l.title} (${l.source})`));
+      }
+      if (cluster.lateral_links.owasp.length > 0) {
+        lines.push("", "## OWASP Defense & Testing");
+        cluster.lateral_links.owasp.forEach((l) => lines.push(`- ${l.title} (${l.source})`));
+      }
+      if (cluster.lateral_links.sigma.length > 0) {
+        lines.push("", "## SigmaHQ Detection Rules");
+        cluster.lateral_links.sigma.forEach((l) => lines.push(`- ${l.title} (${l.source})`));
+      }
+    }
+    return { filename: `boresight-class-${safeSlug(selection.id)}.md`, content: lines.join("\n") + "\n" };
+  }
+
+  if (selection.kind === "program") {
+    const row = selection.row;
+    const lines = [`# Program Dossier: ${selection.name}`, ""];
+    if (row) {
+      lines.push(`- **Disclosed Reports**: ${num(row.reports)} (${num(row.full_writeups)} full write-ups)`);
+      if (row.total_bounty) lines.push(`- **Total Bounties**: ${money(row.total_bounty)}`);
+      if (row.median_bounty) lines.push(`- **Median Bounty**: ${money(row.median_bounty)}`);
+      if (row.max_bounty) lines.push(`- **Max Bounty**: ${money(row.max_bounty)}`);
+      lines.push(`- **Valid Rate**: ${Math.round(row.valid_rate * 100)}%`);
+      lines.push(`- **Primary Class**: ${row.top_class}`);
+      if (row.subdomains) lines.push(`- **Indexed Chaos Subdomains**: ${num(row.subdomains)}`);
+    }
+    return { filename: `boresight-program-${safeSlug(selection.name)}.md`, content: lines.join("\n") + "\n" };
+  }
+
+  if (selection.kind === "weakness") {
+    return {
+      filename: `boresight-weakness-${safeSlug(selection.name)}.md`,
+      content: `# Weakness: ${selection.name}\n\n- **Class**: ${selection.classId}\n${selection.count != null ? `- **Reports**: ${num(selection.count)}\n` : ""}${selection.bounty ? `- **Bounties**: ${money(selection.bounty)}\n` : ""}`,
+    };
+  }
+
+  if (selection.kind === "chain_edge") {
+    return {
+      filename: `boresight-chain-${safeSlug(selection.source)}-${safeSlug(selection.target)}.md`,
+      content: `# Attack Chain Co-Occurrence: ${selection.source} -> ${selection.target}\n\n- **Linked Reports**: ${num(selection.count)}\n`,
+    };
+  }
+
+  if (selection.kind === "lateral") {
+    return {
+      filename: `boresight-reference-${safeSlug(selection.title)}.md`,
+      content: `# ${selection.title}\n\n- **Source**: ${selection.source}\n${selection.topic ? `- **Topic**: ${selection.topic}\n` : ""}${selection.classId ? `- **Class**: ${selection.classId}\n` : ""}`,
+    };
+  }
+
+  return null;
+}

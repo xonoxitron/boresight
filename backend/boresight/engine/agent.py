@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import json
 import re
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -18,7 +19,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Sequence
 from ..core.db import Database
 from ..core.taxonomy import CLASSES, class_of, guess_weakness
 from ..core.tools import ToolError, ToolRuntime
-from .asmie_runtime import AsmieRuntime, GenerationResult, neutralize_chatml_tokens
+from .asmie_runtime import AsmiePoolTimeoutError, AsmieRuntime, GenerationResult, neutralize_chatml_tokens
 from .receipts import record_receipt, verify_session_chain
 
 _CITATION_REPORT_RE = re.compile(r"#(\d{4,8})\b")
@@ -166,6 +167,7 @@ async def run_ask_stream(
     limit: int = 6,
     max_tokens: int = 512,
     temperature: float = 0.15,
+    cancel_event: Optional[threading.Event] = None,
 ) -> AsyncIterator[Dict[str, Any]]:
     t0 = time.perf_counter()
     search_args = {
@@ -217,11 +219,18 @@ async def run_ask_stream(
         {"role": "user", "content": user_msg},
     ]
 
-    async for ev in llm.generate_stream(messages, max_tokens=max_tokens, temperature=temperature):
+    async for ev in llm.generate_stream(
+        messages,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        cancel_event=cancel_event,
+    ):
+        if cancel_event is not None and cancel_event.is_set():
+            return
         if ev["type"] == "token":
             yield {"event": "token", "data": {"text": ev["text"]}}
         elif ev["type"] == "error":
-            yield {"event": "error", "data": {"error": ev["error"]}}
+            yield {"event": "error", "data": {"error": ev["error"], "code": ev.get("code")}}
             return
         elif ev["type"] == "done":
             gen: GenerationResult = ev["result"]
@@ -259,6 +268,8 @@ async def run_ask_sync_payload(
         elif ev["event"] == "done":
             done_data = ev["data"]
         elif ev["event"] == "error":
+            if ev["data"].get("code") == "pool_timeout":
+                raise AsmiePoolTimeoutError(ev["data"]["error"])
             raise RuntimeError(ev["data"]["error"])
     return {**done_data, "context": context_data}
 
@@ -352,6 +363,7 @@ async def run_agent_stream(
     max_steps: int = 3,
     max_tokens: int = 640,
     temperature: float = 0.15,
+    cancel_event: Optional[threading.Event] = None,
 ) -> AsyncIterator[Dict[str, Any]]:
     """Multi-step ReAct agent: ASMIE `json_mode=True` step planner + hash-chained receipts + SSE streaming."""
     steps_cap = min(max(int(max_steps or 3), 1), 6)
@@ -392,6 +404,8 @@ async def run_agent_stream(
     safe_program = neutralize_chatml_tokens(program) if program else None
 
     for step in range(steps_cap):
+        if cancel_event is not None and cancel_event.is_set():
+            return
         yield {"event": "status", "data": {"phase": "planning", "step": step + 1, "max_steps": steps_cap}}
         obs_summary = "\n\n".join(
             f"Step {i + 1} `{o['tool']}`({json.dumps(o['arguments'])}) ->\n"
@@ -410,12 +424,23 @@ async def run_agent_stream(
         try:
             plan_obj, plan_gen = await loop.run_in_executor(
                 None,
-                lambda: llm.generate_json_sync(planner_msgs, max_tokens=192, temperature=0.0, use_prefix_cache=True),
+                lambda: llm.generate_json_sync(
+                    planner_msgs,
+                    max_tokens=192,
+                    temperature=0.0,
+                    use_prefix_cache=True,
+                    cancel_event=cancel_event,
+                ),
             )
             total_in += plan_gen.prompt_tokens
             total_out += plan_gen.completion_tokens
+        except AsmiePoolTimeoutError as exc:
+            yield {"event": "error", "data": {"error": str(exc), "code": "pool_timeout"}}
+            return
         except Exception as exc:
             yield {"event": "error", "data": {"error": f"ASMIE planner failed: {exc}"}}
+            return
+        if cancel_event is not None and cancel_event.is_set():
             return
 
         action = (plan_obj or {}).get("action", "final_answer")
@@ -538,14 +563,21 @@ async def run_agent_stream(
     ]
 
     final_gen: Optional[GenerationResult] = None
-    async for ev in llm.generate_stream(synth_msgs, max_tokens=max_tokens, temperature=temperature):
+    async for ev in llm.generate_stream(
+        synth_msgs,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        cancel_event=cancel_event,
+    ):
+        if cancel_event is not None and cancel_event.is_set():
+            return
         if ev["type"] == "token":
             yield {"event": "token", "data": {"text": ev["text"]}}
         elif ev["type"] == "error":
             if not rt.db.readonly:
                 with rt.db.write_tx() as conn:
                     conn.execute("UPDATE agent_sessions SET status='error', updated_at=? WHERE id=?", (_now_iso(), sid))
-            yield {"event": "error", "data": {"error": ev["error"]}}
+            yield {"event": "error", "data": {"error": ev["error"], "code": ev.get("code")}}
             return
         elif ev["type"] == "done":
             final_gen = ev["result"]
@@ -610,6 +642,81 @@ async def run_agent_stream(
 # ---------------------------------------------------------------------------
 
 
+def build_finding_draft_md(
+    *,
+    title: str,
+    description: str,
+    program: Optional[str],
+    verdict: Dict[str, Any],
+    neighbors: Sequence[Dict[str, Any]],
+    owasp_fixes: Sequence[Dict[str, Any]],
+    prog_profile: Optional[Dict[str, Any]],
+) -> str:
+    """Build a submission-ready Markdown vulnerability disclosure draft grounded in local KB evidence."""
+    b = verdict["estimated_bounty_usd"]
+    cwe = verdict.get("predicted_cwe") or "CWE-TBD"
+    sev = str(verdict.get("predicted_severity") or "medium").upper()
+    prog_lbl = program or (prog_profile["program"] if prog_profile else "Target Program")
+    lines = [
+        f"# {title.strip()}",
+        "",
+        "| Field | Value |",
+        "| :--- | :--- |",
+        f"| **Program** | {prog_lbl} |",
+        f"| **Vulnerability Class** | {verdict.get('predicted_class_name') or verdict.get('predicted_class')} (`{verdict.get('predicted_class')}`) |",
+        f"| **Weakness (CWE)** | `{cwe}` |",
+        f"| **Proposed Severity** | **{sev}** |",
+        f"| **Estimated Bounty Range** | ${b['min']:,} - ${b['max']:,} (median ${b['median']:,}) |",
+        f"| **Pre-Flight Signal** | Duplicate Risk {verdict['duplicate_risk']}% / Informative Risk {verdict['informative_risk']}% |",
+        "",
+        "## Summary",
+        verdict.get("verdict_summary") or f"Security vulnerability affecting {prog_lbl}.",
+        "",
+        "## Technical Details & Steps to Reproduce",
+        description.strip() if description and description.strip() else (
+            "1. Identify the affected endpoint or parameter.\n"
+            "2. Send the proof-of-concept request demonstrating the security boundary bypass.\n"
+            "3. Observe the unauthorized response or state change."
+        ),
+        "",
+        "## Security Impact",
+        f"An attacker can exploit this {verdict.get('predicted_class_name') or 'vulnerability'} (`{cwe}`) "
+        f"on **{prog_lbl}** with **{sev}** impact.",
+        "",
+        "## Impact-Strengthening Checklist (Before Submitting)",
+    ]
+    for step in verdict.get("impact_strengthening_steps") or []:
+        lines.append(f"- [ ] {step}")
+
+    if owasp_fixes:
+        lines.append("\n## Recommended Remediation (OWASP CheatSheets)")
+        for fix in owasp_fixes[:3]:
+            snip = (fix.get("snippet") or "").replace("\n", " ").strip()[:240]
+            lines.append(f"- **{fix.get('title') or fix.get('topic')}**: {snip}")
+    else:
+        lines.append(
+            "\n## Recommended Remediation\n"
+            "- Enforce server-side authorization and strict allowlist validation on all untrusted inputs.\n"
+            "- Add automated regression tests covering the exact exploit vector."
+        )
+
+    if neighbors:
+        lines.append("\n## Grounded Precedents (Local Corpus)")
+        for n in neighbors[:4]:
+            b_str = f", ${int(n['bounty_usd']):,}" if n.get("bounty_usd") else ""
+            lines.append(
+                f"- **#{n['id']}** {n['title']} ({n.get('program') or 'unknown'}, {n.get('severity') or 'n/a'}{b_str})"
+            )
+
+    if prog_profile and prog_profile.get("often_rejected"):
+        rej = ", ".join(
+            f"{x['vuln_class']} ({x['informative_or_na']}/{x['of']})" for x in prog_profile["often_rejected"][:3]
+        )
+        lines.append(f"\n> **Program Rejection Watch**: {prog_profile['program']} frequently closes {rej} as Informative/N/A; emphasize concrete impact.")
+
+    return "\n".join(lines).strip() + "\n"
+
+
 async def run_triage(
     rt: ToolRuntime,
     llm: AsmieRuntime,
@@ -619,6 +726,7 @@ async def run_triage(
     program: Optional[str] = None,
     weakness: Optional[str] = None,
     severity_claim: Optional[str] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     query_text = f"{title} {description[:500]}".strip()
@@ -690,7 +798,13 @@ async def run_triage(
     loop = asyncio.get_running_loop()
     parsed, gen = await loop.run_in_executor(
         None,
-        lambda: llm.generate_json_sync(messages, max_tokens=220, temperature=0.0, use_prefix_cache=True),
+        lambda: llm.generate_json_sync(
+            messages,
+            max_tokens=220,
+            temperature=0.0,
+            use_prefix_cache=True,
+            cancel_event=cancel_event,
+        ),
     )
     parsed = parsed or {}
 
@@ -735,6 +849,29 @@ async def run_triage(
         "impact_strengthening_steps": steps,
     }
 
+    owasp_fixes: List[Dict[str, Any]] = []
+    try:
+        owasp_res = rt.search_engine.hybrid_search(
+            f"{verdict['predicted_class_name']} {verdict['predicted_cwe']} {title[:120]}".strip(),
+            scope="techniques",
+            source="OWASP-CheatSheets",
+            mode="hybrid",
+            limit=3,
+        )
+        owasp_fixes = owasp_res.get("results", [])
+    except Exception:
+        owasp_fixes = []
+
+    finding_draft_md = build_finding_draft_md(
+        title=title,
+        description=description,
+        program=program,
+        verdict=verdict,
+        neighbors=neighbors,
+        owasp_fixes=owasp_fixes,
+        prog_profile=prog_profile,
+    )
+
     dur_ms = int((time.perf_counter() - t0) * 1000)
     receipt = record_receipt(
         rt.db,
@@ -748,6 +885,7 @@ async def run_triage(
 
     return {
         **verdict,
+        "finding_draft_md": finding_draft_md,
         "nearest_neighbors": neighbors,
         "rejected_precedents": rejected_precedents[:6],
         "program_profile": prog_profile,
@@ -783,15 +921,61 @@ def prepare_openai_messages(
         if role not in ("system", "user", "assistant", "tool"):
             role = "user"
         content = m.get("content", "")
+        parts: List[str] = []
         if isinstance(content, list):
-            parts: List[str] = []
             for part in content:
                 if isinstance(part, str):
                     parts.append(part)
-                elif isinstance(part, dict) and part.get("type") == "text":
-                    parts.append(str(part.get("text", "")))
-            content = "\n".join(parts)
-        msgs.append({"role": role, "content": neutralize_chatml_tokens(str(content))})
+                elif isinstance(part, dict):
+                    ptype = part.get("type")
+                    if ptype == "text":
+                        parts.append(str(part.get("text", "")))
+                    elif ptype == "tool_use":
+                        tname = neutralize_chatml_tokens(str(part.get("name", "tool")))
+                        tinput = json.dumps(part.get("input", {}), ensure_ascii=False)
+                        parts.append(f"[tool_call:{tname} id={part.get('id', '')}] {tinput}")
+                    elif ptype == "tool_result":
+                        tr_content = part.get("content", "")
+                        if isinstance(tr_content, list):
+                            tr_content = "\n".join(
+                                str(b.get("text", "")) if isinstance(b, dict) else str(b)
+                                for b in tr_content
+                            )
+                        parts.append(
+                            f"[tool_result tool_use_id={part.get('tool_use_id', '')}]\n"
+                            + fence_untrusted(str(tr_content)[:3000], source="tool_result")
+                        )
+            content_str = "\n".join(p for p in parts if p)
+        elif content is None:
+            content_str = ""
+        else:
+            content_str = str(content)
+
+        # Preserve OpenAI / Ollama assistant `tool_calls` and `role="tool"` turns
+        tcalls = m.get("tool_calls")
+        if role == "assistant" and isinstance(tcalls, list) and tcalls:
+            tc_lines: List[str] = []
+            for tc in tcalls:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                fn_name = neutralize_chatml_tokens(str(fn.get("name") or tc.get("name") or "tool"))
+                fn_args = fn.get("arguments")
+                if not isinstance(fn_args, str):
+                    fn_args = json.dumps(fn_args if fn_args is not None else {}, ensure_ascii=False)
+                tc_lines.append(f"[tool_call:{fn_name} id={tc.get('id', '')}] {fn_args}")
+            if tc_lines:
+                content_str = (content_str + "\n" if content_str else "") + "\n".join(tc_lines)
+
+        if role == "tool":
+            tc_id = neutralize_chatml_tokens(str(m.get("tool_call_id") or m.get("name") or ""))
+            content_str = (
+                f"[tool_result id={tc_id}]\n"
+                + fence_untrusted(content_str[:3000], source="tool_result")
+            )
+            role = "user"
+
+        msgs.append({"role": role, "content": neutralize_chatml_tokens(content_str)})
 
     if (model or "").lower().startswith("boresight") and msgs:
         last_user_idx = next((i for i in range(len(msgs) - 1, -1, -1) if msgs[i]["role"] == "user"), None)

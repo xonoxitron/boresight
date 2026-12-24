@@ -98,11 +98,16 @@ def _parse_float(val: Optional[str], default: float) -> float:
         return default
 
 
-# Verified SHA-256 checksums for provisioned models (used by `boresight doctor`).
+# Verified SHA-256 checksums for provisioned models (used by `boresight doctor` and `boresight models`).
 KNOWN_MODEL_SHA256: Dict[str, str] = {
     "qwen2.5-coder-3b-instruct-q4_0.gguf": "282085f05511706c7b59b32ccabfc452f214771076298c29183e595c576417e0",
+    "qwen2.5-coder-3b-instruct.tokenizer.json": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539",
     "all-MiniLM-L6-v2/model_int8.onnx": "afdb6f1a0e45b715d0bb9b11772f032c399babd23bfc31fed1c170afc848bdb1",
+    "all-MiniLM-L6-v2/tokenizer.json": "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0",
+    "all-MiniLM-L6-v2/config.json": "7135149f7cffa1a573466c6e4d8423ed73b62fd2332c575bf738a0d033f70df7",
     "bge-small-en-v1.5/model_int8.onnx": "bf64d05457cb391fa88d045faf5927a15ea36d96228ddf23ea970087afdc1197",
+    "bge-small-en-v1.5/tokenizer.json": "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66",
+    "bge-small-en-v1.5/config.json": "fa73f90bf92c8cace1fbcb709626306f2bdbc9ea3e5b5f94b440df9b6aa56350",
 }
 
 EMBEDDER_PRESETS: Dict[str, Dict[str, object]] = {
@@ -154,6 +159,8 @@ class BoresightSettings:
     host: str
     port: int
     api_token: Optional[str]
+    readonly: bool = False
+    asmie_pool_timeout_s: float = 120.0
     allowed_origins: List[str] = field(default_factory=list)
     public_url: Optional[str] = None
     rrf_k: int = 60
@@ -288,6 +295,10 @@ class BoresightSettings:
             host=(os.environ.get("BORESIGHT_HOST") or "127.0.0.1").strip(),
             port=_parse_int(os.environ.get("BORESIGHT_PORT"), 8787),
             api_token=(os.environ.get("BORESIGHT_API_TOKEN") or "").strip() or None,
+            readonly=_parse_bool(os.environ.get("BORESIGHT_READONLY"), False),
+            asmie_pool_timeout_s=max(
+                1.0, _parse_float(os.environ.get("BORESIGHT_POOL_TIMEOUT"), 120.0)
+            ),
             allowed_origins=allowed_origins,
             public_url=(os.environ.get("BORESIGHT_PUBLIC_URL") or "").strip() or None,
             rrf_k=max(1, _parse_int(os.environ.get("BORESIGHT_RRF_K"), 60)),

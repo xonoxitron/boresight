@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import Sheet from "@/components/Sheet";
+import { SkeletonRows } from "@/components/Skeleton";
 import { getBypasses } from "@/lib/api";
 import { num } from "@/lib/format";
 import type { BypassesIndex } from "@/lib/types";
@@ -42,7 +43,7 @@ export default function BypassesPage() {
       </p>
 
       <div className={p.acts}>
-        <Link to="/?view=chains" className={p.primary}>
+        <Link to="/?lens=chains" className={p.primary}>
           Inspect Fix-Regression Chains on Atlas
         </Link>
         <Link
@@ -54,7 +55,7 @@ export default function BypassesPage() {
       </div>
 
       {loading ? (
-        <p style={{ color: "var(--dim)" }}>Loading bypass library…</p>
+        <SkeletonRows rows={6} />
       ) : !data || data.defences.length === 0 ? (
         <div className={p.emptyState}>
           <b>No defense tags indexed yet.</b> Run the corpus indexer after syncing HackerOne write-ups.

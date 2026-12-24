@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import type { RefObject } from "react";
 import { num } from "@/lib/format";
+import { useTheme } from "@/lib/ThemeContext";
 import type { ChainsResponse, DeckSelection, Graph, SemanticCluster } from "@/lib/types";
 import type { ZoomHandle } from "./SemanticMapLens";
-import { clamp, classColor, compactMoney, hexToRgba } from "./palette";
+import { clamp, classColor, compactMoney, getOpticalCanvasColors, hexToRgba } from "./palette";
 import s from "./deck.module.css";
 
 type SimNode = {
@@ -166,6 +167,8 @@ export default function AttackChainsLens({
   onZoomChange: (pct: number) => void;
   onSelect: (sel: DeckSelection) => void;
 }) {
+  const { theme } = useTheme();
+  const pal = useMemo(() => getOpticalCanvasColors(theme), [theme]);
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [size, setSize] = useState({ w: 1000, h: 680 });
@@ -296,7 +299,7 @@ export default function AttackChainsLens({
     // 1. Ambient Optical Calibration Rings
     const [ox, oy] = worldToScreen(0, 0, cam, w, h);
     ctx.save();
-    ctx.strokeStyle = "rgba(50, 47, 37, 0.45)";
+    ctx.strokeStyle = pal.gridLine;
     ctx.lineWidth = 1;
     for (const rad of [150, 245, 315]) {
       ctx.beginPath();
@@ -361,15 +364,15 @@ export default function AttackChainsLens({
 
       ctx.beginPath();
       if (isDirectEdge) {
-        ctx.strokeStyle = "#FF622E";
+        ctx.strokeStyle = pal.signal;
         ctx.lineWidth = Math.max(2.6, width + 1.2);
       } else if (isConnected) {
-        ctx.strokeStyle = hexToRgba("#FF622E", clamp(0.42 + norm * 0.52, 0.42, 0.94));
+        ctx.strokeStyle = hexToRgba(pal.signal, clamp(0.45 + norm * 0.5, 0.45, 0.94));
         ctx.lineWidth = Math.max(1.5, width);
       } else {
         ctx.strokeStyle = egoActive
-          ? "rgba(145, 138, 119, 0.08)"
-          : hexToRgba("#D4B07A", clamp(0.14 + norm * 0.42, 0.14, 0.56));
+          ? pal.edgeDim
+          : hexToRgba(pal.edgeNeutral, clamp(0.18 + norm * 0.44, 0.18, 0.62));
         ctx.lineWidth = width;
       }
       ctx.moveTo(x0, y0);
@@ -383,14 +386,14 @@ export default function AttackChainsLens({
         const txt = String(e.count);
         ctx.font = '600 9.5px "Recursive", ui-monospace, monospace';
         const tw = ctx.measureText(txt).width + 8;
-        ctx.fillStyle = isDirectEdge ? "#FF622E" : "rgba(17, 17, 14, 0.9)";
-        ctx.strokeStyle = isDirectEdge ? "#EFE6D0" : "rgba(255, 98, 46, 0.55)";
+        ctx.fillStyle = isDirectEdge ? pal.signal : pal.badgeBg;
+        ctx.strokeStyle = isDirectEdge ? pal.ink : hexToRgba(pal.signal, 0.6);
         ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.roundRect(bx - tw * 0.5, by - 8, tw, 16, 3);
         ctx.fill();
         ctx.stroke();
-        ctx.fillStyle = isDirectEdge ? "#11110E" : "#EFE6D0";
+        ctx.fillStyle = isDirectEdge ? pal.bg : pal.ink;
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         ctx.fillText(txt, bx, by + 0.5);
@@ -414,7 +417,7 @@ export default function AttackChainsLens({
 
       ctx.save();
       ctx.setLineDash([4, 4]);
-      ctx.strokeStyle = isConnected ? "rgba(94, 201, 139, 0.85)" : "rgba(94, 201, 139, 0.09)";
+      ctx.strokeStyle = isConnected ? hexToRgba(pal.local, 0.88) : hexToRgba(pal.local, 0.12);
       ctx.lineWidth = isConnected ? clamp(1.3 + bArc.count * 0.25, 1.3, 3.2) : 1;
 
       if (a.id === b.id) {
@@ -447,7 +450,7 @@ export default function AttackChainsLens({
     for (const nd of nodes) {
       const [nx, ny] = worldToScreen(nd.x, nd.y, cam, w, h);
       const nr = clamp(nd.r * s0, 14, 42);
-      const col = classColor(nd.id);
+      const col = classColor(nd.id, theme);
       const isPrimary = nd.id === activeNodeId;
       const inEgo = !egoActive || egoNeighbors.has(nd.id);
 
@@ -457,15 +460,15 @@ export default function AttackChainsLens({
       // Outer halo on active node
       if (isPrimary) {
         ctx.beginPath();
-        ctx.fillStyle = hexToRgba("#FF622E", 0.18);
+        ctx.fillStyle = hexToRgba(pal.signal, 0.18);
         ctx.arc(nx, ny, nr + 9, 0, Math.PI * 2);
         ctx.fill();
       }
 
-      // Machined dark instrument disc
+      // Machined instrument disc
       ctx.beginPath();
-      ctx.fillStyle = "#171612";
-      ctx.strokeStyle = isPrimary ? "#FF622E" : col;
+      ctx.fillStyle = pal.panel;
+      ctx.strokeStyle = isPrimary ? pal.signal : col;
       ctx.lineWidth = isPrimary ? 2.4 : 1.7;
       ctx.arc(nx, ny, nr, 0, Math.PI * 2);
       ctx.fill();
@@ -479,20 +482,20 @@ export default function AttackChainsLens({
       ctx.stroke();
 
       // Node short code + compact count
-      ctx.fillStyle = "#EFE6D0";
+      ctx.fillStyle = pal.ink;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.font = `700 ${clamp(Math.round(nr * 0.44), 9, 13)}px "Recursive", ui-monospace, monospace`;
       ctx.fillText(nd.id, nx, ny - (nr >= 20 ? 4 : 0));
 
       if (nr >= 20) {
-        ctx.fillStyle = "#918A77";
+        ctx.fillStyle = pal.dim;
         ctx.font = '500 9px "Recursive", ui-monospace, monospace';
         ctx.fillText(nd.count >= 1000 ? `${(nd.count / 1000).toFixed(1)}k` : String(nd.count), nx, ny + 8);
       }
       ctx.restore();
     }
-  }, [size, visibleEdges, bypassArcs, hoverNode, hoverEdge, selection, baseScale, worldToScreen]);
+  }, [size, visibleEdges, bypassArcs, hoverNode, hoverEdge, selection, baseScale, worldToScreen, theme, pal]);
 
   drawRef.current = draw;
   useEffect(() => {

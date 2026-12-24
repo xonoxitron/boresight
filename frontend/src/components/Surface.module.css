@@ -39,7 +39,7 @@
 
 .link {
   fill: none;
-  stroke: #6b6452;
+  stroke: var(--line-hi);
   stroke-width: 1;
   stroke-dasharray: 1;
   stroke-dashoffset: 1;
@@ -251,7 +251,7 @@
 
 .hosts li {
   padding: 5px 0;
-  border-bottom: 1px solid #262319;
+  border-bottom: 1px solid var(--line-subtle);
   font-size: 0.8125rem !important;
   line-height: 1.35 !important;
   font-variation-settings: "MONO" 1;
@@ -276,7 +276,8 @@
   margin-top: 16px;
 }
 
-.surface .get a {
+.surface .get a,
+.surface .get button {
   display: inline-flex;
   align-items: center;
   min-height: 34px;
@@ -289,17 +290,19 @@
   text-decoration: none;
 }
 
-.surface .get a:first-child {
+.surface .get a:first-of-type {
   background: var(--ink);
   border-color: var(--ink);
   color: var(--bg);
 }
 
-.surface .get a:hover {
+.surface .get a:hover,
+.surface .get button:hover {
   background: var(--line);
+  border-color: var(--line-hi);
 }
 
-.surface .get a:first-child:hover {
+.surface .get a:first-of-type:hover {
   background: var(--signal);
   border-color: var(--signal);
   color: var(--bg);

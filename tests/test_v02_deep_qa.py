@@ -337,10 +337,12 @@ def test_program_matrix_and_cve_matrix_sorting_fields_and_bounds(
 
 
 def test_ollama_catalog_show_embed_and_path_traversal_rejection(api_client: TestClient) -> None:
+    from boresight import __version__
+
     # GET /api/version
     rv = api_client.get("/api/version")
     assert rv.status_code == 200
-    assert rv.json()["version"] == "0.2.0"
+    assert rv.json()["version"] == __version__ == "0.3.0"
 
     # GET /api/tags (4 models)
     rt = api_client.get("/api/tags")

@@ -30,8 +30,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends shellcheck
 
-      - name: Run repository quality, zero-em-dash, asset, JSON, link & secret gate
-        run: python3 scripts/check_repo.py
+      - name: Run repository quality, zero-em-dash, version-parity, asset, JSON, link & secret gate
+        run: python3 scripts/check_repo.py --strict-security
 
       - name: Validate bash syntax across scripts and examples
         run: |
@@ -41,7 +41,7 @@ jobs:
               bash -n "$f"
             fi
           done
-          shellcheck -S warning scripts/sync_corpus.sh scripts/build_knowledge_pack.sh
+          shellcheck -S warning scripts/sync_corpus.sh scripts/build_knowledge_pack.sh examples/run_all_smoke.sh
 
   asmie-native:
     name: ASMIE v0.4.0 Submodule Build, CTest & Python ctypes ABI
@@ -333,9 +333,17 @@ jobs:
               settings = BoresightSettings.from_env(db_path=db_path)
               app = create_app(settings=settings)
               with TestClient(app, base_url="http://127.0.0.1:8787") as client:
+                  # v0.3.0 strict offline security headers (CSP, X-Frame-Options, nosniff, no-referrer, Permissions-Policy)
                   r = client.get("/api/v1/system/health")
                   assert r.status_code == 200
                   assert r.json()["offline_mode"] is True
+                  assert r.json()["version"] == "0.3.0"
+                  csp = r.headers.get("content-security-policy", "")
+                  assert "default-src 'self'" in csp and "script-src 'self'" in csp and "frame-ancestors 'none'" in csp
+                  assert r.headers.get("x-frame-options") == "DENY"
+                  assert r.headers.get("x-content-type-options") == "nosniff"
+                  assert r.headers.get("referrer-policy") == "no-referrer"
+                  assert "permissions-policy" in {k.lower() for k in r.headers.keys()}
 
                   r = client.get("/v1/models")
                   assert r.status_code == 200
@@ -367,15 +375,16 @@ jobs:
                   assert cm.status_code == 200, cm.text
                   assert cm.json()["total"] == 1 and cm.json()["kev_count"] == 1
 
-                  # v0.2.0 Ollama compatibility (/api/version, /api/tags, /api/show, /api/embed validation)
+                  # v0.3.0 Ollama compatibility (/api/version, /api/tags, /api/show w/ tools, /api/embed validation)
                   ov = client.get("/api/version")
-                  assert ov.status_code == 200 and ov.json()["version"] == "0.2.0"
+                  assert ov.status_code == 200 and ov.json()["version"] == "0.3.0"
 
                   ot = client.get("/api/tags")
                   assert ot.status_code == 200 and len(ot.json()["models"]) == 4
 
                   oshow = client.post("/api/show", json={"name": "boresight-analyst:latest"})
                   assert oshow.status_code == 200 and "model_info" in oshow.json()
+                  assert "tools" in oshow.json().get("capabilities", [])
                   assert client.post("/api/show", json={"name": "nonexistent-model"}).status_code == 404
 
                   # Path traversal & empty input blocked; offline missing ONNX returns clean 503 (never 500)
@@ -384,7 +393,18 @@ jobs:
                   emb_res = client.post("/api/embed", json={"model": "all-minilm-l6-v2:int8", "input": "ssrf"})
                   assert emb_res.status_code in (200, 503)
 
-                  # v0.2.0 Anthropic Messages API validation (/v1/messages)
+                  # v0.3.0 Anthropic Messages API validation (/v1/messages & /v1/messages/count_tokens)
+                  ct = client.post(
+                      "/v1/messages/count_tokens",
+                      headers={"x-api-key": "local", "anthropic-version": "2023-06-01"},
+                      json={
+                          "model": "boresight-analyst",
+                          "system": "You are a local offensive-security analyst.",
+                          "messages": [{"role": "user", "content": "Explain SSRF IMDSv1 bypass via 302 redirect."}],
+                      },
+                  )
+                  assert ct.status_code == 200 and ct.json().get("input_tokens", 0) > 0, ct.text
+
                   bad_ant = client.post(
                       "/v1/messages",
                       headers={"x-api-key": "local", "anthropic-version": "2023-06-01"},
@@ -400,7 +420,47 @@ jobs:
                   if ant_res.status_code == 503:
                       assert ant_res.json()["type"] == "error"
 
-                  # MCP initialize + tools/list + cross-origin guard
+                  # v0.3.0 First-Class Operator Workflows: POST /api/v1/hunt & POST /api/v1/enrich (+ XXE 400)
+                  hunt = client.post(
+                      "/api/v1/hunt",
+                      json={"target": "AcmeCorp", "focus": "SSRF", "technologies": ["acme-gateway 1.0"], "limit": 5},
+                  )
+                  assert hunt.status_code == 200, hunt.text
+                  hunt_data = hunt.json()
+                  assert hunt_data["summary"]["total_reports"] >= 2
+                  assert "dossier_md" in hunt_data and "receipt" in hunt_data
+
+                  nuclei_sample = json.dumps({
+                      "template-id": "CVE-2026-0001",
+                      "info": {
+                          "name": "Acme Webhook SSRF",
+                          "severity": "high",
+                          "classification": {"cve-id": ["CVE-2026-0001"], "cwe-id": ["CWE-918"]},
+                      },
+                      "host": "https://hooks.acmecorp.test",
+                  })
+                  enr = client.post(
+                      "/api/v1/enrich",
+                      json={"content": nuclei_sample, "format": "nuclei", "fail_on": "kev"},
+                  )
+                  assert enr.status_code == 200, enr.text
+                  enr_data = enr.json()
+                  assert enr_data["summary"]["total_findings"] == 1
+                  assert enr_data["summary"]["p0_kev"] == 1
+                  assert enr_data["summary"]["policy_passed"] is False
+
+                  xxe_payload = '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><issues><issue><name>&xxe;</name></issue></issues>'
+                  xxe_res = client.post(
+                      "/api/v1/enrich",
+                      json={"content": xxe_payload, "format": "burp"},
+                  )
+                  assert xxe_res.status_code == 400, xxe_res.text
+
+                  # v0.3.0 GET /api/v1/docs?q= FTS5 search filter
+                  docs_q = client.get("/api/v1/docs", params={"q": "redirect_uri"})
+                  assert docs_q.status_code == 200 and len(docs_q.json().get("docs", [])) >= 1
+
+                  # MCP initialize + 16 tools/list + resources/list + resources/read + cross-origin guard
                   mcp_init = client.post(
                       "/api/mcp",
                       headers={"Origin": "http://127.0.0.1:8787"},
@@ -412,7 +472,7 @@ jobs:
                       },
                   )
                   assert mcp_init.status_code == 200
-                  assert "result" in mcp_init.json()
+                  assert "resources" in mcp_init.json()["result"]["capabilities"]
 
                   mcp_tools = client.post(
                       "/api/mcp",
@@ -420,7 +480,25 @@ jobs:
                       json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
                   )
                   assert mcp_tools.status_code == 200
-                  assert len(mcp_tools.json()["result"]["tools"]) >= 14
+                  tool_names = {t["name"] for t in mcp_tools.json()["result"]["tools"]}
+                  assert len(tool_names) == 16
+                  assert {"boresight_hunt_target", "boresight_enrich_findings"} <= tool_names
+
+                  mcp_res_list = client.post(
+                      "/api/mcp",
+                      headers={"Origin": "http://127.0.0.1:8787"},
+                      json={"jsonrpc": "2.0", "id": 21, "method": "resources/list", "params": {}},
+                  )
+                  assert mcp_res_list.status_code == 200
+                  assert len(mcp_res_list.json()["result"]["resources"]) >= 2
+
+                  mcp_res_read = client.post(
+                      "/api/mcp",
+                      headers={"Origin": "http://127.0.0.1:8787"},
+                      json={"jsonrpc": "2.0", "id": 22, "method": "resources/read", "params": {"uri": "boresight://cve/CVE-2026-0001"}},
+                  )
+                  assert mcp_res_read.status_code == 200
+                  assert "CVE-2026-0001" in mcp_res_read.json()["result"]["contents"][0]["text"]
 
                   evil = client.post(
                       "/api/mcp",
@@ -429,17 +507,41 @@ jobs:
                   )
                   assert evil.status_code == 403
 
-              # 4. Stdio MCP live handshake
+              # 4. Stdio MCP live handshake (16 tools + resources/read) & v0.3.0 CLI onboarding dry-run
               proc = subprocess.run(
                   [sys.executable, "-m", "boresight.cli", "mcp-stdio", "--db", str(db_path), "--readonly"],
-                  input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}) + "\n",
+                  input=(
+                      json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+                      + "\n"
+                      + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": {"uri": "boresight://stats"}})
+                      + "\n"
+                  ),
                   text=True,
                   capture_output=True,
                   check=True,
                   timeout=15,
               )
-              stdio_resp = json.loads(proc.stdout.strip().splitlines()[0])
-              assert len(stdio_resp["result"]["tools"]) >= 14
+              stdio_lines = [json.loads(ln) for ln in proc.stdout.strip().splitlines() if ln.strip()]
+              assert len(stdio_lines[0]["result"]["tools"]) == 16
+              assert "reports" in stdio_lines[1]["result"]["contents"][0]["text"]
+
+              models_dry = subprocess.run(
+                  [sys.executable, "-m", "boresight.cli", "models", "pull", "--profile", "embedder-only", "--dry-run", "--json"],
+                  text=True,
+                  capture_output=True,
+                  check=True,
+                  timeout=15,
+              )
+              assert json.loads(models_dry.stdout)["dry_run"] is True
+
+              init_dry = subprocess.run(
+                  [sys.executable, "-m", "boresight.cli", "init", "--embedder-only", "--dry-run", "--json", "--db", str(db_path)],
+                  text=True,
+                  capture_output=True,
+                  check=True,
+                  timeout=15,
+              )
+              assert json.loads(init_dry.stdout)["ok"] is True
 
               # 5. Portable pack export + cryptographic SHA-256 verification
               pack_root = tmp / "portable"
@@ -447,7 +549,7 @@ jobs:
               verify_res = verify_pack(Path(export_res["pack_dir"]))
               assert verify_res["passed"] is True, verify_res
 
-              print("CI synthetic offline verification PASSED (SQLite+6xFTS5, SDK, REST, OpenAI, Ollama, Anthropic, Command Deck, HTTP+Stdio MCP, Portable Pack)!")
+              print("CI v0.3.0 synthetic offline verification PASSED (SQLite+6xFTS5, CSP headers, SDK, REST, Hunt, Enrich+XXE, OpenAI, Ollama, Anthropic+count_tokens, Command Deck, HTTP+Stdio 16-tool MCP+Resources, CLI init/models dry-run, Portable Pack)!")
           EOF
 
   frontend-offline-build:

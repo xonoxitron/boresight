@@ -1,6 +1,6 @@
-# 10 - Broad Ecosystem Compatibility & Integrations (`v0.2.0`)
+# 10 - Broad Ecosystem Compatibility & Integrations (`v0.3.0`)
 
-Boresight (`v0.2.0`) speaks every major local AI protocol, native binary format, and security pipeline out of the box while maintaining a **100% offline runtime boundary (`BORESIGHT_OFFLINE=1`, zero outbound sockets)**.
+Boresight (`v0.3.0`) speaks every major local AI protocol (including native function/tool calling across OpenAI, Anthropic, and Ollama, Anthropic `/v1/messages/count_tokens`, and MCP `boresight://*` resources), native binary vector formats, and pentest/SBOM enrichment pipelines out of the box while maintaining a **100% offline runtime boundary (`BORESIGHT_OFFLINE=1`, zero outbound sockets)**.
 
 Point your existing chat UI, coding assistant, agent framework, Rust binary, vulnerability scanner, or CI runner at `http://127.0.0.1:8787` (or directly at `data/boresight.db` / `data/portable/latest/vectors/asmie_rag_v1.bin` with zero server) in seconds.
 
@@ -10,20 +10,21 @@ Point your existing chat UI, coding assistant, agent framework, Rust binary, vul
 
 | Surface / Consumer | Protocol / Interface | Local Entrypoint | Server Required? | Example in This Folder |
 | :--- | :--- | :--- | :---: | :--- |
-| **Ollama Clients** (Open WebUI, Continue.dev, Aider, Obsidian Copilot, LangChain `ChatOllama`, LlamaIndex) | Ollama REST + NDJSON (`/api/tags`, `/api/show`, `/api/embed`, `/api/generate`, `/api/chat`) | `http://127.0.0.1:8787` | Yes (`boresight serve`) | [`01_ollama_compat_client.py`](01_ollama_compat_client.py) |
-| **Anthropic SDK & Clients** (Python/TS Anthropic SDK, Claude-compatible tools) | Anthropic Messages API + SSE (`POST /v1/messages`) | `ANTHROPIC_BASE_URL=http://127.0.0.1:8787` | Yes (`boresight serve`) | [`02_anthropic_messages_client.py`](02_anthropic_messages_client.py) |
-| **OpenAI Clients** (see also [`05_openai_and_rest`](../05_openai_and_rest/README.md)) | OpenAI `/v1/models`, `/v1/chat/completions`, `/v1/embeddings` | `OPENAI_BASE_URL=http://127.0.0.1:8787/v1` | Yes (`boresight serve`) | [`../05_openai_and_rest/`](../05_openai_and_rest/README.md) |
+| **Ollama Clients** (Open WebUI, Continue.dev, Aider, Obsidian Copilot, LangChain `ChatOllama`, LlamaIndex) | Ollama REST + NDJSON (`/api/tags`, `/api/show`, `/api/embed`, `/api/generate`, `/api/chat` + `tools`) | `http://127.0.0.1:8787` | Yes (`boresight serve`) | [`01_ollama_compat_client.py`](01_ollama_compat_client.py) |
+| **Anthropic SDK & Clients** (Python/TS Anthropic SDK, Claude-compatible tools) | Anthropic Messages API + SSE (`POST /v1/messages`, `tools`/`tool_use`, `POST /v1/messages/count_tokens`) | `ANTHROPIC_BASE_URL=http://127.0.0.1:8787` | Yes (`boresight serve`) | [`02_anthropic_messages_client.py`](02_anthropic_messages_client.py) |
+| **OpenAI Clients** (see also [`05_openai_and_rest`](../05_openai_and_rest/README.md)) | OpenAI `/v1/models`, `/v1/chat/completions` (`tools`/`tool_calls`/`role="tool"`), `/v1/embeddings` | `OPENAI_BASE_URL=http://127.0.0.1:8787/v1` | Yes (`boresight serve`) | [`../05_openai_and_rest/`](../05_openai_and_rest/README.md) |
 | **Rust Zero-Copy Vectors** | Native `ARAG v1` binary (64B-aligned Int8 + FIPS 180-4 SHA-256) | `data/portable/latest/vectors/asmie_rag_v1.bin` | **No** (zero crates) | [`03_rust_arag_reader/`](03_rust_arag_reader/Cargo.toml) |
 | **Pentest Scanner Pipelines** | Nuclei JSONL, Burp Suite XML, SARIF 2.1.0 -> Markdown + JSON dossier | `BoresightKB("data/boresight.db", readonly=True)` | **No** (in-process) | [`04_burp_nuclei_sarif_bridge.py`](04_burp_nuclei_sarif_bridge.py) |
 | **`xonoxitron` Ecosystem** (`metamorph`, `bounty-report-studio`, `ebpf-sentinel`) | Prior-art JSON, disclosure draft Markdown, ATT&CK + SigmaHQ YAML | `BoresightKB("data/boresight.db", readonly=True)` | **No** (in-process) | [`05_xonoxitron_ecosystem_bridge.py`](05_xonoxitron_ecosystem_bridge.py) |
-| **Docker / Compose & systemd CI** | Hardened non-root container (`65532:65532`), loopback `127.0.0.1`, seccomp units | [`deploy/Dockerfile`](../../deploy/Dockerfile) & [`deploy/docker-compose.yml`](../../deploy/docker-compose.yml) | **No** (default audit) | [`06_docker_and_ci_quickstart.sh`](06_docker_and_ci_quickstart.sh) |
+| **Docker / Compose & systemd CI** | Hardened non-root container (`65532:65532`), `BORESIGHT_READONLY=1`, loopback `127.0.0.1`, seccomp units | [`deploy/Dockerfile`](../../deploy/Dockerfile) & [`deploy/docker-compose.yml`](../../deploy/docker-compose.yml) | **No** (default audit) | [`06_docker_and_ci_quickstart.sh`](06_docker_and_ci_quickstart.sh) |
+| **`v0.3.0` Tool Calling, MCP Resources & Hunt/Enrich APIs** | OpenAI/Anthropic/Ollama `tools`, `/v1/messages/count_tokens`, MCP `resources/*`, `/api/v1/hunt`, `/api/v1/enrich` (5 formats + XXE guard) | `http://127.0.0.1:8787` | Yes (`boresight serve`) | [`07_tool_calling_and_mcp_resources.py`](07_tool_calling_and_mcp_resources.py) |
 
 ---
 
 ## Start Boresight Locally (For HTTP Surfaces)
 
 ```bash
-# Loopback-only, 100% offline (serves Atlas UI, REST v1, MCP, OpenAI /v1/*, Ollama /api/*, Anthropic /v1/messages)
+# Loopback-only, 100% offline (serves Command Deck UI, REST v1, MCP, OpenAI /v1/*, Ollama /api/*, Anthropic /v1/messages)
 BORESIGHT_OFFLINE=1 .venv/bin/boresight serve --host 127.0.0.1 --port 8787
 ```
 
@@ -67,7 +68,7 @@ docker run --rm --network host \
 #### Continue.dev (`~/.continue/config.yaml`)
 ```yaml
 name: Boresight Local Security Analyst
-version: 0.2.0
+version: 0.3.0
 schema: v1
 models:
   - name: Boresight Analyst (Local RAG)
@@ -141,7 +142,7 @@ print(len(embed_model.get_text_embedding("SQL injection ORDER BY allowlist")))  
 
 ---
 
-## 2. Anthropic Messages API Clients (`POST /v1/messages`)
+## 2. Anthropic Messages API Clients (`POST /v1/messages` & `/v1/messages/count_tokens`)
 
 Verify non-streaming JSON responses and Anthropic SSE streaming (`message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, `message_stop`) with `x-api-key` and `anthropic-version` headers:
 
@@ -225,7 +226,7 @@ cargo run --release --offline \
 | :--- | :---: | ---: | ---: | ---: |
 | **Rust 1.96 (`03_rust_arag_reader`, `--release` LTO)** | `0` crates | **`2.04 ms`** (`2,038.8 us`) | **`7.51 M vec/s`** | **`0.000000`** (`< 1e-6`) |
 | **ISO C99 (`../07_portable_360_embed/c_arag_vector_search.c`)** | `0` libs (`-lm`) | `3.43 ms` (`3,428.0 us`) | `4.47 M vec/s` | Baseline |
-| **Go (`../07_portable_360_embed/go_arag_reader.go`)** | `0` modules | `7.98 ms` (`7,977.2 us`) | `1.92 M vec/s` | `0.000000` (`< 1e-6`) |
+| **Go (`../07_portable_360_embed/go_arag_reader.go`)** | `0` modules | `7.98 ms` (`7,977.2 us`) | `1.92 M vec/s` | `0.000000`** (`< 1e-6`) |
 | **Node.js 25 (`../07_portable_360_embed/node_sqlite_and_vectors.mjs`)** | `0` npm pkgs | `14.47 ms` | `1.06 M vec/s` | `0.000000` (`< 1e-6`) |
 
 ---
@@ -278,6 +279,26 @@ Validates all container and systemd hardening invariants (`deploy/Dockerfile`, `
 # Optionally execute a local multi-stage Docker build as well
 ./examples/10_broad_compatibility/06_docker_and_ci_quickstart.sh --build-docker
 
-# Run the hardened offline Docker Compose stack directly
+# Run the hardened offline Docker Compose stack directly (defaults to BORESIGHT_READONLY=1)
 docker compose -f deploy/docker-compose.yml up --build
+```
+
+---
+
+## 7. `v0.3.0` Native Tool Calling, MCP Resources & Hunt/Enrich APIs (`07_tool_calling_and_mcp_resources.py`)
+
+End-to-end live verifier covering all new `v0.3.0` protocol parity and operator workflow surfaces against a running Boresight server:
+1. **OpenAI `POST /v1/chat/completions`**: `tools` / `tool_choice` / `tool_calls` (`finish_reason: "tool_calls"`) + `role: "tool"` multi-turn follow-up
+2. **Anthropic `POST /v1/messages` + `POST /v1/messages/count_tokens`**: token counting + `tools` / `tool_use` content blocks
+3. **Ollama `POST /api/chat` + `/api/show`**: `"tools"` capability + `message.tool_calls`
+4. **MCP Resources (`POST /api/mcp`)**: `resources` capability, 16 tools (`+boresight_hunt_target`, `+boresight_enrich_findings`), `resources/list`, `resources/templates/list`, and `resources/read` (`boresight://stats`, `boresight://report/341876`, `boresight://cve/CVE-2021-41773`)
+5. **`POST /api/v1/hunt`**: 1-command Target Attack Dossier with HMAC-SHA256 receipt
+6. **`POST /api/v1/enrich`**: Nuclei JSONL, Burp XML, SARIF 2.1.0, Nmap XML, and CycloneDX JSON SBOM enrichment + strict XXE DTD/ENTITY HTTP `400` rejection
+
+```bash
+# Full verification including live ASMIE tool calling across OpenAI, Anthropic & Ollama
+.venv/bin/python examples/10_broad_compatibility/07_tool_calling_and_mcp_resources.py --fast
+
+# Embedder-only verification (MCP resources, /api/v1/hunt, /api/v1/enrich + XXE guard)
+.venv/bin/python examples/10_broad_compatibility/07_tool_calling_and_mcp_resources.py --skip-llm
 ```

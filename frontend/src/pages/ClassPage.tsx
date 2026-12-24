@@ -3,6 +3,7 @@ import { Link, useParams } from "react-router-dom";
 import Sheet from "@/components/Sheet";
 import Bars from "@/components/Bars";
 import ReportList, { StatusFilter } from "@/components/ReportList";
+import { SkeletonLines, SkeletonRows } from "@/components/Skeleton";
 import { getGraph, getReports } from "@/lib/api";
 import { classPath, money, num } from "@/lib/format";
 import type { Graph, ReportListItem } from "@/lib/types";
@@ -85,7 +86,7 @@ export default function ClassPage() {
             )}
           </div>
           <div className={p.acts}>
-            <Link className={p.primary} to={`/?view=polar&class=${encodeURIComponent(c.id)}`}>
+            <Link className={p.primary} to={`/?lens=polar&class=${encodeURIComponent(c.id)}`}>
               Open on Optical Polar
             </Link>
             <Link
@@ -122,14 +123,16 @@ export default function ClassPage() {
             </>
           )}
         </>
+      ) : graph ? (
+        <p style={{ color: "var(--dim)" }}>Class not found in current corpus.</p>
       ) : (
-        <p style={{ color: "var(--dim)" }}>{graph ? "Class not found in current corpus." : "Loading class metadata…"}</p>
+        <SkeletonLines lines={4} />
       )}
 
       <h2>Most Upvoted {c?.name || classId} Reports</h2>
       <StatusFilter current={status} onChange={setStatus} />
       {loading ? (
-        <p style={{ color: "var(--dim)" }}>Loading reports…</p>
+        <SkeletonRows rows={6} />
       ) : reports.length === 0 ? (
         <div className={p.emptyState}>No reports match this status filter.</div>
       ) : (

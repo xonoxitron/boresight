@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { getCveDetail, getReportDetail, getReports } from "@/lib/api";
+import { buildRailMarkdown, copyText, downloadText } from "@/lib/export";
 import { classPath, day, money, num, pct, programPath } from "@/lib/format";
+import { SkeletonLines } from "@/components/Skeleton";
 import type {
   ChainsResponse,
   CveDetail,
@@ -142,6 +144,7 @@ export default function IntelligenceRail({
   const [listSort, setListSort] = useState<"votes" | "bounty" | "new">("votes");
   const [reportsList, setReportsList] = useState<{ key: string; total: number; rows: ReportListItem[] } | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [exportedMd, setExportedMd] = useState(false);
 
   const clusterById = useMemo(
     () => new Map(clusters.map((c) => [c.id.toUpperCase(), c])),
@@ -236,6 +239,41 @@ export default function IntelligenceRail({
 
   const activeReports = listQuery && reportsList?.key === listQuery.key ? reportsList : null;
 
+  const handleExportDossier = () => {
+    const cidForCluster =
+      selection.kind === "class"
+        ? selection.id.toUpperCase()
+        : selection.kind === "weakness"
+          ? selection.classId.toUpperCase()
+          : selection.kind === "report"
+            ? (reportDetail?.class_id || selection.classId || "").toUpperCase()
+            : selection.kind === "lateral"
+              ? (selection.classId || "").toUpperCase()
+              : "";
+    const dossier = buildRailMarkdown({
+      selection,
+      reportDetail,
+      neighbors: neighborsData?.neighbors ?? [],
+      cveDetail,
+      cluster: cidForCluster ? (clusterById.get(cidForCluster) ?? null) : null,
+    });
+    if (!dossier) return;
+    downloadText(dossier.filename, dossier.content);
+    setExportedMd(true);
+    window.setTimeout(() => setExportedMd(false), 1600);
+  };
+
+  const exportBtn = (
+    <button
+      type="button"
+      className={s.railBtnGhost}
+      onClick={handleExportDossier}
+      title="Download selected dossier as Markdown (.md)"
+    >
+      {exportedMd ? "Saved .md" : "Export .md"}
+    </button>
+  );
+
   const renderReportsSection = (heading: string, showProgram = true) => (
     <div className={s.railSection}>
       <div className={s.railSecHead}>
@@ -257,7 +295,7 @@ export default function IntelligenceRail({
         </div>
       </div>
       {!activeReports ? (
-        <span className={s.railSub}>Loading disclosed reports...</span>
+        <SkeletonLines lines={3} compact />
       ) : activeReports.rows.length === 0 ? (
         <span className={s.railSub}>No disclosed reports matched this filter.</span>
       ) : (
@@ -324,6 +362,7 @@ export default function IntelligenceRail({
             <Link className={s.railBtnGhost} to={`/report/${selection.id}`}>
               Full Write-up →
             </Link>
+            {exportBtn}
           </div>
         </div>
 
@@ -350,7 +389,7 @@ export default function IntelligenceRail({
           </div>
 
           {reportLoading ? (
-            <span className={s.railSub}>Loading report write-up excerpt...</span>
+            <SkeletonLines lines={3} compact />
           ) : summaryText ? (
             <div className={s.railSection}>
               <div className={s.railSecHead}>
@@ -369,7 +408,7 @@ export default function IntelligenceRail({
               <span>{neighborsLoading ? "Querying..." : `${neighborsData?.neighbors.length ?? 0} nearest`}</span>
             </div>
             {neighborsLoading ? (
-              <span className={s.railSub}>Computing 384d Int8 cosine neighbors...</span>
+              <SkeletonLines lines={3} compact />
             ) : neighborsData && neighborsData.neighbors.length > 0 ? (
               <div className={s.cardList}>
                 {neighborsData.neighbors.slice(0, 8).map((n) => (
@@ -461,6 +500,7 @@ export default function IntelligenceRail({
             <Link className={s.railBtnGhost} to={classPath(cid)}>
               Class Page →
             </Link>
+            {exportBtn}
           </div>
         </div>
 
@@ -605,6 +645,7 @@ export default function IntelligenceRail({
             >
               Parent {cid}
             </button>
+            {exportBtn}
           </div>
         </div>
 
@@ -682,6 +723,7 @@ export default function IntelligenceRail({
             <Link className={s.railBtnGhost} to="/bypasses">
               Bypasses →
             </Link>
+            {exportBtn}
           </div>
         </div>
 
@@ -806,6 +848,7 @@ export default function IntelligenceRail({
             <Link className={s.railBtnGhost} to={programPath(selection.name)}>
               Program Page →
             </Link>
+            {exportBtn}
           </div>
         </div>
 
@@ -942,6 +985,7 @@ export default function IntelligenceRail({
             <Link className={s.railBtnGhost} to={`/cve/${encodeURIComponent(selection.id)}`}>
               Full Record →
             </Link>
+            {exportBtn}
           </div>
         </div>
 
@@ -979,7 +1023,7 @@ export default function IntelligenceRail({
           </div>
 
           {cveLoading ? (
-            <span className={s.railSub}>Loading local CVE dossier &amp; Nuclei check...</span>
+            <SkeletonLines lines={3} compact />
           ) : (
             <>
               {cveDetail?.description && (
@@ -1000,7 +1044,7 @@ export default function IntelligenceRail({
                       className={s.railBtnGhost}
                       style={{ height: 22, padding: "0 7px", fontSize: "0.64rem" }}
                       onClick={() => {
-                        navigator.clipboard?.writeText(nucleiCmd).catch(() => {});
+                        copyText(nucleiCmd).catch(() => {});
                         setCopiedCmd(true);
                         setTimeout(() => setCopiedCmd(false), 1400);
                       }}
@@ -1064,6 +1108,7 @@ export default function IntelligenceRail({
           >
             Open Passage →
           </Link>
+          {exportBtn}
         </div>
       </div>
 

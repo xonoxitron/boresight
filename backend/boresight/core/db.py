@@ -18,7 +18,7 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 from ..config import BoresightSettings, get_settings
 from . import cves as cve_mod
 from .defences import DEFENCES
-from .taxonomy import CLASSES, CLASS_ORDER, MENTIONS, OTHER, SEVERITIES, STATUSES, class_of, guess_weakness, sev_index, status_label
+from .taxonomy import CLASSES, CLASS_ORDER, MENTIONS, OTHER, SEVERITIES, STATUSES, class_of, find_mentioned_classes, guess_weakness, sev_index, status_label
 
 UNCLASSIFIED = "Unclassified"
 PROGRAM_SQL = "COALESCE(program_name, program)"
@@ -31,6 +31,107 @@ FTS_JOIN = (
 FILLER = frozenset(
     "a an and are as at be by for from how in into is it of on or that the their this to was with via using can other".split()
 )
+_EXACT_CVE_RE = re.compile(r"\b(CVE-\d{4}-\d{4,7})\b", re.I)
+_EXACT_CWE_RE = re.compile(r"\b(CWE-\d{1,5})\b", re.I)
+_EXACT_ATTACK_RE = re.compile(r"\b(T\d{4}(?:\.\d{3})?)\b", re.I)
+_EXACT_CAPEC_RE = re.compile(r"\b(CAPEC-\d{1,4})\b", re.I)
+_EXACT_WSTG_RE = re.compile(r"\b(WSTG-[A-Z]{4}-\d{2})\b", re.I)
+_EXACT_EDB_RE = re.compile(r"\b(EDB-\d{3,7})\b", re.I)
+_EXACT_REPORT_ID_RE = re.compile(r"^\s*(?:report\s*)?#?(\d{3,8})\s*$", re.I)
+
+# Canonical OWASP WSTG v4.2 -> WSTG v5 topic & file-stem mapping for instant exact lookup
+WSTG_ID_MAP: Dict[str, Tuple[str, str]] = {
+    "WSTG-INFO-01": ("WSTG / Information Gathering", "01-Conduct Search Engine"),
+    "WSTG-INFO-02": ("WSTG / Information Gathering", "02-Fingerprint Web Server"),
+    "WSTG-INFO-03": ("WSTG / Information Gathering", "03-Review Webserver Metafiles"),
+    "WSTG-INFO-04": ("WSTG / Information Gathering", "04-Enumerate Applications"),
+    "WSTG-INFO-05": ("WSTG / Information Gathering", "05-Review Web Page Content"),
+    "WSTG-CONF-01": ("WSTG / Configuration and Deployment Management", "01-Network Infrastructure"),
+    "WSTG-CONF-02": ("WSTG / Configuration and Deployment Management", "02-Application Platform"),
+    "WSTG-CONF-05": ("WSTG / Configuration and Deployment Management", "05-HTTP Methods"),
+    "WSTG-IDNT-01": ("WSTG / Identity Management", "01-Role Definitions"),
+    "WSTG-ATHN-01": ("WSTG / Authentication", "01-Default Credentials"),
+    "WSTG-ATHN-02": ("WSTG / Authentication", "02-Default Credentials"),
+    "WSTG-ATHN-03": ("WSTG / Authentication", "03-Bypassing Authentication"),
+    "WSTG-ATHN-04": ("WSTG / Authentication", "03-Bypassing Authentication"),
+    "WSTG-ATHZ-01": ("WSTG / Authorization", "01-Directory Traversal"),
+    "WSTG-ATHZ-02": ("WSTG / Authorization", "02-Bypassing Authorization"),
+    "WSTG-ATHZ-03": ("WSTG / Authorization", "03-Privilege Escalation"),
+    "WSTG-ATHZ-04": ("WSTG / Authorization", "04-Insecure Direct Object"),
+    "WSTG-SESS-01": ("WSTG / Session Management", "01-Session Management"),
+    "WSTG-SESS-05": ("WSTG / Session Management", "05-Cross Site Request Forgery"),
+    "WSTG-INPV-01": ("WSTG / Client-side", "01-Cross Site Scripting"),
+    "WSTG-INPV-02": ("WSTG / Client-side", "01-Cross Site Scripting"),
+    "WSTG-INPV-04": ("WSTG / Injection", "18-HTTP Parameter Pollution"),
+    "WSTG-INPV-05": ("WSTG / Injection", "01-SQL Injection"),
+    "WSTG-INPV-06": ("WSTG / Injection", "03-LDAP Injection"),
+    "WSTG-INPV-07": ("WSTG / Injection", "10-XML Injection"),
+    "WSTG-INPV-08": ("WSTG / Injection", "08-SSI Injection"),
+    "WSTG-INPV-09": ("WSTG / Injection", "04-XPath Injection"),
+    "WSTG-INPV-10": ("WSTG / Injection", "22-IMAP SMTP Injection"),
+    "WSTG-INPV-11": ("WSTG / Injection", "05-Code Injection"),
+    "WSTG-INPV-12": ("WSTG / Injection", "06-Command Injection"),
+    "WSTG-INPV-13": ("WSTG / Injection", "09-Format String Injection"),
+    "WSTG-INPV-18": ("WSTG / Injection", "07-Server-side Template Injection"),
+    "WSTG-INPV-19": ("WSTG / Injection", "23-Server-Side Request Forgery"),
+    "WSTG-ERRH-01": ("WSTG / Error Handling", "01-Improper Error Handling"),
+    "WSTG-CRYP-01": ("WSTG / Weak Cryptography", "01-Weak Transport Layer"),
+    "WSTG-BUSL-01": ("WSTG / Business Logic", "01-"),
+    "WSTG-CLNT-01": ("WSTG / Client-side", "01-Cross Site Scripting"),
+    "WSTG-CLNT-07": ("WSTG / Client-side", "07-Cross Origin Resource Sharing"),
+    "WSTG-APIT-01": ("WSTG / API Testing", "01-"),
+}
+
+WSTG_CATEGORY_TOPIC: Dict[str, str] = {
+    "INFO": "WSTG / Information Gathering",
+    "CONF": "WSTG / Configuration and Deployment Management",
+    "IDNT": "WSTG / Identity Management",
+    "ATHN": "WSTG / Authentication",
+    "ATHZ": "WSTG / Authorization",
+    "SESS": "WSTG / Session Management",
+    "INPV": "WSTG / Injection",
+    "ERRH": "WSTG / Error Handling",
+    "CRYP": "WSTG / Weak Cryptography",
+    "BUSL": "WSTG / Business Logic",
+    "CLNT": "WSTG / Client-side",
+    "APIT": "WSTG / API Testing",
+}
+
+_V3_INDEXES: Tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS reports_bounty ON reports(bounty DESC, votes DESC)",
+    "CREATE INDEX IF NOT EXISTS techniques_source_lower ON techniques(lower(source))",
+    "CREATE INDEX IF NOT EXISTS cves_product_lower ON cves(lower(product))",
+    "CREATE INDEX IF NOT EXISTS cves_vendor_lower ON cves(lower(vendor))",
+    "CREATE INDEX IF NOT EXISTS tool_receipts_caller ON tool_receipts(caller, id DESC)",
+)
+
+
+def parse_exact_security_id(q: str) -> Optional[Tuple[str, str]]:
+    """Return `(kind, normalized_id)` when query targets a canonical security identifier."""
+    text = (q or "").strip()
+    if not text or len(text) > 96:
+        return None
+    m = _EXACT_REPORT_ID_RE.match(text)
+    if m:
+        return ("report", m.group(1))
+    # Only trigger exact-ID mode when the query is the ID itself or very short (<= 4 words)
+    tokens = text.split()
+    if len(tokens) > 4:
+        return None
+    for kind, rx in (
+        ("cve", _EXACT_CVE_RE),
+        ("cwe", _EXACT_CWE_RE),
+        ("attack", _EXACT_ATTACK_RE),
+        ("capec", _EXACT_CAPEC_RE),
+        ("wstg", _EXACT_WSTG_RE),
+        ("edb", _EXACT_EDB_RE),
+    ):
+        m = rx.search(text)
+        if m:
+            return (kind, m.group(1).upper())
+    return None
+
+
 _WORD_SPLIT_RE = re.compile(r"[^\w]+", re.UNICODE)
 
 
@@ -131,6 +232,14 @@ class Database:
                     schema_sql = self.settings.schema_path.read_text(encoding="utf-8")
                     with self._write_lock:
                         conn.executescript(schema_sql)
+                elif row is not None:
+                    # Ensure v0.3.0 performance indexes exist idempotently on writable DBs
+                    try:
+                        with self._write_lock:
+                            for idx_sql in _V3_INDEXES:
+                                conn.execute(idx_sql)
+                    except sqlite3.OperationalError:
+                        pass
             self._initialized = True
 
     def conn(self) -> sqlite3.Connection:
@@ -181,15 +290,13 @@ class Database:
                 raise
 
     def data_version(self) -> str:
-        row = self.fetchone(
-            "SELECT COALESCE((SELECT v FROM meta WHERE k = 'data_at'), '') AS da, "
-            "(SELECT COUNT(*) FROM reports) AS rc, "
-            "(SELECT COUNT(*) FROM reports WHERE body IS NOT NULL) AS bc, "
-            "(SELECT COUNT(*) FROM cves) AS cc"
-        )
-        if not row:
-            return "0:0:0"
-        return f"{row['da']}:{row['rc']}:{row['bc']}:{row['cc']}"
+        """Ultra-fast (<0.2 ms) version token invalidating caches on local or external DB writes."""
+        c = self.conn()
+        dv_row = c.execute("PRAGMA data_version").fetchone()
+        dv = int(dv_row[0]) if dv_row else 0
+        da_row = c.execute("SELECT v FROM meta WHERE k = 'data_at'").fetchone()
+        da = str(da_row[0]) if (da_row and da_row[0] is not None) else ""
+        return f"{da}:{dv}:{c.total_changes}"
 
     def _classify_untyped(self) -> None:
         if self.readonly:
@@ -274,10 +381,8 @@ class Database:
                 p["sev"][cdef.id] = p["sev"].get(cdef.id, "") + str(sidx)
 
             if cdef.id != OTHER.id:
-                hay = f"{r['title']} {r['text']}"
-                for mid, mrx in MENTIONS:
-                    if mid == cdef.id or not mrx.search(hay):
-                        continue
+                hay_low = f"{r['title']} {r['text']}".lower()
+                for mid in find_mentioned_classes(hay_low, cdef.id):
                     key = (cdef.id, mid) if cdef.id < mid else (mid, cdef.id)
                     pairs[key] = pairs.get(key, 0) + 1
 
@@ -333,9 +438,12 @@ class Database:
 
         surfaces: List[Dict[str, Any]] = []
         for r in self.fetchall(
-            "SELECT (SELECT r.program_name FROM reports r WHERE lower(r.program) = a.handle "
-            "AND r.program_name IS NOT NULL LIMIT 1) AS program, a.total, a.branches "
-            "FROM program_assets a ORDER BY a.total DESC"
+            "SELECT COALESCE(p.name, "
+            "(SELECT r2.program_name FROM reports r2 WHERE lower(r2.program) = lower(a.handle) "
+            "AND r2.program_name IS NOT NULL LIMIT 1)) AS program, a.total, a.branches "
+            "FROM program_assets a "
+            "LEFT JOIN programs p ON lower(p.handle) = lower(a.handle) "
+            "ORDER BY a.total DESC"
         ):
             if not r["program"]:
                 continue
@@ -973,8 +1081,73 @@ class Database:
         )
         return [dict(r) for r in rows]
 
+    def exact_technique_rows(self, kind: str, ident: str, limit: int = 5) -> List[Dict[str, Any]]:
+        """Fast exact lookup on `techniques` for MITRE ATT&CK, CWE, CAPEC, OWASP-WSTG, Exploit-DB IDs."""
+        lim = max(1, min(int(limit), 20))
+        if kind == "cwe":
+            rows = self.fetchall(
+                "SELECT id, source, topic, class_id, path, substr(text, 1, 480) AS snippet, url "
+                "FROM techniques WHERE source = 'MITRE-CWE' AND path LIKE ? ESCAPE '\\' ORDER BY id LIMIT ?",
+                (f"{ident}:%", lim),
+            )
+            return [dict(r) for r in rows]
+        if kind == "attack":
+            rows = self.fetchall(
+                "SELECT id, source, topic, class_id, path, substr(text, 1, 480) AS snippet, url "
+                "FROM techniques WHERE source = 'MITRE-ATTACK' AND path LIKE ? ESCAPE '\\' ORDER BY id LIMIT ?",
+                (f"{ident}:%", lim),
+            )
+            return [dict(r) for r in rows]
+        if kind == "capec":
+            rows = self.fetchall(
+                "SELECT id, source, topic, class_id, path, substr(text, 1, 480) AS snippet, url "
+                "FROM techniques WHERE source = 'MITRE-CAPEC' AND path LIKE ? ESCAPE '\\' ORDER BY id LIMIT ?",
+                (f"{ident}:%", lim),
+            )
+            return [dict(r) for r in rows]
+        if kind == "edb":
+            rows = self.fetchall(
+                "SELECT id, source, topic, class_id, path, substr(text, 1, 480) AS snippet, url "
+                "FROM techniques WHERE source = 'Exploit-DB' AND path LIKE ? ESCAPE '\\' ORDER BY id LIMIT ?",
+                (f"{ident}:%", lim),
+            )
+            return [dict(r) for r in rows]
+        if kind == "wstg":
+            pat = escape_like(ident)
+            rows = self.fetchall(
+                "SELECT id, source, topic, class_id, path, substr(text, 1, 480) AS snippet, url "
+                "FROM techniques WHERE source = 'OWASP-WSTG' "
+                "AND (path LIKE ? ESCAPE '\\' OR text LIKE ? ESCAPE '\\') ORDER BY id LIMIT ?",
+                (pat, pat, lim),
+            )
+            if rows:
+                return [dict(r) for r in rows]
+            mapped = WSTG_ID_MAP.get(ident)
+            if mapped:
+                m_topic, m_prefix = mapped
+                rows = self.fetchall(
+                    "SELECT id, source, topic, class_id, path, substr(text, 1, 480) AS snippet, url "
+                    "FROM techniques WHERE source = 'OWASP-WSTG' AND topic = ? AND path LIKE ? ESCAPE '\\' "
+                    "ORDER BY id LIMIT ?",
+                    (m_topic, f"{m_prefix}%", lim),
+                )
+                if rows:
+                    return [{**dict(r), "_exact_alias_id": ident} for r in rows]
+            parts = ident.split("-")
+            if len(parts) == 3 and parts[1] in WSTG_CATEGORY_TOPIC:
+                m_topic = WSTG_CATEGORY_TOPIC[parts[1]]
+                rows = self.fetchall(
+                    "SELECT id, source, topic, class_id, path, substr(text, 1, 480) AS snippet, url "
+                    "FROM techniques WHERE source = 'OWASP-WSTG' AND topic = ? AND path LIKE ? ESCAPE '\\' "
+                    "ORDER BY id LIMIT ?",
+                    (m_topic, f"{parts[2]}-%", lim),
+                )
+                if rows:
+                    return [{**dict(r), "_exact_alias_id": ident} for r in rows]
+        return []
+
     def quick_search(self, q: str, limit: int = 8) -> Dict[str, Any]:
-        """Instant unified search across classes, programs, reports, CVEs, bypasses, payloads, custom docs."""
+        """Instant unified search across classes, programs, reports, CVEs, techniques, bypasses, payloads, custom docs."""
         text = (q or "").strip()[:100]
         if not text:
             return {
@@ -983,11 +1156,60 @@ class Database:
                 "programs": [],
                 "reports": [],
                 "cves": [],
+                "techniques": [],
                 "defences": [],
                 "payload_topics": [],
                 "custom_docs": [],
             }
         low = text.lower()
+        exact = parse_exact_security_id(text)
+
+        # Fast-path exact security identifiers BEFORE loading full graph when unambiguous
+        exact_reports: List[Dict[str, Any]] = []
+        exact_cves: List[Dict[str, Any]] = []
+        exact_techniques: List[Dict[str, Any]] = []
+        if exact is not None:
+            ekind, eid = exact
+            if ekind == "report":
+                row = self.fetchone(
+                    f"SELECT id, title, {PROGRAM_SQL} AS program, severity, {WEAK_SQL} AS weakness, "
+                    "bounty, votes, reporter, disclosed_at, substate, cvss_score, cwe_id, (body IS NOT NULL) AS has_writeup "
+                    "FROM reports WHERE id = ?",
+                    (int(eid),),
+                )
+                if row:
+                    exact_reports.append(dict(row))
+            elif ekind == "cve":
+                c = cve_mod.get_cve(self, eid)
+                if c:
+                    exact_cves.append(
+                        {
+                            "id": c["id"],
+                            "title": c.get("name") or c["id"],
+                            "cvss": c.get("cvss"),
+                            "product": c.get("product"),
+                            "kev": int(bool(c.get("kev"))),
+                        }
+                    )
+                for r in self.fetchall(
+                    f"SELECT id, title, {PROGRAM_SQL} AS program, severity, {WEAK_SQL} AS weakness, "
+                    "bounty, votes, reporter, disclosed_at, substate, cvss_score, cwe_id, (body IS NOT NULL) AS has_writeup "
+                    "FROM reports WHERE cve_ids LIKE ? ESCAPE '\\' ORDER BY votes DESC LIMIT ?",
+                    (escape_like(eid), limit),
+                ):
+                    exact_reports.append(dict(r))
+            elif ekind == "cwe":
+                exact_techniques = self.exact_technique_rows("cwe", eid, limit=limit)
+                for r in self.fetchall(
+                    f"SELECT id, title, {PROGRAM_SQL} AS program, severity, {WEAK_SQL} AS weakness, "
+                    "bounty, votes, reporter, disclosed_at, substate, cvss_score, cwe_id, (body IS NOT NULL) AS has_writeup "
+                    "FROM reports WHERE upper(cwe_id) = ? ORDER BY votes DESC LIMIT ?",
+                    (eid, limit),
+                ):
+                    exact_reports.append(dict(r))
+            elif ekind in ("attack", "capec", "wstg", "edb"):
+                exact_techniques = self.exact_technique_rows(ekind, eid, limit=limit)
+
         g = self.get_graph()
         classes = [
             {"id": c["id"], "name": c["name"], "count": c["count"]}
@@ -999,8 +1221,43 @@ class Database:
             for p in g["topPrograms"]
             if low in p["name"].lower()
         ][:limit]
-        rep_hits = self.list_reports(q=text, limit=limit)["rows"]
-        cve_hits = cve_mod.find_cves(self, text, limit=limit)
+
+        rep_hits = list(exact_reports)
+        seen_rep = {int(r["id"]) for r in rep_hits}
+        if len(rep_hits) < limit:
+            for r in self.list_reports(q=text, limit=limit)["rows"]:
+                if int(r["id"]) not in seen_rep:
+                    seen_rep.add(int(r["id"]))
+                    rep_hits.append(r)
+                if len(rep_hits) >= limit:
+                    break
+
+        cve_hits = list(exact_cves)
+        seen_cve = {str(c["id"]) for c in cve_hits}
+        if len(cve_hits) < limit:
+            for c in cve_mod.find_cves(self, text, limit=limit):
+                if str(c["id"]) not in seen_cve:
+                    seen_cve.add(str(c["id"]))
+                    cve_hits.append(c)
+                if len(cve_hits) >= limit:
+                    break
+
+        tech_hits: List[Dict[str, Any]] = []
+        for t in exact_techniques[:limit]:
+            alias_id = t.get("_exact_alias_id")
+            path_str = f"[{alias_id}] {t['path']}" if alias_id and alias_id not in t["path"] else t["path"]
+            tech_hits.append(
+                {
+                    "id": int(t["id"]),
+                    "source": t["source"],
+                    "topic": t["topic"],
+                    "path": path_str,
+                    "title": f"{t['topic']} > {path_str}",
+                    "class_id": t.get("class_id"),
+                    "url": t.get("url"),
+                }
+            )
+
         def_counts = self.defence_counts()
         defences = [
             {"id": d.id, "name": d.name, "about": d.about, "count": def_counts.get(d.id, 0)}
@@ -1022,6 +1279,7 @@ class Database:
             "programs": programs,
             "reports": rep_hits,
             "cves": cve_hits,
+            "techniques": tech_hits,
             "defences": defences,
             "payload_topics": payload_topics,
             "custom_docs": docs,

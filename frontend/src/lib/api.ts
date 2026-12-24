@@ -8,7 +8,10 @@ import type {
   CveDetail,
   CveMatrixPoint,
   CveMatrixResponse,
+  EnrichResponse,
+  EnrichedFinding,
   Graph,
+  HuntResponse,
   IngestStatus,
   LateralLinkItem,
   PayloadPassage,
@@ -205,6 +208,7 @@ export async function getReportDetail(id: number): Promise<ReportDetail> {
       : Array.isArray(base.referenced_by)
         ? base.referenced_by
         : [],
+    requests_seen: Array.isArray(base.requests_seen) ? base.requests_seen.map(String) : [],
   } as ReportDetail;
 }
 
@@ -670,9 +674,287 @@ export async function runTriage(payload: {
       ? raw.impact_strengthening_steps
       : [],
     verdict_summary: raw.verdict_summary,
+    finding_draft_md: typeof raw.finding_draft_md === "string" ? raw.finding_draft_md : null,
     receipt: raw.receipt ?? null,
     tok_per_sec: raw?.telemetry?.decode_tok_per_sec ?? raw?.tok_per_sec,
     latency_ms: raw?.telemetry?.latency_ms ?? raw?.latency_ms,
+  };
+}
+
+export async function runHunt(payload: {
+  target: string;
+  stack?: string[];
+  focus?: string;
+  limit?: number;
+}): Promise<HuntResponse> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const raw = await fetchJson<any>("/api/v1/hunt", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      target: payload.target,
+      focus: payload.focus || undefined,
+      technologies: payload.stack && payload.stack.length > 0 ? payload.stack : undefined,
+      limit: payload.limit ?? 10,
+    }),
+  });
+  const md =
+    typeof raw?.dossier_md === "string"
+      ? raw.dossier_md
+      : typeof raw?.markdown === "string"
+        ? raw.markdown
+        : typeof raw?.report_md === "string"
+          ? raw.report_md
+          : `# Target Hunt Dossier: ${payload.target}\n\n\`\`\`json\n${JSON.stringify(raw, null, 2)}\n\`\`\`\n`;
+  return {
+    target: String(raw?.target ?? payload.target),
+    program: raw?.matched_program ?? raw?.program ?? raw?.program_name ?? null,
+    stack: Array.isArray(raw?.technologies)
+      ? raw.technologies.map(String)
+      : Array.isArray(raw?.stack)
+        ? raw.stack.map(String)
+        : payload.stack ?? [],
+    summary: raw?.summary ?? undefined,
+    program_profile: raw?.program_history ?? raw?.program_profile ?? null,
+    subdomains: raw?.attack_surface ?? raw?.subdomains ?? undefined,
+    cves: Array.isArray(raw?.stack_cves)
+      ? raw.stack_cves
+      : Array.isArray(raw?.cves)
+        ? raw.cves
+        : [],
+    precedents: Array.isArray(raw?.playbooks)
+      ? raw.playbooks
+      : Array.isArray(raw?.precedents)
+        ? raw.precedents
+        : Array.isArray(raw?.reports)
+          ? raw.reports
+          : [],
+    bypasses: Array.isArray(raw?.bypasses) ? raw.bypasses : [],
+    techniques: Array.isArray(raw?.techniques) ? raw.techniques : [],
+    markdown: md,
+    receipt: raw?.receipt ?? null,
+  };
+}
+
+export async function runEnrich(payload: {
+  content: string;
+  format?: string;
+  filename?: string;
+  limit?: number;
+}): Promise<EnrichResponse> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const raw = await fetchJson<any>("/api/v1/enrich", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      content: payload.content,
+      format: payload.format && payload.format !== "auto" ? payload.format : "auto",
+      limit: payload.limit ?? 50,
+    }),
+  });
+
+  const rawFindings = Array.isArray(raw?.findings)
+    ? raw.findings
+    : Array.isArray(raw?.enriched)
+      ? raw.enriched
+      : Array.isArray(raw?.results)
+        ? raw.results
+        : [];
+
+  const normRefList = (arr: unknown): { id?: string; title: string; source?: string; topic?: string }[] => {
+    if (!Array.isArray(arr)) return [];
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    return arr.map((x: any) => ({
+      id: x?.id ? String(x.id) : undefined,
+      title: String(x?.title ?? x?.name ?? x?.topic ?? x?.path ?? x ?? "Reference"),
+      source: x?.source ? String(x.source) : undefined,
+      topic: x?.topic ? String(x.topic) : undefined,
+    }));
+  };
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const findings: EnrichedFinding[] = rawFindings.map((f: any, idx: number) => {
+    const kev = Boolean(f?.kev_active ?? f?.kev ?? f?.cisa_kev ?? f?.cve?.kev);
+    let epss: number | null = null;
+    if (typeof f?.max_epss_percent === "number") {
+      epss = f.max_epss_percent / 100;
+    } else if (typeof f?.epss === "number") {
+      epss = f.epss > 1 ? f.epss / 100 : f.epss;
+    } else if (typeof f?.cve?.epss === "number") {
+      epss = f.cve.epss > 1 ? f.cve.epss / 100 : f.cve.epss;
+    }
+    const cvssRaw = f?.max_cvss ?? f?.cvss ?? f?.cvss_score ?? f?.cve?.cvss;
+    const cvss = typeof cvssRaw === "number" ? cvssRaw : null;
+    const sev = String(f?.effective_severity ?? f?.severity ?? f?.cve?.severity ?? "medium").toLowerCase();
+    const rawPri = String(f?.priority ?? f?.tier ?? "").toUpperCase();
+    const priCode = rawPri.startsWith("P0")
+      ? "P0"
+      : rawPri.startsWith("P1")
+        ? "P1"
+        : rawPri.startsWith("P2")
+          ? "P2"
+          : rawPri.startsWith("P3")
+            ? "P3"
+            : kev
+              ? "P0"
+              : sev === "critical" || sev === "high" || (epss != null && epss >= 0.5)
+                ? "P1"
+                : sev === "medium"
+                  ? "P2"
+                  : "P3";
+    const precRaw = Array.isArray(f?.h1_precedents)
+      ? f.h1_precedents
+      : Array.isArray(f?.precedents)
+        ? f.precedents
+        : Array.isArray(f?.reports)
+          ? f.reports
+          : [];
+    const lateral = f?.lateral ?? {};
+    const cveIntelList = Array.isArray(f?.cve_intelligence) ? f.cve_intelligence : [];
+    const primaryCveIntel = cveIntelList[0] ?? null;
+    const cveId =
+      f?.cve_id ??
+      (Array.isArray(f?.cves) && f.cves.length > 0 ? String(f.cves[0]) : null) ??
+      primaryCveIntel?.id ??
+      f?.cve?.id ??
+      null;
+    const cweId =
+      f?.cwe_id ??
+      (Array.isArray(f?.cwes) && f.cwes.length > 0 ? String(f.cwes[0]) : null) ??
+      f?.cwe ??
+      primaryCveIntel?.cwe ??
+      f?.cve?.cwe ??
+      null;
+    const nucleiCmds = Array.isArray(f?.nuclei_commands) ? f.nuclei_commands.map(String) : [];
+    const template =
+      f?.nuclei_template ??
+      f?.template_path ??
+      primaryCveIntel?.template_path ??
+      f?.cve?.template_path ??
+      null;
+    const nucleiCmd =
+      nucleiCmds[0] ??
+      f?.nuclei_cmd ??
+      (template ? `nuclei -t ${template} -u ${f?.target || "https://target.example"}` : null);
+    const desc =
+      f?.description ??
+      f?.summary ??
+      primaryCveIntel?.description ??
+      primaryCveIntel?.name ??
+      f?.cve?.description ??
+      null;
+    const rem =
+      f?.remediation ??
+      f?.fix ??
+      primaryCveIntel?.remediation ??
+      f?.cve?.remediation ??
+      null;
+    return {
+      index: typeof f?.index === "number" ? f.index : idx,
+      scanner: String(f?.source_format ?? f?.scanner ?? raw?.format_detected ?? raw?.format ?? "scanner"),
+      priority: priCode,
+      priority_score:
+        typeof f?.priority_score === "number"
+          ? f.priority_score
+          : typeof f?.score === "number"
+            ? f.score
+            : undefined,
+      title: String(f?.title ?? f?.name ?? f?.rule_id ?? cveId ?? `Finding #${idx + 1}`),
+      target: f?.target ?? f?.host ?? f?.url ?? f?.asset ?? f?.component ?? null,
+      severity: sev,
+      cve_id: cveId,
+      cwe_id: cweId,
+      vuln_class: f?.vuln_class ?? f?.class_id ?? null,
+      kev,
+      epss,
+      cvss,
+      nuclei_template: template ? String(template) : null,
+      nuclei_cmd: nucleiCmd ? String(nucleiCmd) : null,
+      description: desc ? String(desc) : null,
+      remediation: rem ? String(rem) : null,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      h1_precedents: precRaw.map((p: any) => ({
+        id: Number(p?.id ?? p?.report_id ?? 0),
+        title: String(p?.title ?? `Report #${p?.id ?? p?.report_id}`),
+        program: p?.program ?? p?.program_name ?? null,
+        severity: p?.severity ?? null,
+        bounty:
+          typeof p?.bounty === "number"
+            ? p.bounty
+            : typeof p?.bounty_usd === "number"
+              ? p.bounty_usd
+              : null,
+        similarity:
+          typeof p?.similarity === "number"
+            ? p.similarity
+            : typeof p?.semantic_score === "number"
+              ? p.semantic_score
+              : typeof p?.score === "number"
+                ? p.score
+                : undefined,
+      })),
+      attack_techniques: normRefList(f?.mitre_attack ?? f?.attack_techniques ?? lateral?.attack),
+      owasp_refs: normRefList(f?.owasp_remediation ?? f?.owasp_refs ?? f?.owasp ?? lateral?.owasp),
+      sigma_rules: normRefList(f?.sigmahq_detection ?? f?.sigma_rules ?? f?.sigma ?? lateral?.sigma),
+      capec_refs: normRefList(f?.mitre_capec ?? f?.capec_refs ?? f?.capec ?? lateral?.capec),
+    };
+  });
+
+  const sum = raw?.summary ?? raw?.counts ?? {};
+  const counts = {
+    p0_kev: Number(
+      sum.p0_kev ?? sum.P0 ?? sum.p0 ?? findings.filter((f) => f.priority === "P0" || f.kev).length,
+    ),
+    p1_high: Number(
+      sum.p1_high ?? sum.P1 ?? sum.p1 ?? findings.filter((f) => f.priority === "P1").length,
+    ),
+    p2_med: Number(
+      sum.p2_med ?? sum.P2 ?? sum.p2 ?? findings.filter((f) => f.priority === "P2").length,
+    ),
+    p3_low: Number(
+      sum.p3_info ?? sum.p3_low ?? sum.P3 ?? sum.p3 ?? findings.filter((f) => f.priority === "P3").length,
+    ),
+    nuclei_ready: Number(
+      sum.nuclei_ready ??
+        sum.with_nuclei ??
+        findings.filter((f) => Boolean(f.nuclei_template || f.nuclei_cmd)).length,
+    ),
+  };
+
+  const detectedFmt = String(
+    raw?.format_detected ?? sum?.format_detected ?? raw?.format ?? payload.format ?? "auto",
+  );
+
+  const md =
+    typeof raw?.markdown === "string"
+      ? raw.markdown
+      : typeof raw?.report_md === "string"
+        ? raw.report_md
+        : [
+            `# Boresight Enriched Scanner Report (${detectedFmt})`,
+            "",
+            `- **P0 KEV**: ${counts.p0_kev}`,
+            `- **P1 High**: ${counts.p1_high}`,
+            `- **P2 Med**: ${counts.p2_med}`,
+            `- **Nuclei Ready**: ${counts.nuclei_ready}`,
+            "",
+            ...findings.map(
+              (f) =>
+                `## [${f.priority}] ${f.title}${f.cve_id ? ` (${f.cve_id})` : ""}\n- Target: ${f.target || "n/a"}\n- Severity: ${f.severity || "unknown"}${f.kev ? " · CISA KEV" : ""}${f.epss != null ? ` · EPSS ${(f.epss * 100).toFixed(1)}%` : ""}\n`,
+            ),
+          ].join("\n");
+
+  return {
+    format: detectedFmt,
+    total_input: Number(sum.total_findings ?? raw?.total_input ?? raw?.input_count ?? findings.length),
+    total_enriched: Number(
+      sum.total_findings ?? raw?.total_enriched ?? raw?.enriched_count ?? findings.length,
+    ),
+    counts,
+    findings,
+    markdown: md,
+    sarif: raw?.sarif ?? null,
+    receipt: raw?.receipt ?? null,
   };
 }
 
@@ -727,7 +1009,7 @@ export async function getSystemHealth(): Promise<SystemHealth> {
   return {
     ok: raw?.status === "ok" || Boolean(raw?.ok),
     offline_mode: Boolean(raw?.offline_mode ?? true),
-    version: raw?.version ?? "0.2.0",
+    version: raw?.version ?? "0.3.0",
     uptime_sec: raw?.uptime_s ?? raw?.uptime_sec,
     asmie: {
       available: Boolean(a.available),

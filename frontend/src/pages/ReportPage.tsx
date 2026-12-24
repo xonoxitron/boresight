@@ -2,8 +2,10 @@ import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import Sheet from "@/components/Sheet";
 import { Sev } from "@/components/Bars";
+import { SkeletonLines } from "@/components/Skeleton";
 import Writeup from "@/components/Writeup";
 import { getReportDetail, getSimilarReports } from "@/lib/api";
+import { buildReportMarkdown, copyText, downloadJson, downloadText } from "@/lib/export";
 import { classPath, day, money, programPath } from "@/lib/format";
 import { classOf, statusLabel } from "@/lib/taxonomy";
 import type { ReportDetail, SimilarResponse } from "@/lib/types";
@@ -17,6 +19,8 @@ export default function ReportPage() {
   const [similar, setSimilar] = useState<SimilarResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [copiedReqIdx, setCopiedReqIdx] = useState<number | "all" | null>(null);
+  const [exportedMd, setExportedMd] = useState(false);
 
   useEffect(() => {
     if (!Number.isFinite(reportId)) {
@@ -48,7 +52,9 @@ export default function ReportPage() {
   if (loading) {
     return (
       <Sheet here="browse" className={s.page}>
-        <p style={{ paddingTop: 48, color: "var(--dim)" }}>Loading local report #{id}…</p>
+        <div style={{ paddingTop: 48 }}>
+          <SkeletonLines lines={6} />
+        </div>
       </Sheet>
     );
   }
@@ -93,17 +99,37 @@ export default function ReportPage() {
     : similar?.referenced_by || [];
   const semanticNeighbors = similar?.similar || [];
   const dupCluster = similar?.duplicates || [];
+  const requestsSeen = report.requests_seen ?? [];
 
   const workbenchPrompt = `Analyze HackerOne report #${report.id} ("${report.title}"${prog ? ` on ${prog}` : ""}), explain the root cause and exploitation technique, check bypass patterns, and compare with similar disclosed reports.`;
+
+  const handleExportMd = () => {
+    downloadText(`boresight-report-${report.id}.md`, buildReportMarkdown(report));
+    setExportedMd(true);
+    window.setTimeout(() => setExportedMd(false), 1600);
+  };
+
+  const handleCopyReq = async (text: string, key: number | "all") => {
+    const ok = await copyText(text);
+    if (ok) {
+      setCopiedReqIdx(key);
+      window.setTimeout(() => setCopiedReqIdx(null), 1500);
+    }
+  };
 
   return (
     <Sheet
       here="browse"
       className={s.page}
       actions={
-        <a href={h1Url} target="_blank" rel="noopener noreferrer">
-          HackerOne #{report.id} ↗
-        </a>
+        <>
+          <button type="button" onClick={handleExportMd} title="Export report dossier as Markdown">
+            {exportedMd ? "Saved .md" : "Export .md"}
+          </button>
+          <a href={h1Url} target="_blank" rel="noopener noreferrer">
+            HackerOne #{report.id} ↗
+          </a>
+        </>
       }
     >
       <article className={s.grid}>
@@ -166,6 +192,38 @@ export default function ReportPage() {
             )}
           </div>
 
+          {requestsSeen.length > 0 && (
+            <section className={s.reqSection}>
+              <div className={s.reqHead}>
+                <h2 style={{ margin: 0, flex: 1 }}>HTTP Requests Extracted ({requestsSeen.length})</h2>
+                <button
+                  type="button"
+                  className={s.reqCopyBtn}
+                  data-copied={copiedReqIdx === "all" ? "" : undefined}
+                  onClick={() => handleCopyReq(requestsSeen.join("\n"), "all")}
+                >
+                  {copiedReqIdx === "all" ? "Copied all" : "Copy all"}
+                </button>
+              </div>
+              <ul className={s.reqList}>
+                {requestsSeen.map((reqLine, idx) => (
+                  <li key={`${idx}-${reqLine.slice(0, 32)}`} className={s.reqRow}>
+                    <code>{reqLine}</code>
+                    <button
+                      type="button"
+                      className={s.reqCopyBtn}
+                      data-copied={copiedReqIdx === idx ? "" : undefined}
+                      onClick={() => handleCopyReq(reqLine, idx)}
+                      aria-label={`Copy HTTP request ${idx + 1}`}
+                    >
+                      {copiedReqIdx === idx ? "Copied" : "Copy"}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+
           {report.summary && (
             <section className={s.summary}>
               <h2 style={{ marginTop: 0 }}>Summary</h2>
@@ -197,6 +255,26 @@ export default function ReportPage() {
           >
             Analyze in Local Workbench →
           </Link>
+
+          <div className={s.sideExportRow}>
+            <button type="button" className={s.sideExportBtn} onClick={handleExportMd}>
+              {exportedMd ? "Saved .md" : "Download .md"}
+            </button>
+            <button
+              type="button"
+              className={s.sideExportBtn}
+              onClick={() => downloadJson(`boresight-report-${report.id}.json`, report)}
+            >
+              Download .json
+            </button>
+            <Link
+              className={s.sideExportBtn}
+              to={`/?lens=semantic&report=${report.id}`}
+              title="Open this report in the 2D Semantic Starburst view"
+            >
+              Starburst →
+            </Link>
+          </div>
 
           <dl>
             {prog && (

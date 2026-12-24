@@ -25,6 +25,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import tempfile
 import urllib.parse
 import xml.etree.ElementTree as ET
 import zipfile
@@ -46,9 +47,17 @@ from ._db import (
 )
 from .indexer import CLASSES
 
-USER_AGENT = "boresight-ingest/0.1"
-TMP_ROOT = Path("/tmp/boresight-lateral")
+USER_AGENT = "boresight-ingest/0.3"
 MAX_CHUNK_CHARS = 2500
+_XML_UNSAFE_RE = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)\b", re.I)
+_WSTG_ID_RE = re.compile(r"\bWSTG-[A-Z]{4}-\d{2}\b")
+
+
+def _safe_xml_fromstring(raw: bytes | str) -> ET.Element:
+    raw_bytes = raw.encode("utf-8") if isinstance(raw, str) else raw
+    if _XML_UNSAFE_RE.search(raw_bytes[:65536]):
+        raise ValueError("Refusing to parse XML with DOCTYPE/ENTITY declarations")
+    return ET.fromstring(raw_bytes)
 
 ALL_LATERAL_SOURCES = (
     "MITRE-ATTACK",
@@ -468,7 +477,7 @@ def _fetch_mitre_cwe(client: httpx.Client) -> list[tuple[str, str, str | None, s
             return []
         raw_xml = zf.read(xml_names[0])
 
-    root = ET.fromstring(raw_xml)
+    root = _safe_xml_fromstring(raw_xml)
     ns_match = re.match(r"\{([^}]+)\}", root.tag)
     ns = f"{{{ns_match.group(1)}}}" if ns_match else ""
 
@@ -547,7 +556,7 @@ def _fetch_mitre_capec(client: httpx.Client) -> list[tuple[str, str, str | None,
     resp = client.get(CAPEC_XML_URL, timeout=60.0)
     resp.raise_for_status()
 
-    root = ET.fromstring(resp.content)
+    root = _safe_xml_fromstring(resp.content)
     ns_match = re.match(r"\{([^}]+)\}", root.tag)
     ns = f"{{{ns_match.group(1)}}}" if ns_match else ""
     class_names = {cid: cname for cid, cname, _ in CLASSES}
@@ -617,9 +626,9 @@ def _fetch_mitre_capec(client: httpx.Client) -> list[tuple[str, str, str | None,
 # ---------------------------------------------------------------------------
 # 4. OWASP CheatSheetSeries (sparse `cheatsheets/`)
 # ---------------------------------------------------------------------------
-def _fetch_owasp_cheatsheets() -> list[tuple[str, str, str | None, str, str, str]]:
+def _fetch_owasp_cheatsheets(tmp_root: Path) -> list[tuple[str, str, str | None, str, str, str]]:
     source = "OWASP-CheatSheets"
-    work = TMP_ROOT / "owasp-cheatsheets"
+    work = tmp_root / "owasp-cheatsheets"
     _git_sparse_clone(OWASP_CS_REPO, work, ("cheatsheets",))
     cs_dir = work / "cheatsheets"
     rows: list[tuple[str, str, str | None, str, str, str]] = []
@@ -642,9 +651,9 @@ def _fetch_owasp_cheatsheets() -> list[tuple[str, str, str | None, str, str, str
 # ---------------------------------------------------------------------------
 # 5. OWASP WSTG (sparse `document/`)
 # ---------------------------------------------------------------------------
-def _fetch_owasp_wstg() -> list[tuple[str, str, str | None, str, str, str]]:
+def _fetch_owasp_wstg(tmp_root: Path) -> list[tuple[str, str, str | None, str, str, str]]:
     source = "OWASP-WSTG"
-    work = TMP_ROOT / "owasp-wstg"
+    work = tmp_root / "owasp-wstg"
     _git_sparse_clone(OWASP_WSTG_REPO, work, ("document",))
     doc_dir = work / "document"
     rows: list[tuple[str, str, str | None, str, str, str]] = []
@@ -664,6 +673,8 @@ def _fetch_owasp_wstg() -> list[tuple[str, str, str | None, str, str, str]]:
                 continue
             rel = md.relative_to(work).as_posix()
             raw = md.read_text(encoding="utf-8", errors="replace")
+            wstg_m = _WSTG_ID_RE.search(raw[:4096])
+            wstg_id = wstg_m.group(0) if wstg_m else None
             title_stem = md.stem.replace("_", " ").strip()
             chunks = chunk_markdown_fence_aware(
                 raw, fallback_path=title_stem, max_chars=MAX_CHUNK_CHARS, min_chars=140, max_chunks=5
@@ -675,6 +686,10 @@ def _fetch_owasp_wstg() -> list[tuple[str, str, str | None, str, str, str]]:
             for sec_path, anchor, body in chunks:
                 url = f"{base_url}#{anchor}" if anchor else base_url
                 path_label = title_stem if sec_path == title_stem else f"{title_stem} > {sec_path}"
+                if wstg_id and wstg_id not in path_label:
+                    path_label = f"{wstg_id}: {path_label}"
+                if wstg_id and wstg_id not in body:
+                    body = f"ID: {wstg_id}\n\n{body}"
                 rows.append((source, topic, cls, path_label, body, url))
     return rows
 
@@ -693,9 +708,9 @@ def _gtfobins_topic_and_class(funcs: list[str]) -> tuple[str, str]:
     return "GTFOBins / Living-off-the-Land Primitives", "ACL"
 
 
-def _fetch_gtfobins() -> list[tuple[str, str, str | None, str, str, str]]:
+def _fetch_gtfobins(tmp_root: Path) -> list[tuple[str, str, str | None, str, str, str]]:
     source = "GTFOBins"
-    work = TMP_ROOT / "gtfobins"
+    work = tmp_root / "gtfobins"
     _git_sparse_clone(GTFOBINS_REPO, work, ("_gtfobins",))
     gdir = work / "_gtfobins"
     rows: list[tuple[str, str, str | None, str, str, str]] = []
@@ -752,9 +767,9 @@ def _fetch_gtfobins() -> list[tuple[str, str, str | None, str, str, str]]:
 # ---------------------------------------------------------------------------
 # 7. LOLBAS (`yml/**/*.yml`)
 # ---------------------------------------------------------------------------
-def _fetch_lolbas() -> list[tuple[str, str, str | None, str, str, str]]:
+def _fetch_lolbas(tmp_root: Path) -> list[tuple[str, str, str | None, str, str, str]]:
     source = "LOLBAS"
-    work = TMP_ROOT / "lolbas"
+    work = tmp_root / "lolbas"
     _git_sparse_clone(LOLBAS_REPO, work, ("yml",))
     ydir = work / "yml"
     rows: list[tuple[str, str, str | None, str, str, str]] = []
@@ -804,9 +819,9 @@ def _fetch_lolbas() -> list[tuple[str, str, str | None, str, str, str]]:
 # ---------------------------------------------------------------------------
 # 8. HackTricks (strictly sparse clone of high-signal `.md` subdirs)
 # ---------------------------------------------------------------------------
-def _fetch_hacktricks(max_total_rows: int = 2000) -> list[tuple[str, str, str | None, str, str, str]]:
+def _fetch_hacktricks(tmp_root: Path, max_total_rows: int = 2000) -> list[tuple[str, str, str | None, str, str, str]]:
     source = "HackTricks"
-    work = TMP_ROOT / "hacktricks"
+    work = tmp_root / "hacktricks"
     _git_sparse_clone(HACKTRICKS_REPO, work, HACKTRICKS_SPARSE_DIRS)
 
     dir_meta = (
@@ -862,9 +877,9 @@ def _fetch_hacktricks(max_total_rows: int = 2000) -> list[tuple[str, str, str | 
 # ---------------------------------------------------------------------------
 # 9. SigmaHQ Detection Rules (sparse web/cloud/application/network/identity)
 # ---------------------------------------------------------------------------
-def _fetch_sigmahq(max_total_rows: int = 1200) -> list[tuple[str, str, str | None, str, str, str]]:
+def _fetch_sigmahq(tmp_root: Path, max_total_rows: int = 1200) -> list[tuple[str, str, str | None, str, str, str]]:
     source = "SigmaHQ"
-    work = TMP_ROOT / "sigmahq"
+    work = tmp_root / "sigmahq"
     _git_sparse_clone(SIGMA_REPO, work, SIGMA_SPARSE_DIRS)
 
     level_rank = {"critical": 4, "high": 3, "medium": 2, "low": 1}
@@ -1031,21 +1046,22 @@ def ingest_lateral(
     errors: dict[str, str] = {}
     total_inserted = 0
 
+    tmp_ctx = tempfile.TemporaryDirectory(prefix="boresight-lateral-")
+    tmp_root = Path(tmp_ctx.name)
     try:
         known_cves = {r[0].upper() for r in conn.execute("SELECT id FROM cves").fetchall()}
-        TMP_ROOT.mkdir(parents=True, exist_ok=True)
 
         with httpx.Client(timeout=45.0, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as client:
             fetchers: dict[str, Any] = {
                 "MITRE-ATTACK": lambda: _fetch_mitre_attack(client),
                 "MITRE-CWE": lambda: _fetch_mitre_cwe(client),
                 "MITRE-CAPEC": lambda: _fetch_mitre_capec(client),
-                "OWASP-CheatSheets": _fetch_owasp_cheatsheets,
-                "OWASP-WSTG": _fetch_owasp_wstg,
-                "GTFOBins": _fetch_gtfobins,
-                "LOLBAS": _fetch_lolbas,
-                "HackTricks": _fetch_hacktricks,
-                "SigmaHQ": _fetch_sigmahq,
+                "OWASP-CheatSheets": lambda: _fetch_owasp_cheatsheets(tmp_root),
+                "OWASP-WSTG": lambda: _fetch_owasp_wstg(tmp_root),
+                "GTFOBins": lambda: _fetch_gtfobins(tmp_root),
+                "LOLBAS": lambda: _fetch_lolbas(tmp_root),
+                "HackTricks": lambda: _fetch_hacktricks(tmp_root),
+                "SigmaHQ": lambda: _fetch_sigmahq(tmp_root),
                 "Exploit-DB": lambda: _fetch_exploitdb(client, known_cves),
             }
 
@@ -1096,5 +1112,4 @@ def ingest_lateral(
         }
     finally:
         conn.close()
-        if TMP_ROOT.exists():
-            shutil.rmtree(TMP_ROOT, ignore_errors=True)
+        tmp_ctx.cleanup()

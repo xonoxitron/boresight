@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import type { RefObject } from "react";
 import { money, num } from "@/lib/format";
+import { useTheme } from "@/lib/ThemeContext";
 import type {
   DeckSelection,
   SemanticCluster,
@@ -14,6 +15,7 @@ import {
   clamp,
   classColor,
   classShort,
+  getOpticalCanvasColors,
   hexToRgba,
   sevColor,
   sourceColor,
@@ -87,6 +89,8 @@ export default function SemanticMapLens({
   onSelect: (sel: DeckSelection) => void;
   onClearClassFilter: () => void;
 }) {
+  const { theme } = useTheme();
+  const pal = useMemo(() => getOpticalCanvasColors(theme), [theme]);
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [size, setSize] = useState({ w: 1000, h: 680 });
@@ -282,7 +286,7 @@ export default function SemanticMapLens({
     const gridSteps = [-1, -0.75, -0.5, -0.25, 0, 0.25, 0.5, 0.75, 1];
     ctx.save();
     ctx.font = '500 10px "Recursive", ui-monospace, monospace';
-    ctx.fillStyle = "rgba(145, 138, 119, 0.55)";
+    ctx.fillStyle = pal.gridText;
 
     for (const g of gridSteps) {
       const [gx] = worldToScreen(g, 0, cam, w, h);
@@ -291,21 +295,21 @@ export default function SemanticMapLens({
 
       if (gx >= 0 && gx <= w) {
         ctx.beginPath();
-        ctx.strokeStyle = isAxis ? "rgba(77, 72, 57, 0.62)" : "rgba(50, 47, 37, 0.34)";
+        ctx.strokeStyle = isAxis ? pal.gridAxis : pal.gridLine;
         ctx.lineWidth = isAxis ? 1 : 0.75;
         if (!isAxis) ctx.setLineDash([2, 5]);
         else ctx.setLineDash([]);
         ctx.moveTo(gx, 0);
         ctx.lineTo(gx, h);
         ctx.stroke();
-        if (Math.abs(g) <= 0.75 && g !== 0) {
+        if (Math.abs(g) <= 0.75 && g !== 0 && gx > 165) {
           ctx.fillText(g > 0 ? `+${g.toFixed(2)}` : g.toFixed(2), gx + 4, 14);
         }
       }
 
       if (gy >= 0 && gy <= h) {
         ctx.beginPath();
-        ctx.strokeStyle = isAxis ? "rgba(77, 72, 57, 0.62)" : "rgba(50, 47, 37, 0.34)";
+        ctx.strokeStyle = isAxis ? pal.gridAxis : pal.gridLine;
         ctx.lineWidth = isAxis ? 1 : 0.75;
         if (!isAxis) ctx.setLineDash([2, 5]);
         else ctx.setLineDash([]);
@@ -323,7 +327,7 @@ export default function SemanticMapLens({
     const [ox, oy] = worldToScreen(0, 0, cam, w, h);
     if (ox > -80 && ox < w + 80 && oy > -80 && oy < h + 80) {
       ctx.beginPath();
-      ctx.strokeStyle = "rgba(145, 138, 119, 0.28)";
+      ctx.strokeStyle = pal.ringStroke;
       ctx.lineWidth = 1;
       ctx.arc(ox, oy, 16, 0, Math.PI * 2);
       ctx.stroke();
@@ -332,7 +336,7 @@ export default function SemanticMapLens({
     // Axis variance headers (placed clear of Y-tick labels at x=8..44)
     if (data?.meta) {
       const [v1, v2] = data.meta.variance_explained;
-      ctx.fillStyle = "rgba(145, 138, 119, 0.68)";
+      ctx.fillStyle = pal.gridText;
       ctx.textAlign = "right";
       ctx.fillText(`PC1 (${(v1 * 100).toFixed(1)}% var) ->`, w - 16, h - 54);
       ctx.textAlign = "left";
@@ -351,18 +355,22 @@ export default function SemanticMapLens({
     const ptRadius = clamp(1.35 + Math.log2(Math.max(1, cam.z)) * 0.65, 1.35, 4.4);
 
     // 2. Render H1 Report Nebula (kind === 0)
-    const baseAlpha = starburstActive ? 0.16 : clamp(0.62 + (cam.z - 1) * 0.08, 0.62, 0.92);
+    const baseAlpha = starburstActive
+      ? theme === "light"
+        ? 0.22
+        : 0.16
+      : clamp((theme === "light" ? 0.72 : 0.62) + (cam.z - 1) * 0.08, 0.62, 0.94);
     for (let i = 0; i < filteredPoints.length; i++) {
       const pt = filteredPoints[i];
       if (pt.kind !== 0) continue;
       const [sx, sy] = worldToScreen(pt.x, pt.y, cam, w, h);
       if (sx < -8 || sx > w + 8 || sy < -8 || sy > h + 8) continue;
 
-      let fill = "#CFC5AE";
-      if (colorMode === "class") fill = classColor(pt.clsId);
-      else if (colorMode === "severity") fill = sevColor(pt.sevIdx);
-      else if (colorMode === "bounty") fill = bountyColor(pt.bounty);
-      else fill = sourceColor(pt.src, 0);
+      let fill = pal.inkSoft;
+      if (colorMode === "class") fill = classColor(pt.clsId, theme);
+      else if (colorMode === "severity") fill = sevColor(pt.sevIdx, theme);
+      else if (colorMode === "bounty") fill = bountyColor(pt.bounty, theme);
+      else fill = sourceColor(pt.src, 0, theme);
 
       const isNeighbor = typeof pt.id === "number" && neighborIds.has(pt.id);
       const isSelected = typeof pt.id === "number" && pt.id === selReportId;
@@ -382,15 +390,15 @@ export default function SemanticMapLens({
     // 3. Render Lateral Corpora Diamonds (kind === 1)
     if (showLateral) {
       const dr = clamp(3.6 + Math.log2(Math.max(1, cam.z)) * 0.65, 3.6, 6.5);
-      ctx.globalAlpha = starburstActive ? 0.35 : 0.9;
+      ctx.globalAlpha = starburstActive ? 0.35 : 0.92;
       ctx.lineWidth = 1;
-      ctx.strokeStyle = "#11110E";
+      ctx.strokeStyle = pal.bg;
       for (let i = 0; i < filteredPoints.length; i++) {
         const pt = filteredPoints[i];
         if (pt.kind !== 1) continue;
         const [sx, sy] = worldToScreen(pt.x, pt.y, cam, w, h);
         if (sx < -10 || sx > w + 10 || sy < -10 || sy > h + 10) continue;
-        ctx.fillStyle = colorMode === "class" ? classColor(pt.clsId) : sourceColor(pt.src, 1);
+        ctx.fillStyle = colorMode === "class" ? classColor(pt.clsId, theme) : sourceColor(pt.src, 1, theme);
         ctx.beginPath();
         ctx.moveTo(sx, sy - dr);
         ctx.lineTo(sx + dr, sy);
@@ -405,16 +413,16 @@ export default function SemanticMapLens({
     // 4. Render CISA KEV CVE Crimson Rings (kind === 2) - crisp & translucent at 1x so underlying nebula stays legible
     if (showKev) {
       const kr = clamp(2.1 + Math.log2(Math.max(1, cam.z)) * 0.85, 2.1, 5.4);
-      ctx.globalAlpha = starburstActive ? 0.28 : clamp(0.62 + (cam.z - 1) * 0.14, 0.62, 0.94);
+      ctx.globalAlpha = starburstActive ? 0.3 : clamp(0.68 + (cam.z - 1) * 0.14, 0.68, 0.95);
       for (let i = 0; i < filteredPoints.length; i++) {
         const pt = filteredPoints[i];
         if (pt.kind !== 2) continue;
         const [sx, sy] = worldToScreen(pt.x, pt.y, cam, w, h);
         if (sx < -10 || sx > w + 10 || sy < -10 || sy > h + 10) continue;
         ctx.beginPath();
-        ctx.fillStyle = "rgba(17, 17, 14, 0.55)";
-        ctx.strokeStyle = "#FF3B30";
-        ctx.lineWidth = cam.z >= 2 ? 1.45 : 1.1;
+        ctx.fillStyle = pal.kevFill;
+        ctx.strokeStyle = pal.kev;
+        ctx.lineWidth = cam.z >= 2 ? 1.45 : 1.15;
         ctx.arc(sx, sy, kr, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
@@ -424,6 +432,7 @@ export default function SemanticMapLens({
     ctx.globalAlpha = 1;
 
     // 5. Render Optical Starburst for Selected Report + Semantic Neighbors + Cross-Domain Lateral Vectors
+    const starburstAvoidRects: { x: number; y: number; w: number; h: number }[] = [];
     if (selReportId !== null) {
       const centerPt = pointByReportId.get(selReportId);
       const selX = selection?.kind === "report" ? selection.x : undefined;
@@ -449,15 +458,15 @@ export default function SemanticMapLens({
             ctx.save();
             ctx.setLineDash([3, 3]);
             ctx.beginPath();
-            ctx.strokeStyle = "rgba(94, 201, 139, 0.52)";
+            ctx.strokeStyle = hexToRgba(pal.local, 0.62);
             ctx.lineWidth = 1.25;
             ctx.moveTo(sx0, sy0);
             ctx.lineTo(lx, ly);
             ctx.stroke();
             ctx.setLineDash([]);
             // Emerald diamond target
-            ctx.fillStyle = "#5EC98B";
-            ctx.strokeStyle = "#11110E";
+            ctx.fillStyle = pal.local;
+            ctx.strokeStyle = pal.bg;
             ctx.lineWidth = 1.2;
             ctx.beginPath();
             ctx.moveTo(lx, ly - 5);
@@ -493,7 +502,7 @@ export default function SemanticMapLens({
 
             // Outer glow ray
             ctx.beginPath();
-            ctx.strokeStyle = hexToRgba("#FF622E", 0.24 * strength);
+            ctx.strokeStyle = hexToRgba(pal.signal, 0.24 * strength);
             ctx.lineWidth = 4.2;
             ctx.moveTo(sx0, sy0);
             ctx.quadraticCurveTo(cpx, cpy, sx1, sy1);
@@ -501,7 +510,7 @@ export default function SemanticMapLens({
 
             // Crisp core vector
             ctx.beginPath();
-            ctx.strokeStyle = i < 3 ? "#FF622E" : "#5EC98B";
+            ctx.strokeStyle = i < 3 ? pal.signal : pal.local;
             ctx.lineWidth = i < 3 ? 1.6 : 1.15;
             ctx.moveTo(sx0, sy0);
             ctx.quadraticCurveTo(cpx, cpy, sx1, sy1);
@@ -509,8 +518,8 @@ export default function SemanticMapLens({
 
             // Neighbor target lock dot
             ctx.beginPath();
-            ctx.fillStyle = i < 3 ? "#FF622E" : "#5EC98B";
-            ctx.strokeStyle = "#11110E";
+            ctx.fillStyle = i < 3 ? pal.signal : pal.local;
+            ctx.strokeStyle = pal.bg;
             ctx.lineWidth = 1.5;
             ctx.arc(sx1, sy1, 4.6, 0, Math.PI * 2);
             ctx.fill();
@@ -526,35 +535,37 @@ export default function SemanticMapLens({
                 const tw = ctx.measureText(tag).width + 10;
                 const bx = clamp(sx1 + 11, 8, w - tw - 8);
                 const by = clamp(sy1 - 12, 8, h - 56);
-                ctx.fillStyle = "rgba(17, 17, 14, 0.9)";
-                ctx.strokeStyle = i < 3 ? "rgba(255, 98, 46, 0.65)" : "rgba(94, 201, 139, 0.55)";
+                ctx.fillStyle = pal.badgeBg;
+                ctx.strokeStyle = i < 3 ? hexToRgba(pal.signal, 0.65) : hexToRgba(pal.local, 0.55);
                 ctx.lineWidth = 1;
                 ctx.beginPath();
                 ctx.roundRect(bx, by, tw, 17, 3);
                 ctx.fill();
                 ctx.stroke();
-                ctx.fillStyle = "#EFE6D0";
+                ctx.fillStyle = pal.ink;
                 ctx.textBaseline = "middle";
                 ctx.fillText(tag, bx + 5, by + 8.8);
+                starburstAvoidRects.push({ x: bx - 4, y: by - 4, w: tw + 8, h: 25 });
               }
             }
           }
         }
 
         // Boresight optical reticle lock on selected report
+        starburstAvoidRects.push({ x: sx0 - 24, y: sy0 - 24, w: 48, h: 48 });
         ctx.save();
         ctx.translate(sx0, sy0);
         ctx.beginPath();
-        ctx.fillStyle = "rgba(255, 98, 46, 0.16)";
+        ctx.fillStyle = hexToRgba(pal.signal, 0.16);
         ctx.arc(0, 0, 17, 0, Math.PI * 2);
         ctx.fill();
         ctx.beginPath();
-        ctx.strokeStyle = "#FF622E";
+        ctx.strokeStyle = pal.signal;
         ctx.lineWidth = 1.5;
         ctx.arc(0, 0, 12, 0, Math.PI * 2);
         ctx.stroke();
         ctx.beginPath();
-        ctx.strokeStyle = "#EFE6D0";
+        ctx.strokeStyle = pal.ink;
         ctx.lineWidth = 1.25;
         ctx.moveTo(0, -18);
         ctx.lineTo(0, -8);
@@ -566,7 +577,7 @@ export default function SemanticMapLens({
         ctx.lineTo(18, 0);
         ctx.stroke();
         ctx.beginPath();
-        ctx.fillStyle = "#FF622E";
+        ctx.fillStyle = pal.signal;
         ctx.arc(0, 0, 3.8, 0, Math.PI * 2);
         ctx.fill();
         ctx.restore();
@@ -601,7 +612,7 @@ export default function SemanticMapLens({
         let bx = clamp(cx - bw * 0.5, minX, maxX - bw);
         let by = clamp(cy - bh * 0.5, minY, maxY - bh);
 
-        // Spiral-step AABB collision avoidance so ZERO labels overlap
+        // Spiral-step AABB collision avoidance so ZERO labels overlap (including starburst pills!)
         const collides = (x: number, y: number) =>
           placed.some(
             (p) =>
@@ -609,6 +620,13 @@ export default function SemanticMapLens({
               x + bw + 5 > p.bx &&
               y < p.by + p.bh + 4 &&
               y + bh + 4 > p.by,
+          ) ||
+          starburstAvoidRects.some(
+            (r) =>
+              x < r.x + r.w &&
+              x + bw > r.x &&
+              y < r.y + r.h &&
+              y + bh > r.y,
           );
 
         if (collides(bx, by)) {
@@ -655,14 +673,14 @@ export default function SemanticMapLens({
         const isSelClass =
           selection?.kind === "class" && selection.id.toUpperCase() === b.cluster.id.toUpperCase();
         const isHovClass = hover?.cluster?.id === b.cluster.id;
-        const col = classColor(b.cluster.id);
+        const col = classColor(b.cluster.id, theme);
 
         // Subtle leader line if nudged from exact centroid
         const midX = b.bx + b.bw * 0.5;
         const midY = b.by + b.bh * 0.5;
         if (Math.hypot(midX - b.cx, midY - b.cy) > 14) {
           ctx.beginPath();
-          ctx.strokeStyle = hexToRgba(col, isSelClass || isHovClass ? 0.85 : 0.35);
+          ctx.strokeStyle = hexToRgba(col, isSelClass || isHovClass ? 0.85 : 0.42);
           ctx.lineWidth = 1;
           ctx.moveTo(b.cx, b.cy);
           ctx.lineTo(midX, midY);
@@ -675,11 +693,11 @@ export default function SemanticMapLens({
         }
 
         ctx.fillStyle = isSelClass
-          ? "rgba(255, 98, 46, 0.2)"
+          ? pal.beaconSelBg
           : isHovClass
-            ? "rgba(32, 30, 24, 0.96)"
-            : "rgba(17, 17, 14, 0.84)";
-        ctx.strokeStyle = isSelClass ? "#FF622E" : isHovClass ? "#EFE6D0" : hexToRgba(col, 0.52);
+            ? pal.beaconHoverBg
+            : pal.beaconBg;
+        ctx.strokeStyle = isSelClass ? pal.signal : isHovClass ? pal.ink : hexToRgba(col, 0.58);
         ctx.lineWidth = isSelClass ? 1.5 : 1;
         ctx.beginPath();
         ctx.roundRect(b.bx, b.by, b.bw, b.bh, 4);
@@ -692,7 +710,7 @@ export default function SemanticMapLens({
         ctx.arc(b.bx + 9, b.by + b.bh * 0.5, 3, 0, Math.PI * 2);
         ctx.fill();
 
-        ctx.fillStyle = isSelClass || isHovClass ? "#EFE6D0" : "rgba(239, 230, 208, 0.92)";
+        ctx.fillStyle = isSelClass || isHovClass ? pal.ink : pal.inkSoft;
         ctx.textBaseline = "middle";
         ctx.textAlign = "left";
         ctx.fillText(b.label, b.bx + 16, b.by + b.bh * 0.5 + 0.5);
@@ -704,7 +722,7 @@ export default function SemanticMapLens({
     if (hover?.pt) {
       const [hsx, hsy] = worldToScreen(hover.pt.x, hover.pt.y, cam, w, h);
       ctx.beginPath();
-      ctx.strokeStyle = "#EFE6D0";
+      ctx.strokeStyle = pal.ink;
       ctx.lineWidth = 1.6;
       ctx.arc(hsx, hsy, ptRadius + 4.5, 0, Math.PI * 2);
       ctx.stroke();
@@ -723,6 +741,8 @@ export default function SemanticMapLens({
     pointByReportId,
     hover,
     worldToScreen,
+    theme,
+    pal,
   ]);
 
   drawRef.current = draw;

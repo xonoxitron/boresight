@@ -1,8 +1,8 @@
 """Dual MCP Transport (Streamable HTTP `POST /api/mcp` + Stdio `boresight mcp-stdio`).
 
-Both transports share the exact same JSON-RPC 2.0 dispatcher, 14 canonical
-`boresight_*` tools (plus `hexbrain_*` & unprefixed aliases), prompts, and
-hash-chained HMAC-SHA256 tool receipts.
+Both transports share the exact same JSON-RPC 2.0 dispatcher, 16 canonical
+`boresight_*` tools (plus `hexbrain_*` & unprefixed aliases), prompts,
+read-only `boresight://*` resources, and hash-chained HMAC-SHA256 tool receipts.
 """
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import sys
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
@@ -22,6 +22,42 @@ VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 MAX_BODY_BYTES = 65_536
 MAX_BATCH_SIZE = 10
 
+STATIC_RESOURCES: List[Dict[str, Any]] = [
+    {
+        "uri": "boresight://stats",
+        "name": "Boresight Corpus Statistics",
+        "description": "Live counts of local HackerOne reports, write-ups, lateral corpora, CVEs, subdomains, and Int8 vectors.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "boresight://classes",
+        "name": "Vulnerability Taxonomy Classes",
+        "description": "All 18 Boresight vulnerability classes with report volumes, paid bounties, and HackerOne weakness breakdown.",
+        "mimeType": "application/json",
+    },
+]
+
+RESOURCE_TEMPLATES: List[Dict[str, Any]] = [
+    {
+        "uriTemplate": "boresight://report/{id}",
+        "name": "HackerOne Disclosed Report",
+        "description": "Full local report metadata, summary, write-up, CVSS/CWE, and duplicate/bypass graph by report ID.",
+        "mimeType": "application/json",
+    },
+    {
+        "uriTemplate": "boresight://cve/{id}",
+        "name": "CVE Intelligence Record",
+        "description": "Full local CVE intelligence including CVSS, CWE, CISA KEV status, FIRST EPSS score, and Nuclei template.",
+        "mimeType": "application/json",
+    },
+    {
+        "uriTemplate": "boresight://program/{name}",
+        "name": "Program Vulnerability History",
+        "description": "Program-specific disclosed history, payout profile, rejection trends, and attack surface summary.",
+        "mimeType": "application/json",
+    },
+]
+
 
 def _ok(req_id: Any, result: Any) -> Dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
@@ -29,6 +65,105 @@ def _ok(req_id: Any, result: Any) -> Dict[str, Any]:
 
 def _fail(req_id: Any, code: int, message: str) -> Dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+
+def _read_resource(rt: ToolRuntime, uri: str) -> Dict[str, Any]:
+    clean = (uri or "").strip()
+    if not clean.startswith("boresight://") or "\x00" in clean or len(clean) > 512:
+        raise ValueError(f"Unsupported or invalid resource URI: {uri!r}")
+
+    parsed = urlparse(clean)
+    host = (parsed.netloc or "").strip().lower()
+    path_seg = unquote((parsed.path or "").lstrip("/")).strip()
+
+    if host == "stats" and not path_seg:
+        payload = {
+            "product": APP_NAME,
+            "version": __version__,
+            "offline": True,
+            "tools_count": len(TOOLS),
+            "corpus": rt.db.ingest_status(),
+            "embeddings": rt.search_engine.stats(),
+        }
+        return {
+            "contents": [
+                {
+                    "uri": "boresight://stats",
+                    "mimeType": "application/json",
+                    "text": json.dumps(payload, indent=2, ensure_ascii=False, default=str),
+                }
+            ]
+        }
+
+    if host == "classes" and not path_seg:
+        out = rt.execute("boresight_list_classes", {}, caller="mcp_resource", record_audit=False)
+        return {
+            "contents": [
+                {
+                    "uri": "boresight://classes",
+                    "mimeType": "application/json",
+                    "text": json.dumps(out["data"], indent=2, ensure_ascii=False, default=str),
+                }
+            ]
+        }
+
+    if host == "report" and path_seg:
+        if not path_seg.isdigit():
+            raise ValueError(f"Report resource ID must be numeric (got {path_seg!r}).")
+        out = rt.execute(
+            "boresight_get_report",
+            {"id": int(path_seg), "max_chars": 20000},
+            caller="mcp_resource",
+            record_audit=False,
+        )
+        return {
+            "contents": [
+                {
+                    "uri": f"boresight://report/{int(path_seg)}",
+                    "mimeType": "application/json",
+                    "text": json.dumps(out["data"], indent=2, ensure_ascii=False, default=str),
+                }
+            ]
+        }
+
+    if host == "cve" and path_seg:
+        out = rt.execute(
+            "boresight_get_cve",
+            {"id": path_seg.upper()},
+            caller="mcp_resource",
+            record_audit=False,
+        )
+        return {
+            "contents": [
+                {
+                    "uri": f"boresight://cve/{path_seg.upper()}",
+                    "mimeType": "application/json",
+                    "text": json.dumps(out["data"], indent=2, ensure_ascii=False, default=str),
+                }
+            ]
+        }
+
+    if host == "program" and path_seg:
+        out = rt.execute(
+            "boresight_get_program_history",
+            {"program": path_seg, "limit": 10},
+            caller="mcp_resource",
+            record_audit=False,
+        )
+        return {
+            "contents": [
+                {
+                    "uri": clean,
+                    "mimeType": "application/json",
+                    "text": json.dumps(out["data"], indent=2, ensure_ascii=False, default=str),
+                }
+            ]
+        }
+
+    raise ValueError(
+        f"Unknown resource URI {uri!r}. Supported: boresight://stats, boresight://classes, "
+        "boresight://report/{id}, boresight://cve/{id}, boresight://program/{name}."
+    )
 
 
 def handle_rpc_message(
@@ -57,7 +192,11 @@ def handle_rpc_message(
             req_id,
             {
                 "protocolVersion": ver,
-                "capabilities": {"tools": {"listChanged": False}, "prompts": {"listChanged": False}},
+                "capabilities": {
+                    "tools": {"listChanged": False},
+                    "prompts": {"listChanged": False},
+                    "resources": {"subscribe": False, "listChanged": False},
+                },
                 "serverInfo": {"name": "boresight", "title": APP_NAME, "version": __version__},
                 "instructions": INSTRUCTIONS,
             },
@@ -103,7 +242,13 @@ def handle_rpc_message(
             out = rt.execute(tool.name, arguments, caller=caller, record_audit=True)
             structured = out["data"]
             if isinstance(structured, dict) and out.get("receipt"):
-                structured = {**structured, "_receipt": {"receipt_id": out["receipt"]["receipt_id"], "receipt_hmac": out["receipt"]["receipt_hmac"]}}
+                structured = {
+                    **structured,
+                    "_receipt": {
+                        "receipt_id": out["receipt"]["receipt_id"],
+                        "receipt_hmac": out["receipt"]["receipt_hmac"],
+                    },
+                }
             return _ok(
                 req_id,
                 {
@@ -125,7 +270,22 @@ def handle_rpc_message(
             )
 
     if method == "resources/list":
-        return _ok(req_id, {"resources": []})
+        return _ok(req_id, {"resources": list(STATIC_RESOURCES)})
+
+    if method == "resources/templates/list":
+        return _ok(req_id, {"resourceTemplates": list(RESOURCE_TEMPLATES)})
+
+    if method == "resources/read":
+        uri = str(params.get("uri") or "")
+        if not uri:
+            return _fail(req_id, -32602, "uri is required for resources/read.")
+        try:
+            return _ok(req_id, _read_resource(rt, uri))
+        except (ValueError, ToolError) as exc:
+            return _fail(req_id, -32602, str(exc))
+        except Exception as exc:
+            sys.stderr.write(f"[mcp:{caller}] resources/read({uri}) failed: {exc}\n")
+            return _fail(req_id, -32603, "Failed to read resource.")
 
     if method == "prompts/list":
         return _ok(

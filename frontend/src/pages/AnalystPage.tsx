@@ -9,6 +9,7 @@ import {
   getAgentSessions,
   streamSsePost,
 } from "@/lib/api";
+import { buildSessionMarkdown, downloadJson, downloadText, safeSlug } from "@/lib/export";
 import { useSystemHealth } from "@/lib/SystemContext";
 import type {
   AgentMessageRecord,
@@ -55,6 +56,7 @@ export default function AnalystPage() {
 
   const [sessions, setSessions] = useState<AgentSessionSummary[]>([]);
   const [sessionId, setSessionId] = useState<string | null>(searchParams.get("session"));
+  const [sessionReceipts, setSessionReceipts] = useState<ReceiptRecord[]>([]);
   const [chainValid, setChainValid] = useState<boolean | null>(null);
   const [program, setProgram] = useState(searchParams.get("program") || "");
   const [mode, setMode] = useState<"agent" | "ask">("agent");
@@ -64,6 +66,7 @@ export default function AnalystPage() {
   const [statusText, setStatusText] = useState("");
   const [lastTokPerSec, setLastTokPerSec] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [exportedMd, setExportedMd] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const streamRef = useRef<HTMLDivElement>(null);
@@ -81,6 +84,7 @@ export default function AnalystPage() {
       const detail = await getAgentSession(id);
       setSessionId(detail.session.id);
       setProgram(detail.session.program || "");
+      setSessionReceipts(detail.receipts);
       setChainValid(detail.chain_valid);
       // Group receipts with messages if tool messages are stored separately
       const receiptByTool = new Map<string, ReceiptRecord[]>();
@@ -131,6 +135,7 @@ export default function AnalystPage() {
   const startNew = () => {
     if (streaming) abortRef.current?.abort();
     setSessionId(null);
+    setSessionReceipts([]);
     setChainValid(null);
     setMessages([]);
     setError(null);
@@ -238,6 +243,13 @@ export default function AnalystPage() {
                     is_error: d.is_error,
                   }
                 : null;
+            if (rcpt) {
+              setSessionReceipts((prev) =>
+                prev.some((r) => r.receipt_id === rcpt.receipt_id && r.receipt_hmac === rcpt.receipt_hmac)
+                  ? prev
+                  : [...prev, rcpt],
+              );
+            }
             updateLast((m) => {
               const steps = [...(m.steps || [])];
               const idx = steps.findIndex(
@@ -304,6 +316,45 @@ export default function AnalystPage() {
   const isa = health?.asmie?.isa || "x86_64-avx2-fma";
   const modelName = health?.asmie?.model_id || "qwen2.5-coder-3b-instruct-q4_0";
   const lora = health?.asmie?.lora_id;
+  const embedderOnly = Boolean(health && health.asmie && !health.asmie.available);
+  const activeSession = sessions.find((x) => x.id === sessionId) || null;
+
+  const collectReceipts = (): ReceiptRecord[] => {
+    const merged: ReceiptRecord[] = [...sessionReceipts];
+    const seen = new Set(merged.map((r) => `${r.receipt_id}:${r.receipt_hmac}`));
+    for (const m of messages) {
+      for (const st of m.steps || []) {
+        if (st.receipt) {
+          const k = `${st.receipt.receipt_id}:${st.receipt.receipt_hmac}`;
+          if (!seen.has(k)) {
+            seen.add(k);
+            merged.push(st.receipt);
+          }
+        }
+      }
+    }
+    return merged;
+  };
+
+  const handleExportMd = () => {
+    const allRcpts = collectReceipts();
+    const md = buildSessionMarkdown(activeSession, messages, allRcpts, chainValid !== false);
+    const slug = safeSlug(activeSession?.title || program || sessionId || "session");
+    downloadText(`boresight-analyst-${slug}.md`, md);
+    setExportedMd(true);
+    window.setTimeout(() => setExportedMd(false), 1600);
+  };
+
+  const handleExportJson = () => {
+    const allRcpts = collectReceipts();
+    const slug = safeSlug(activeSession?.title || program || sessionId || "session");
+    downloadJson(`boresight-analyst-${slug}.json`, {
+      session: activeSession ?? { id: sessionId, mode, program: program || null },
+      chain_valid: chainValid !== false,
+      messages,
+      receipts: allRcpts,
+    });
+  };
 
   return (
     <Sheet here="analyst">
@@ -385,12 +436,29 @@ export default function AnalystPage() {
                   {lastTokPerSec.toFixed(1)} tok/s
                 </span>
               )}
+              {embedderOnly && (
+                <span className={s.hudChip} data-amber="">
+                  Embedder-Only Mode (LLM GGUF optional)
+                </span>
+              )}
             </div>
-            {chainValid !== null && (
-              <span className={s.hudChip} data-local={chainValid ? "" : undefined}>
-                {chainValid ? "HMAC Chain Verified ✓" : "Chain Unverified"}
-              </span>
-            )}
+            <div className={s.hudActions}>
+              {chainValid !== null && (
+                <span className={s.hudChip} data-local={chainValid ? "" : undefined}>
+                  {chainValid ? "HMAC Chain Verified ✓" : "Chain Unverified"}
+                </span>
+              )}
+              {messages.length > 0 && (
+                <>
+                  <button type="button" className={s.exportBtn} onClick={handleExportMd}>
+                    {exportedMd ? "Saved .md" : "Export .md"}
+                  </button>
+                  <button type="button" className={s.exportBtn} onClick={handleExportJson}>
+                    Export .json
+                  </button>
+                </>
+              )}
+            </div>
           </div>
 
           {/* Workflow Presets */}

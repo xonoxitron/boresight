@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import type { RefObject } from "react";
 import { num } from "@/lib/format";
+import { useTheme } from "@/lib/ThemeContext";
 import type { CveMatrixPoint, CveMatrixResponse, DeckSelection } from "@/lib/types";
 import type { ZoomHandle } from "./SemanticMapLens";
-import { clamp } from "./palette";
+import { clamp, getOpticalCanvasColors, hexToRgba } from "./palette";
 import s from "./deck.module.css";
 
 type ViewBounds = {
@@ -60,6 +61,8 @@ export default function CveRiskLens({
   onVisibleCount: (visible: number, total: number) => void;
   onSelect: (sel: DeckSelection) => void;
 }) {
+  const { theme } = useTheme();
+  const pal = useMemo(() => getOpticalCanvasColors(theme), [theme]);
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [size, setSize] = useState({ w: 1000, h: 680 });
@@ -221,7 +224,7 @@ export default function CveRiskLens({
     const bandTop = clamp(yTop, pad.top, pad.top + plotH);
     const bandBot = clamp(y10, pad.top, pad.top + plotH);
     if (bandBot > bandTop) {
-      ctx.fillStyle = "rgba(255, 59, 48, 0.045)";
+      ctx.fillStyle = pal.riskBand;
       ctx.fillRect(pad.left, bandTop, plotW, bandBot - bandTop);
     }
 
@@ -244,7 +247,7 @@ export default function CveRiskLens({
       if (gy < pad.top - 4 || gy > pad.top + plotH + 4) continue;
       const isCrit = logVal === -1;
       ctx.beginPath();
-      ctx.strokeStyle = isCrit ? "rgba(255, 59, 48, 0.36)" : "rgba(50, 47, 37, 0.55)";
+      ctx.strokeStyle = isCrit ? hexToRgba(pal.kev, 0.42) : pal.gridLine;
       ctx.lineWidth = isCrit ? 1.1 : 0.8;
       ctx.setLineDash(isCrit ? [4, 4] : [2, 4]);
       ctx.moveTo(pad.left, gy);
@@ -252,7 +255,7 @@ export default function CveRiskLens({
       ctx.stroke();
       ctx.setLineDash([]);
 
-      ctx.fillStyle = isCrit ? "#FF622E" : "#918A77";
+      ctx.fillStyle = isCrit ? pal.signal : pal.dim;
       ctx.textAlign = "right";
       ctx.fillText(label, pad.left - 8, gy);
     }
@@ -262,7 +265,7 @@ export default function CveRiskLens({
     ctx.translate(16, pad.top + plotH * 0.5);
     ctx.rotate(-Math.PI / 2);
     ctx.textAlign = "center";
-    ctx.fillStyle = "rgba(145, 138, 119, 0.72)";
+    ctx.fillStyle = pal.gridText;
     ctx.font = '600 9.5px "Recursive", ui-monospace, monospace';
     ctx.fillText("EPSS 30-DAY EXPLOIT PROBABILITY (LOG)", 0, 0);
     ctx.restore();
@@ -278,13 +281,13 @@ export default function CveRiskLens({
       const [gx] = dataToScreen(yr, b.yMin, b, w, h);
       if (gx < pad.left || gx > w - pad.right) continue;
       ctx.beginPath();
-      ctx.strokeStyle = "rgba(50, 47, 37, 0.42)";
+      ctx.strokeStyle = pal.gridLine;
       ctx.lineWidth = 0.8;
       ctx.moveTo(gx, pad.top);
       ctx.lineTo(gx, pad.top + plotH);
       ctx.stroke();
 
-      ctx.fillStyle = "#918A77";
+      ctx.fillStyle = pal.dim;
       ctx.textAlign = "center";
       ctx.textBaseline = "top";
       ctx.font = '500 10px "Recursive", ui-monospace, monospace';
@@ -292,7 +295,7 @@ export default function CveRiskLens({
     }
 
     // Crisp Axis Frame
-    ctx.strokeStyle = "#4D4839";
+    ctx.strokeStyle = pal.lineHi;
     ctx.lineWidth = 1;
     ctx.strokeRect(pad.left, pad.top, plotW, plotH);
 
@@ -305,7 +308,7 @@ export default function CveRiskLens({
     const selCveId = selection?.kind === "cve" ? selection.id.toUpperCase() : null;
     let selCoords: [number, number] | null = null;
 
-    // Layer A: Non-KEV, Non-Check (warm parchment/dim)
+    // Layer A: Non-KEV, Non-Check
     for (let i = 0; i < prepped.length; i++) {
       const { pt, x, y } = prepped[i];
       if (pt.kev || pt.has_check) continue;
@@ -313,7 +316,7 @@ export default function CveRiskLens({
       if (sx < pad.left - 6 || sx > w - pad.right + 6 || sy < pad.top - 6 || sy > pad.top + plotH + 6) continue;
       if (selCveId && pt.id.toUpperCase() === selCveId) selCoords = [sx, sy];
       const r = pt.cvss && pt.cvss >= 8 ? 2.6 : 1.9;
-      ctx.fillStyle = pt.cvss && pt.cvss >= 7 ? "rgba(230, 168, 58, 0.65)" : "rgba(145, 138, 119, 0.42)";
+      ctx.fillStyle = pt.cvss && pt.cvss >= 7 ? hexToRgba(pal.amber, 0.72) : hexToRgba(pal.dim, 0.48);
       ctx.beginPath();
       ctx.arc(sx, sy, r, 0, Math.PI * 2);
       ctx.fill();
@@ -327,7 +330,7 @@ export default function CveRiskLens({
       if (sx < pad.left - 8 || sx > w - pad.right + 8 || sy < pad.top - 8 || sy > pad.top + plotH + 8) continue;
       if (selCveId && pt.id.toUpperCase() === selCveId) selCoords = [sx, sy];
       const r = pt.cvss && pt.cvss >= 8 ? 3.4 : 2.7;
-      ctx.fillStyle = "rgba(255, 98, 46, 0.85)";
+      ctx.fillStyle = hexToRgba(pal.signal, 0.88);
       ctx.beginPath();
       ctx.arc(sx, sy, r, 0, Math.PI * 2);
       ctx.fill();
@@ -343,21 +346,21 @@ export default function CveRiskLens({
 
       if (pt.has_check) {
         ctx.beginPath();
-        ctx.fillStyle = "rgba(255, 59, 48, 0.22)";
+        ctx.fillStyle = hexToRgba(pal.kev, 0.22);
         ctx.arc(sx, sy, 6.2, 0, Math.PI * 2);
         ctx.fill();
 
         ctx.beginPath();
-        ctx.fillStyle = "#FF3B30";
-        ctx.strokeStyle = "#EFE6D0";
+        ctx.fillStyle = pal.kev;
+        ctx.strokeStyle = pal.ink;
         ctx.lineWidth = 0.8;
         ctx.arc(sx, sy, 3.6, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
       } else {
         ctx.beginPath();
-        ctx.fillStyle = "#11110E";
-        ctx.strokeStyle = "#FF3B30";
+        ctx.fillStyle = pal.bg;
+        ctx.strokeStyle = pal.kev;
         ctx.lineWidth = 1.65;
         ctx.arc(sx, sy, 3.6, 0, Math.PI * 2);
         ctx.fill();
@@ -368,13 +371,13 @@ export default function CveRiskLens({
     // 5. Optical Reticle Lock on Selected CVE
     if (selCoords) {
       const [sx, sy] = selCoords;
-      ctx.strokeStyle = "#FF622E";
+      ctx.strokeStyle = pal.signal;
       ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.arc(sx, sy, 11, 0, Math.PI * 2);
       ctx.stroke();
       ctx.beginPath();
-      ctx.strokeStyle = "#EFE6D0";
+      ctx.strokeStyle = pal.ink;
       ctx.lineWidth = 1.2;
       ctx.moveTo(sx, sy - 16);
       ctx.lineTo(sx, sy - 7);
@@ -390,14 +393,14 @@ export default function CveRiskLens({
     // Hover highlight ring
     if (hover) {
       ctx.beginPath();
-      ctx.strokeStyle = "#EFE6D0";
+      ctx.strokeStyle = pal.ink;
       ctx.lineWidth = 1.6;
       ctx.arc(hover.sx, hover.sy, 7, 0, Math.PI * 2);
       ctx.stroke();
     }
 
     ctx.restore();
-  }, [size, prepped, selection, hover, pad.left, pad.right, pad.top, pad.bottom, dataToScreen]);
+  }, [size, prepped, selection, hover, pad.left, pad.right, pad.top, pad.bottom, dataToScreen, pal]);
 
   drawRef.current = draw;
   useEffect(() => {

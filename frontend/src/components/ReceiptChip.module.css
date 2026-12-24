@@ -11,8 +11,8 @@
   gap: 6px;
   padding: 2px 8px;
   border-radius: 4px;
-  border: 1px solid rgba(94, 201, 139, 0.42);
-  background: rgba(94, 201, 139, 0.08);
+  border: 1px solid rgba(var(--local-rgb), 0.42);
+  background: rgba(var(--local-rgb), 0.08);
   color: var(--local);
   font-size: 0.6875rem;
   font-variation-settings: "MONO" 0.8;
@@ -21,14 +21,14 @@
 }
 
 .chip:hover {
-  background: rgba(94, 201, 139, 0.16);
+  background: rgba(var(--local-rgb), 0.16);
   border-color: var(--local);
 }
 
 .chip[data-error] {
   color: var(--kev);
-  border-color: rgba(255, 59, 48, 0.45);
-  background: rgba(255, 59, 48, 0.08);
+  border-color: rgba(var(--kev-rgb), 0.45);
+  background: rgba(var(--kev-rgb), 0.08);
 }
 
 .dot {
@@ -38,11 +38,44 @@
   background: currentColor;
 }
 
-.detail {
+.detailBox {
   padding: 10px 12px;
   background: var(--panel);
   border: 1px solid var(--line);
   border-left: 2px solid var(--local);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.detailActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.copyBtn {
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--raise);
+  color: var(--dim);
+  font-size: 0.66rem;
+  font-variation-settings: "MONO" 0.65;
+}
+
+.copyBtn:hover {
+  border-color: var(--line-hi);
+  color: var(--ink);
+}
+
+.copyBtn[data-copied] {
+  border-color: var(--local);
+  color: var(--local);
+}
+
+.detail {
+  margin: 0;
   font-size: 0.72rem;
   font-variation-settings: "MONO" 0.85;
   font-variant-numeric: tabular-nums;

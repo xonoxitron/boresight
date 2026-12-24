@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import Sheet from "@/components/Sheet";
 import Bars, { Sev } from "@/components/Bars";
+import { SkeletonRows } from "@/components/Skeleton";
 import { findCvesQuick, getCvesOverview } from "@/lib/api";
 import { num } from "@/lib/format";
 import type { CveDetail } from "@/lib/types";
@@ -73,7 +74,7 @@ export default function CvesPage() {
       </p>
 
       <div className={p.acts}>
-        <Link className={p.primary} to="/?view=cves">
+        <Link className={p.primary} to="/?lens=cves">
           Open CVE Risk Matrix on Command Deck
         </Link>
         <Link
@@ -129,7 +130,7 @@ export default function CvesPage() {
       )}
 
       {loading ? (
-        <p style={{ color: "var(--dim)" }}>Loading CVE library…</p>
+        <SkeletonRows rows={6} />
       ) : stats.total === 0 && stats.registered === 0 ? (
         <div className={p.emptyState}>No CVE feeds imported yet.</div>
       ) : (

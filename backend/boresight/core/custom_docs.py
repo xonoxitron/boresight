@@ -45,6 +45,7 @@ def _shape_doc(row: Any) -> Dict[str, Any]:
 def list_custom_docs(
     db: "Database",
     *,
+    q: Optional[str] = None,
     program: Optional[str] = None,
     vuln_class: Optional[str] = None,
     limit: int = 50,
@@ -52,6 +53,11 @@ def list_custom_docs(
 ) -> Dict[str, Any]:
     lim = min(max(int(limit) if limit is not None else 50, 1), 200)
     off = max(int(offset) if offset is not None else 0, 0)
+    if q and q.strip():
+        hits = search_custom_docs_fts(
+            db, q.strip(), program=program, vuln_class=vuln_class, limit=min(200, off + lim)
+        )
+        return {"total": len(hits), "docs": hits[off : off + lim]}
     where: List[str] = []
     args: List[Any] = []
     if program and program.strip():

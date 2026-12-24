@@ -1,4 +1,4 @@
-"""All 14 Boresight tools (11 HexBrainAI-parity + 3 Boresight vector/custom-doc upgrades).
+"""All 16 Boresight tools (11 HexBrainAI-parity + 3 vector/custom-doc + 2 hunt/enrich workflows).
 
 Every tool exposes canonical `boresight_*` names and transparently resolves
 `hexbrain_*` and unprefixed aliases. All tools operate 100% offline.
@@ -1830,8 +1830,51 @@ def _h_search_custom_docs(rt: ToolRuntime, a: Dict[str, Any]) -> Dict[str, Any]:
     return {"text": text, "data": {"total": len(docs), "docs": docs}}
 
 
+def _h_hunt_target(rt: ToolRuntime, a: Dict[str, Any]) -> Dict[str, Any]:
+    from .workflows import hunt_target
+
+    target = _str(a.get("target") or a.get("program"), max_len=200)
+    if not target:
+        raise ToolError('target is required, e.g. "Shopify" or "GitLab".')
+    focus = _str(a.get("focus"), max_len=240)
+    raw_tech = a.get("technologies") or a.get("tech")
+    tech: Optional[List[str]] = None
+    if isinstance(raw_tech, str):
+        tech = [t.strip() for t in raw_tech.split(",") if t.strip()]
+    elif isinstance(raw_tech, list):
+        tech = [str(t).strip() for t in raw_tech if str(t).strip()]
+    limit = _int(a.get("limit"), 8, 1, 20)
+    data = hunt_target(rt, target, focus=focus, tech=tech, limit=limit)
+    return {"text": data["dossier_md"], "data": data}
+
+
+def _h_enrich_findings(rt: ToolRuntime, a: Dict[str, Any]) -> Dict[str, Any]:
+    from .workflows import MAX_ENRICH_BYTES, enrich_findings
+
+    content = a.get("content") or a.get("payload")
+    if not isinstance(content, str) or not content.strip():
+        raise ToolError("content is required (Nuclei JSONL, Burp XML, SARIF 2.1.0, Nmap XML, or CycloneDX/SPDX JSON).")
+    fmt = _str(a.get("format"), max_len=32) or "auto"
+    fail_on = _str(a.get("fail_on"), max_len=32) or "none"
+    limit = _int(a.get("limit"), 3, 1, 10)
+    epss_threshold = _float(a.get("epss_threshold_pct"), 50.0, 0.0, 100.0)
+    try:
+        data = enrich_findings(
+            rt,
+            content,
+            fmt=fmt,
+            max_bytes=MAX_ENRICH_BYTES,
+            limit=limit,
+            fail_on=fail_on,
+            epss_threshold_pct=epss_threshold,
+        )
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+    return {"text": data["markdown"], "data": data}
+
+
 # ---------------------------------------------------------------------------
-# Tool Registry (14 Canonical Boresight Tools)
+# Tool Registry (16 Canonical Boresight Tools)
 # ---------------------------------------------------------------------------
 
 TOOLS: List[ToolDef] = [
@@ -2074,6 +2117,54 @@ TOOLS: List[ToolDef] = [
         },
         handler=_h_search_custom_docs,
     ),
+    ToolDef(
+        name="boresight_hunt_target",
+        title="Build a complete offline Target Attack Dossier",
+        description=(
+            "Synthesizes a 1-shot Target Attack Dossier combining HackerOne program history, payout quartiles, "
+            "over-represented classes, Chaos attack surface roots, stack CVEs + Nuclei commands, top H1 repro PoCs, "
+            "protection bypasses, and MITRE ATT&CK / OWASP WSTG / OWASP CheatSheets / SigmaHQ playbooks."
+        ),
+        input_schema={
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["target"],
+            "properties": {
+                "target": {"type": "string", "description": 'Target program, organization, or product name, e.g. "Shopify" or "GitLab".'},
+                "focus": {"type": "string", "description": 'Optional feature or bug class focus, e.g. "webhook SSRF" or "OAuth login".'},
+                "technologies": {
+                    "type": "array",
+                    "maxItems": 15,
+                    "items": {"type": "string"},
+                    "description": 'Optional detected software stack versions, e.g. ["nginx 1.24", "grafana 8.3.0"].',
+                },
+                "limit": _prop_limit(20, 8),
+            },
+        },
+        handler=_h_hunt_target,
+    ),
+    ToolDef(
+        name="boresight_enrich_findings",
+        title="Enrich scanner outputs & SBOMs offline (Nuclei/Burp/SARIF/Nmap/SBOM)",
+        description=(
+            "Parses Nuclei JSONL, Burp Suite XML, SARIF 2.1.0, Nmap XML, or CycloneDX/SPDX SBOM payloads 100% offline "
+            "with strict XXE protection, enriching every finding with CISA KEV/EPSS priority (P0-KEV..P3-INFO), "
+            "HackerOne precedents, empirical bounty median, ATT&CK/CWE/CAPEC, OWASP remediation, SigmaHQ rules, and SARIF output."
+        ),
+        input_schema={
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["content"],
+            "properties": {
+                "content": {"type": "string", "description": "Raw scanner output or SBOM text (Nuclei JSONL, Burp XML, SARIF, Nmap XML, CycloneDX/SPDX JSON)."},
+                "format": {"type": "string", "enum": ["auto", "nuclei", "burp", "sarif", "nmap", "sbom"], "default": "auto"},
+                "fail_on": {"type": "string", "enum": ["none", "kev", "critical", "high", "medium", "low"], "default": "none"},
+                "epss_threshold_pct": {"type": "number", "minimum": 0, "maximum": 100, "default": 50.0},
+                "limit": _prop_limit(10, 3),
+            },
+        },
+        handler=_h_enrich_findings,
+    ),
 ]
 
 INSTRUCTIONS = (
@@ -2082,8 +2173,8 @@ INSTRUCTIONS = (
     "OWASP WSTG, HackTricks, GTFOBins, LOLBAS, SigmaHQ detection rules, and Exploit-DB), CVE checks (CISA KEV, FIRST EPSS, Nuclei), "
     "program attack surfaces, hybrid Int8 semantic vector search, and private researcher notes. "
     "Use it to ground security testing, remediation, and detection in real disclosures and authoritative frameworks: "
-    "1) boresight_get_program_history for target baseline and rejection trends. "
-    "2) boresight_get_attack_surface for known subdomains (verify scope first). "
+    "1) boresight_hunt_target for a 1-shot Target Attack Dossier (or boresight_get_program_history + boresight_get_attack_surface). "
+    "2) boresight_enrich_findings to triage Nuclei JSONL, Burp XML, SARIF 2.1.0, Nmap XML, or CycloneDX/SPDX SBOMs against KEV/EPSS, H1 precedents, OWASP fixes, and SigmaHQ rules. "
     "3) boresight_plan_tests / boresight_semantic_search (with optional `scope` and `source`) for features, remediation, ATT&CK/CWE mapping, or detection rules; boresight_get_testing_playbook for classes; boresight_get_report to read full write-ups. "
     "4) boresight_find_payloads (with optional `source`, e.g. PayloadsAllTheThings, MITRE-ATTACK, OWASP-CheatSheets, OWASP-WSTG, HackTricks, GTFOBins, LOLBAS, SigmaHQ, Exploit-DB) and boresight_find_bypasses for getting past protections. "
     "5) boresight_find_cves / boresight_get_cve for detected software versions. "

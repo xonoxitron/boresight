@@ -1,6 +1,6 @@
-# Boresight Examples: Interactive Use-Case Matrix (63 Files Across 10 Tracks)
+# Boresight Examples: Interactive Use-Case Matrix (64 Files Across 10 Tracks)
 
-Boresight (`v0.2.0`) ships **63 runnable scripts, IDE MCP configs, polyglot C99/Go/Rust/Node.js consumers, Ollama/Anthropic protocol clients, scanner & `xonoxitron` ecosystem bridges, ML training recipes, and bare-metal ASMIE `v0.4.0` benchmarks** across 10 directories (`01_` through `10_`), plus a 1-command offline smoke runner ([`run_all_smoke.sh`](run_all_smoke.sh)).
+Boresight (`v0.3.0`) ships **64 runnable scripts, IDE MCP configs, polyglot C99/Go/Rust/Node.js consumers, OpenAI/Anthropic/Ollama tool-calling & MCP Resources clients, scanner & `xonoxitron` ecosystem bridges, ML training recipes, and bare-metal ASMIE `v0.4.0` benchmarks** across 10 directories (`01_` through `10_`), plus a 1-command offline smoke runner ([`run_all_smoke.sh`](run_all_smoke.sh)).
 
 Every default smoke script runs **100% offline (`BORESIGHT_OFFLINE=1`)** and leaves `data/boresight.db` completely untouched (`readonly=True` or isolated `/tmp` WAL-safe backups).
 
@@ -9,10 +9,10 @@ Every default smoke script runs **100% offline (`BORESIGHT_OFFLINE=1`)** and lea
 ## 1-Command Offline Smoke Runner (`run_all_smoke.sh`)
 
 ```bash
-# Fast deterministic offline suite across tracks 01_-10_ (C99, Go, Rust, Node 25, Python SDK, CLI, Stdio MCP, scanner & ecosystem bridges, Docker/CI audit, trainset audit, ONNX embedders)
+# Fast deterministic offline suite across tracks 01_-10_ (C99, Go, Rust, Node 25, Python SDK, CLI hunt/enrich, Stdio MCP, eval_retrieval --quick, scanner & ecosystem bridges, Docker/CI audit, trainset audit, ONNX embedders)
 bash examples/run_all_smoke.sh
 
-# Also spin up a temporary isolated localhost server on :18791 and test HTTP MCP, OpenAI /v1/embeddings, Ollama /api/*, Anthropic /v1/messages & curl cheatsheet
+# Also spin up a temporary isolated localhost server on :18791 and test HTTP MCP + Resources, OpenAI/Anthropic/Ollama tool calling, /api/v1/hunt, /api/v1/enrich, OpenAI /v1/embeddings & curl cheatsheet
 bash examples/run_all_smoke.sh --with-server
 
 # Also run live bare-metal ASMIE v0.4.0 Qwen2.5-Coder-3B examples (ASPX cache, JSON/ENUM FSM, .asml LoRA hot-swap, ReAct)
@@ -52,7 +52,7 @@ Or via the root `Makefile`: `make test-examples`.
 | **Stream `/api/v1/ask`, ReAct `/agent/run` & `/triage`** | `.venv/bin/python examples/05_openai_and_rest/03_local_ask_and_react_agent.py --mode ask` | [`05_openai_and_rest/03_local_ask_and_react_agent.py`](05_openai_and_rest/03_local_ask_and_react_agent.py) | Server + ASMIE · ~20 s |
 | **Run 11 `curl` recipes across REST, OpenAI & MCP** | `./examples/05_openai_and_rest/05_curl_cheatsheet.sh` | [`05_openai_and_rest/05_curl_cheatsheet.sh`](05_openai_and_rest/05_curl_cheatsheet.sh) | Needs `boresight serve` · ~2 s |
 | **Run a zero-server ReAct agent on `BoresightKB` + ASMIE** | `.venv/bin/python examples/06_agent_frameworks/01_custom_asmie_react_agent.py --dry-run` | [`06_agent_frameworks/01_custom_asmie_react_agent.py`](06_agent_frameworks/01_custom_asmie_react_agent.py) | Offline (`--dry-run` ~2 s; live ~30 s) |
-| **Wire all 14 tools into LangChain, CrewAI, AutoGen, OpenAI** | `.venv/bin/python examples/06_agent_frameworks/02_framework_tool_adapters.py` | [`06_agent_frameworks/02_framework_tool_adapters.py`](06_agent_frameworks/02_framework_tool_adapters.py) | Offline · ~2 s |
+| **Wire all tools into LangChain, CrewAI, AutoGen, OpenAI** | `.venv/bin/python examples/06_agent_frameworks/02_framework_tool_adapters.py` | [`06_agent_frameworks/02_framework_tool_adapters.py`](06_agent_frameworks/02_framework_tool_adapters.py) | Offline · ~2 s |
 | **Run an automated Red Team vs Blue Team tabletop** | `.venv/bin/python examples/06_agent_frameworks/03_red_blue_tabletop.py` | [`06_agent_frameworks/03_red_blue_tabletop.py`](06_agent_frameworks/03_red_blue_tabletop.py) | Offline · ~2 s (`--with-llm` ~25 s) |
 | **Query `ARAG v1` Int8 vectors in pure ISO C99 (`3.43 ms`)** | `make -C examples/07_portable_360_embed run && make -C examples/07_portable_360_embed clean` | [`07_portable_360_embed/c_arag_vector_search.c`](07_portable_360_embed/c_arag_vector_search.c) | Offline C99 · ~1 s |
 | **Query `ARAG v1` Int8 vectors in zero-dep Go (`7.98 ms`)** | `go run examples/07_portable_360_embed/go_arag_reader.go` | [`07_portable_360_embed/go_arag_reader.go`](07_portable_360_embed/go_arag_reader.go) | Offline Go · ~2 s |
@@ -71,10 +71,11 @@ Or via the root `Makefile`: `make test-examples`.
 | **Enrich Nuclei JSONL, Burp XML & SARIF 2.1.0 offline** | `.venv/bin/python examples/10_broad_compatibility/04_burp_nuclei_sarif_bridge.py` | [`10_broad_compatibility/04_burp_nuclei_sarif_bridge.py`](10_broad_compatibility/04_burp_nuclei_sarif_bridge.py) | Offline · ~2 s |
 | **Export bundles for `metamorph`, `bounty-report-studio` & `ebpf-sentinel`** | `.venv/bin/python examples/10_broad_compatibility/05_xonoxitron_ecosystem_bridge.py` | [`10_broad_compatibility/05_xonoxitron_ecosystem_bridge.py`](10_broad_compatibility/05_xonoxitron_ecosystem_bridge.py) | Offline · ~2 s |
 | **Audit Docker, Compose & systemd hardening + headless CI** | `./examples/10_broad_compatibility/06_docker_and_ci_quickstart.sh` | [`10_broad_compatibility/06_docker_and_ci_quickstart.sh`](10_broad_compatibility/06_docker_and_ci_quickstart.sh) | Offline · ~4 s |
+| **Verify `v0.3.0` OpenAI/Anthropic/Ollama tools, MCP Resources, `/hunt` & `/enrich`** | `.venv/bin/python examples/10_broad_compatibility/07_tool_calling_and_mcp_resources.py --fast` | [`10_broad_compatibility/07_tool_calling_and_mcp_resources.py`](10_broad_compatibility/07_tool_calling_and_mcp_resources.py) | Server + ASMIE · ~12 s (`--skip-llm` ~2 s) |
 
 ---
 
-## Complete File Index (All 63 Files Across `01_`-`10_`)
+## Complete File Index (All 64 Files Across `01_`-`10_`)
 
 ### `01_quickstart_bootstrap/` (4 files)
 - [`01_quickstart_bootstrap/README.md`](01_quickstart_bootstrap/README.md) : 5-minute walkthrough and runtime path layout
@@ -101,7 +102,7 @@ Or via the root `Makefile`: `make test-examples`.
 - [`03_cli_workflows/airgapped_sync_and_pack.sh`](03_cli_workflows/airgapped_sync_and_pack.sh) : Staging-to-airgap refresh & pack import workflow (`--dry-run` safe default)
 
 ### `04_mcp_clients/` (10 files)
-- [`04_mcp_clients/README.md`](04_mcp_clients/README.md) : Dual Stdio/HTTP MCP setup guide & 14-tool reference
+- [`04_mcp_clients/README.md`](04_mcp_clients/README.md) : Dual Stdio/HTTP MCP setup guide & 16-tool + resources reference
 - [`04_mcp_clients/claude_code_mcp.json`](04_mcp_clients/claude_code_mcp.json) : Drop-in Claude Code `.mcp.json`
 - [`04_mcp_clients/claude_desktop_config.json`](04_mcp_clients/claude_desktop_config.json) : Drop-in Claude Desktop config
 - [`04_mcp_clients/cursor_mcp.json`](04_mcp_clients/cursor_mcp.json) : Drop-in Cursor `.cursor/mcp.json`
@@ -109,7 +110,7 @@ Or via the root `Makefile`: `make test-examples`.
 - [`04_mcp_clients/windsurf_mcp.json`](04_mcp_clients/windsurf_mcp.json) : Drop-in Windsurf MCP config
 - [`04_mcp_clients/zed_mcp.json`](04_mcp_clients/zed_mcp.json) : Drop-in Zed `context_servers` config
 - [`04_mcp_clients/bootstrap_mcp.sh`](04_mcp_clients/bootstrap_mcp.sh) : Auto-path MCP config emitter + live Stdio JSON-RPC handshake test
-- [`04_mcp_clients/stdio_mcp_client.py`](04_mcp_clients/stdio_mcp_client.py) : Zero-dep Python Stdio MCP client (14 tools, aliases, lateral filters, `hunt_program`)
+- [`04_mcp_clients/stdio_mcp_client.py`](04_mcp_clients/stdio_mcp_client.py) : Zero-dep Python Stdio MCP client (tools, aliases, lateral filters, `hunt_program`)
 - [`04_mcp_clients/http_mcp_client.py`](04_mcp_clients/http_mcp_client.py) : Streamable HTTP MCP client + 4 security-guard assertions (`403`/`405`/`400`/`-32602`)
 
 ### `05_openai_and_rest/` (6 files)
@@ -123,7 +124,7 @@ Or via the root `Makefile`: `make test-examples`.
 ### `06_agent_frameworks/` (4 files)
 - [`06_agent_frameworks/README.md`](06_agent_frameworks/README.md) : Wiring guide for LangChain/LangGraph, CrewAI, AutoGen & OpenAI Agents SDK
 - [`06_agent_frameworks/01_custom_asmie_react_agent.py`](06_agent_frameworks/01_custom_asmie_react_agent.py) : Zero-server ReAct agent (`BoresightKB` + `AsmieRuntime`, `json_mode=True`, `ASPX`, fencing)
-- [`06_agent_frameworks/02_framework_tool_adapters.py`](06_agent_frameworks/02_framework_tool_adapters.py) : Universal 14-tool adapters (OpenAI JSON Schema, LangChain, CrewAI, AutoGen)
+- [`06_agent_frameworks/02_framework_tool_adapters.py`](06_agent_frameworks/02_framework_tool_adapters.py) : Universal tool adapters (OpenAI JSON Schema, LangChain, CrewAI, AutoGen)
 - [`06_agent_frameworks/03_red_blue_tabletop.py`](06_agent_frameworks/03_red_blue_tabletop.py) : Red Team (H1/HackTricks/ATT&CK/PATT) vs Blue Team (OWASP/SigmaHQ/KEV) tabletop
 
 ### `07_portable_360_embed/` (7 files)
@@ -148,8 +149,8 @@ Or via the root `Makefile`: `make test-examples`.
 - [`09_bare_metal_asmie/02_constrained_json_and_enum.py`](09_bare_metal_asmie/02_constrained_json_and_enum.py) : RFC 8259 JSON (`2/2`) & 18-class `AsmieGrammar.enum` (`6/6` exact match) on H1 reports
 - [`09_bare_metal_asmie/03_swap_onnx_embedders.py`](09_bare_metal_asmie/03_swap_onnx_embedders.py) : Side-by-side `all-MiniLM-L6-v2` vs `bge-small-en-v1.5` INT8 ONNX benchmark (80 triplets + ablation)
 
-### `10_broad_compatibility/` (9 files)
-- [`10_broad_compatibility/README.md`](10_broad_compatibility/README.md) : Full compatibility matrix & copy-paste configs for Open WebUI, Continue.dev, Aider, Obsidian Copilot, LangChain, LlamaIndex, Anthropic SDK, Rust, scanners & Docker/systemd
+### `10_broad_compatibility/` (10 files)
+- [`10_broad_compatibility/README.md`](10_broad_compatibility/README.md) : Full compatibility matrix & copy-paste configs for Open WebUI, Continue.dev, Aider, Obsidian Copilot, LangChain, LlamaIndex, Anthropic SDK, Rust, scanners, Docker/systemd & `v0.3.0` tool calling / MCP resources
 - [`10_broad_compatibility/01_ollama_compat_client.py`](10_broad_compatibility/01_ollama_compat_client.py) : Ollama REST + NDJSON verifier (`/api/version`, `/api/tags`, `/api/show`, `/api/embed`, `/api/generate`, grounded `/api/chat`)
 - [`10_broad_compatibility/02_anthropic_messages_client.py`](10_broad_compatibility/02_anthropic_messages_client.py) : Anthropic `/v1/messages` non-stream JSON + full 6-event SSE lifecycle verifier (`x-api-key` + `anthropic-version`)
 - [`10_broad_compatibility/03_rust_arag_reader/Cargo.toml`](10_broad_compatibility/03_rust_arag_reader/Cargo.toml) : Zero-crate pure Rust `ARAG v1` package manifest (`0` external crates)
@@ -158,3 +159,4 @@ Or via the root `Makefile`: `make test-examples`.
 - [`10_broad_compatibility/04_burp_nuclei_sarif_bridge.py`](10_broad_compatibility/04_burp_nuclei_sarif_bridge.py) : Offline Nuclei JSONL, Burp Suite XML & SARIF 2.1.0 enrichment bridge -> Markdown + JSON triage dossier
 - [`10_broad_compatibility/05_xonoxitron_ecosystem_bridge.py`](10_broad_compatibility/05_xonoxitron_ecosystem_bridge.py) : Offline `BoresightKB` bridge generating `metamorph` JSON, `bounty-report-studio` Markdown & `ebpf-sentinel` YAML
 - [`10_broad_compatibility/06_docker_and_ci_quickstart.sh`](10_broad_compatibility/06_docker_and_ci_quickstart.sh) : Audits Dockerfile/Compose/systemd hardening invariants + runs headless offline CLI & SDK smoke checks
+- [`10_broad_compatibility/07_tool_calling_and_mcp_resources.py`](10_broad_compatibility/07_tool_calling_and_mcp_resources.py) : Verifies `v0.3.0` OpenAI/Anthropic/Ollama tool calling, Anthropic `/v1/messages/count_tokens`, MCP `resources/*`, `/api/v1/hunt`, and `/api/v1/enrich` (5 formats + XXE guard)

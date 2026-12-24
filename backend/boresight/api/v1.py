@@ -1,8 +1,10 @@
-"""Boresight REST v1 API: OpenAPI 3.1, Hybrid Search, Ask, ReAct Agent, Triage, Custom Docs, Receipts, Health & 14 Tools."""
+"""Boresight REST v1 API: OpenAPI 3.1, Hybrid Search, Hunt, Enrich, Ask, ReAct Agent, Triage, Custom Docs, Receipts, Health & 16 Tools."""
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 import time
 from typing import Any, AsyncIterator, Dict, List, Optional
 
@@ -14,6 +16,7 @@ from .. import APP_NAME, __version__
 from ..core.custom_docs import delete_custom_doc, get_custom_doc, list_custom_docs, upsert_custom_doc
 from ..core.db import Database
 from ..core.tools import INSTRUCTIONS, TOOLS, ToolError, ToolRuntime
+from ..core.workflows import MAX_ENRICH_BYTES, enrich_findings, hunt_target
 from ..engine.agent import (
     delete_session,
     get_session_detail,
@@ -23,13 +26,26 @@ from ..engine.agent import (
     run_ask_sync_payload,
     run_triage,
 )
-from ..engine.asmie_runtime import AsmieRuntime
+from ..engine.asmie_runtime import AsmiePoolTimeoutError, AsmieRuntime
 from ..engine.embeddings import HybridSearchEngine
 from ..engine.receipts import list_receipts, record_receipt
 
 
 def _sse_event(event: str, data: Any) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
+
+
+async def _watch_disconnect(request: Request, cancel: threading.Event) -> None:
+    try:
+        while not cancel.is_set():
+            if await request.is_disconnected():
+                cancel.set()
+                return
+            await asyncio.sleep(0.15)
+    except asyncio.CancelledError:
+        return
+    except Exception:
+        return
 
 
 class SemanticSearchBody(BaseModel):
@@ -75,6 +91,13 @@ class TriageBody(BaseModel):
     program: Optional[str] = Field(default=None, max_length=200)
     weakness: Optional[str] = Field(default=None, max_length=200)
     severity_claim: Optional[str] = Field(default=None, max_length=32)
+
+
+class HuntBody(BaseModel):
+    target: str = Field(..., min_length=1, max_length=200)
+    focus: Optional[str] = Field(default=None, max_length=240)
+    technologies: Optional[List[str]] = Field(default=None, max_length=15)
+    limit: int = Field(default=8, ge=1, le=20)
 
 
 class CustomDocBody(BaseModel):
@@ -126,6 +149,105 @@ def build_v1_router() -> APIRouter:
         if settings.api_token:
             spec["security"] = [{"bearer": []}]
         return spec
+
+    # ---- First-Class Target Attack Dossier (`/api/v1/hunt`) ----
+    @router.post("/hunt")
+    async def hunt_endpoint(body: HuntBody, request: Request) -> Dict[str, Any]:
+        rt: ToolRuntime = request.app.state.tools
+        db: Database = request.app.state.db
+        t0 = time.perf_counter()
+        try:
+            data = hunt_target(
+                rt,
+                body.target,
+                focus=body.focus,
+                tech=body.technologies,
+                limit=body.limit,
+            )
+        except (ToolError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        rcpt = record_receipt(
+            db,
+            caller="rest",
+            tool_name="boresight_hunt_target",
+            args=body.model_dump(exclude_none=True),
+            result=data["summary"],
+            duration_ms=int((time.perf_counter() - t0) * 1000),
+            summary=f"Hunt dossier for {data['matched_program'] or body.target}",
+        )
+        return {**data, "receipt": rcpt}
+
+    # ---- First-Class Scanner & SBOM Enrichment (`/api/v1/enrich`) ----
+    @router.post("/enrich")
+    async def enrich_endpoint(
+        request: Request,
+        format: str = Query(default="auto", max_length=32),
+        fail_on: str = Query(default="none", max_length=32),
+        epss_threshold_pct: float = Query(default=50.0, ge=0.0, le=100.0),
+        limit: int = Query(default=3, ge=1, le=10),
+    ) -> Dict[str, Any]:
+        rt: ToolRuntime = request.app.state.tools
+        db: Database = request.app.state.db
+        raw = await request.body()
+        if len(raw) > MAX_ENRICH_BYTES:
+            raise HTTPException(status_code=413, detail=f"Payload exceeds maximum limit of {MAX_ENRICH_BYTES:,} bytes.")
+        if not raw.strip():
+            raise HTTPException(status_code=400, detail="Request body must be non-empty.")
+
+        payload_data: str | bytes = raw
+        eff_fmt = format
+        eff_fail = fail_on
+        eff_epss = epss_threshold_pct
+        eff_lim = limit
+
+        ctype = (request.headers.get("content-type") or "").lower()
+        if "application/json" in ctype:
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except Exception:
+                parsed = None
+            # Distinguish wrapper `{content: "...", format?: ...}` from raw SARIF/SBOM/Nuclei JSON
+            if isinstance(parsed, dict) and isinstance(parsed.get("content"), str) and "runs" not in parsed and "bomFormat" not in parsed:
+                payload_data = parsed["content"]
+                if parsed.get("format"):
+                    eff_fmt = str(parsed["format"])
+                if parsed.get("fail_on"):
+                    eff_fail = str(parsed["fail_on"])
+                if parsed.get("epss_threshold_pct") is not None:
+                    try:
+                        eff_epss = float(parsed["epss_threshold_pct"])
+                    except (TypeError, ValueError):
+                        pass
+                if parsed.get("limit") is not None:
+                    try:
+                        eff_lim = int(parsed["limit"])
+                    except (TypeError, ValueError):
+                        pass
+
+        t0 = time.perf_counter()
+        try:
+            data = enrich_findings(
+                rt,
+                payload_data,
+                fmt=eff_fmt,
+                max_bytes=MAX_ENRICH_BYTES,
+                limit=eff_lim,
+                fail_on=eff_fail,
+                epss_threshold_pct=eff_epss,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rcpt = record_receipt(
+            db,
+            caller="rest",
+            tool_name="boresight_enrich_findings",
+            args={"format": eff_fmt, "fail_on": eff_fail, "bytes": len(raw)},
+            result=data["summary"],
+            duration_ms=int((time.perf_counter() - t0) * 1000),
+            summary=f"Enriched {data['summary']['total_findings']} {data['format_detected']} findings",
+        )
+        return {**data, "receipt": rcpt}
 
     # ---- Hybrid Semantic + BM25 RRF Search ----
     @router.post("/semantic_search")
@@ -220,34 +342,46 @@ def build_v1_router() -> APIRouter:
 
         if body.stream:
             async def _gen() -> AsyncIterator[str]:
-                async for ev in run_ask_stream(
-                    rt,
-                    llm,
-                    question=body.question,
-                    program=body.program,
-                    topic=body.topic,
-                    scope=body.scope,
-                    mode=body.mode,
-                    limit=body.limit,
-                    max_tokens=body.max_tokens,
-                    temperature=body.temperature,
-                ):
-                    yield _sse_event(ev["event"], ev["data"])
+                cancel = threading.Event()
+                watcher = asyncio.create_task(_watch_disconnect(request, cancel))
+                try:
+                    async for ev in run_ask_stream(
+                        rt,
+                        llm,
+                        question=body.question,
+                        program=body.program,
+                        topic=body.topic,
+                        scope=body.scope,
+                        mode=body.mode,
+                        limit=body.limit,
+                        max_tokens=body.max_tokens,
+                        temperature=body.temperature,
+                        cancel_event=cancel,
+                    ):
+                        if cancel.is_set():
+                            break
+                        yield _sse_event(ev["event"], ev["data"])
+                finally:
+                    cancel.set()
+                    watcher.cancel()
 
             return StreamingResponse(_gen(), media_type="text/event-stream")
 
-        out = await run_ask_sync_payload(
-            rt,
-            llm,
-            question=body.question,
-            program=body.program,
-            topic=body.topic,
-            scope=body.scope,
-            mode=body.mode,
-            limit=body.limit,
-            max_tokens=body.max_tokens,
-            temperature=body.temperature,
-        )
+        try:
+            out = await run_ask_sync_payload(
+                rt,
+                llm,
+                question=body.question,
+                program=body.program,
+                topic=body.topic,
+                scope=body.scope,
+                mode=body.mode,
+                limit=body.limit,
+                max_tokens=body.max_tokens,
+                temperature=body.temperature,
+            )
+        except AsmiePoolTimeoutError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         return JSONResponse(out)
 
     # ---- Multi-Step ReAct Agent (/agent/run) & Sessions ----
@@ -262,40 +396,53 @@ def build_v1_router() -> APIRouter:
 
         if body.stream:
             async def _gen() -> AsyncIterator[str]:
-                async for ev in run_agent_stream(
-                    rt,
-                    llm,
-                    prompt=body.prompt,
-                    session_id=body.session_id,
-                    mode=body.mode,
-                    program=body.program,
-                    max_steps=body.max_steps,
-                    max_tokens=body.max_tokens,
-                    temperature=body.temperature,
-                ):
-                    yield _sse_event(ev["event"], ev["data"])
+                cancel = threading.Event()
+                watcher = asyncio.create_task(_watch_disconnect(request, cancel))
+                try:
+                    async for ev in run_agent_stream(
+                        rt,
+                        llm,
+                        prompt=body.prompt,
+                        session_id=body.session_id,
+                        mode=body.mode,
+                        program=body.program,
+                        max_steps=body.max_steps,
+                        max_tokens=body.max_tokens,
+                        temperature=body.temperature,
+                        cancel_event=cancel,
+                    ):
+                        if cancel.is_set():
+                            break
+                        yield _sse_event(ev["event"], ev["data"])
+                finally:
+                    cancel.set()
+                    watcher.cancel()
 
             return StreamingResponse(_gen(), media_type="text/event-stream")
 
         events: List[Dict[str, Any]] = []
         done_payload: Dict[str, Any] = {}
-        async for ev in run_agent_stream(
-            rt,
-            llm,
-            prompt=body.prompt,
-            session_id=body.session_id,
-            mode=body.mode,
-            program=body.program,
-            max_steps=body.max_steps,
-            max_tokens=body.max_tokens,
-            temperature=body.temperature,
-        ):
-            if ev["event"] in ("tool_call", "tool_result"):
-                events.append(ev)
-            elif ev["event"] == "done":
-                done_payload = ev["data"]
-            elif ev["event"] == "error":
-                raise HTTPException(status_code=500, detail=ev["data"]["error"])
+        try:
+            async for ev in run_agent_stream(
+                rt,
+                llm,
+                prompt=body.prompt,
+                session_id=body.session_id,
+                mode=body.mode,
+                program=body.program,
+                max_steps=body.max_steps,
+                max_tokens=body.max_tokens,
+                temperature=body.temperature,
+            ):
+                if ev["event"] in ("tool_call", "tool_result"):
+                    events.append(ev)
+                elif ev["event"] == "done":
+                    done_payload = ev["data"]
+                elif ev["event"] == "error":
+                    status = 503 if ev["data"].get("code") == "pool_timeout" else 500
+                    raise HTTPException(status_code=status, detail=ev["data"]["error"])
+        except AsmiePoolTimeoutError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         return JSONResponse({**done_payload, "trace": events})
 
     @router.get("/agent/sessions")
@@ -351,33 +498,46 @@ def build_v1_router() -> APIRouter:
         llm: AsmieRuntime = request.app.state.llm
         if not llm.available:
             raise HTTPException(status_code=503, detail="Local ASMIE LLM model files are not available.")
-        return await run_triage(
-            rt,
-            llm,
-            title=body.title,
-            description=body.description,
-            program=body.program,
-            weakness=body.weakness,
-            severity_claim=body.severity_claim,
-        )
+        try:
+            return await run_triage(
+                rt,
+                llm,
+                title=body.title,
+                description=body.description,
+                program=body.program,
+                weakness=body.weakness,
+                severity_claim=body.severity_claim,
+            )
+        except AsmiePoolTimeoutError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     # ---- Custom Local Researcher Notes (`custom_docs`) ----
     @router.get("/docs")
     async def docs_list(
         request: Request,
+        q: Optional[str] = Query(default=None, max_length=512),
         program: Optional[str] = Query(default=None, max_length=200),
         vuln_class: Optional[str] = Query(default=None, max_length=64),
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0, le=1_000_000),
     ) -> Dict[str, Any]:
         return list_custom_docs(
-            request.app.state.db, program=program, vuln_class=vuln_class, limit=limit, offset=offset
+            request.app.state.db,
+            program=program,
+            vuln_class=vuln_class,
+            q=q,
+            limit=limit,
+            offset=offset,
         )
 
     @router.post("/docs")
     async def docs_upsert(body: CustomDocBody, request: Request) -> Dict[str, Any]:
         db: Database = request.app.state.db
         se: HybridSearchEngine = request.app.state.search_engine
+        src_path = body.source_path
+        if src_path is not None:
+            if "\x00" in src_path or ".." in src_path.replace("\\", "/").split("/"):
+                raise HTTPException(status_code=400, detail="Invalid source_path.")
         try:
             doc = upsert_custom_doc(
                 db,
@@ -388,7 +548,7 @@ def build_v1_router() -> APIRouter:
                 vuln_class=body.vuln_class,
                 severity=body.severity,
                 tags=body.tags,
-                source_path=body.source_path,
+                source_path=src_path,
             )
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc))

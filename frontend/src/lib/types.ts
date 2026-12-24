@@ -109,6 +109,7 @@ export type ReportDetail = {
   defence_tags?: string[];
   refs?: { id: number; title?: string; program?: string | null; severity?: string | null; bounty?: number | null }[];
   referenced_by?: { id: number; title?: string; program?: string | null; severity?: string | null; bounty?: number | null }[];
+  requests_seen?: string[];
   related?: ReportListItem[];
 };
 
@@ -252,9 +253,90 @@ export type TriageResponse = {
   impact_strengthening_steps: string[];
   rationale?: string;
   verdict_summary?: string;
+  finding_draft_md?: string | null;
   receipt?: ReceiptRecord | null;
   tok_per_sec?: number;
   latency_ms?: number;
+};
+
+export type HuntResponse = {
+  target: string;
+  program?: string | null;
+  stack?: string[];
+  summary?: Record<string, unknown>;
+  program_profile?: Record<string, unknown> | null;
+  subdomains?: { total?: number; sample?: string[]; roots?: { domain: string; count: number }[] } | string[];
+  cves?: {
+    id: string;
+    title?: string | null;
+    severity?: string | null;
+    cvss?: number | null;
+    epss?: number | null;
+    kev?: boolean;
+    template_path?: string | null;
+    nuclei_cmd?: string | null;
+  }[];
+  precedents?: {
+    id: number;
+    title: string;
+    program?: string | null;
+    severity?: string | null;
+    bounty?: number | null;
+    weakness?: string | null;
+  }[];
+  bypasses?: { tag: string; name?: string; count: number }[];
+  techniques?: { source: string; topic?: string; title?: string; snippet?: string }[];
+  markdown: string;
+  receipt?: ReceiptRecord | null;
+};
+
+export type EnrichedFinding = {
+  index?: number;
+  scanner?: string;
+  priority: "P0" | "P1" | "P2" | "P3" | string;
+  priority_score?: number;
+  title: string;
+  target?: string | null;
+  severity?: string | null;
+  cve_id?: string | null;
+  cwe_id?: string | null;
+  vuln_class?: string | null;
+  kev?: boolean;
+  epss?: number | null;
+  cvss?: number | null;
+  nuclei_template?: string | null;
+  nuclei_cmd?: string | null;
+  description?: string | null;
+  remediation?: string | null;
+  h1_precedents: {
+    id: number;
+    title: string;
+    program?: string | null;
+    severity?: string | null;
+    bounty?: number | null;
+    similarity?: number;
+  }[];
+  attack_techniques: { id?: string; title: string; source?: string; topic?: string }[];
+  owasp_refs: { title: string; source?: string; topic?: string }[];
+  sigma_rules: { title: string; source?: string; topic?: string }[];
+  capec_refs?: { title: string; source?: string; topic?: string }[];
+};
+
+export type EnrichResponse = {
+  format: string;
+  total_input: number;
+  total_enriched: number;
+  counts: {
+    p0_kev: number;
+    p1_high: number;
+    p2_med: number;
+    p3_low: number;
+    nuclei_ready: number;
+  };
+  findings: EnrichedFinding[];
+  markdown: string;
+  sarif?: Record<string, unknown> | null;
+  receipt?: ReceiptRecord | null;
 };
 
 export type AgentToolStep = {

@@ -15,6 +15,7 @@ import json
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import urllib.parse
 import zipfile
@@ -125,19 +126,16 @@ def ingest_payloads(
     *,
     source_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Shallow-clone PayloadsAllTheThings to /tmp/patt-sync, ingest into `techniques`, and clean up."""
-    tmp_dir = Path("/tmp/patt-sync")
-    owned_tmp = source_dir is None
-    work_dir = Path(source_dir) if source_dir is not None else tmp_dir
+    """Shallow-clone PayloadsAllTheThings into a secure temporary directory, ingest into `techniques`, and clean up."""
+    tmp_ctx = tempfile.TemporaryDirectory(prefix="boresight-patt-") if source_dir is None else None
+    work_dir = Path(source_dir) if source_dir is not None else Path(tmp_ctx.name)  # type: ignore[union-attr]
 
     conn = connect_db(db_path, init_schema=True)
     try:
         with track_fetch_run(conn, "payloads", config={"repo": PATT_REPO}) as run:
-            if owned_tmp:
-                if tmp_dir.exists():
-                    shutil.rmtree(tmp_dir, ignore_errors=True)
+            if tmp_ctx is not None:
                 subprocess.run(
-                    ["git", "clone", "--depth", "1", "--quiet", PATT_REPO + ".git", str(tmp_dir)],
+                    ["git", "clone", "--depth", "1", "--quiet", PATT_REPO + ".git", str(work_dir)],
                     check=True,
                 )
 
@@ -238,8 +236,8 @@ def ingest_payloads(
         return {"passages": len(rows), "topics": len(topics)}
     finally:
         conn.close()
-        if owned_tmp and tmp_dir.exists():
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
 
 
 # ---------------------------------------------------------------------------
@@ -307,9 +305,8 @@ def ingest_cves(
     nuclei_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Ingest sparse 7-dir Nuclei CVE templates + CISA KEV + FIRST EPSS -> `cves`, `cve_info`, `cve_map`."""
-    tmp_dir = Path("/tmp/nuclei-cves-sync")
-    owned_tmp = nuclei_dir is None
-    work_dir = Path(nuclei_dir) if nuclei_dir is not None else tmp_dir
+    tmp_ctx = tempfile.TemporaryDirectory(prefix="boresight-nuclei-") if nuclei_dir is None else None
+    work_dir = Path(nuclei_dir) if nuclei_dir is not None else Path(tmp_ctx.name)  # type: ignore[union-attr]
 
     conn = connect_db(db_path, init_schema=True)
     try:
@@ -317,9 +314,7 @@ def ingest_cves(
         nuclei_rows: list[tuple[Any, ...]] = []
         bad_yaml = 0
         with track_fetch_run(conn, "nuclei_cves", config={"sparse_dirs": list(NUCLEI_CVE_DIRS)}) as nrun:
-            if owned_tmp:
-                if tmp_dir.exists():
-                    shutil.rmtree(tmp_dir, ignore_errors=True)
+            if tmp_ctx is not None:
                 subprocess.run(
                     [
                         "git",
@@ -330,12 +325,12 @@ def ingest_cves(
                         "--sparse",
                         "--quiet",
                         NUCLEI_REPO + ".git",
-                        str(tmp_dir),
+                        str(work_dir),
                     ],
                     check=True,
                 )
                 subprocess.run(
-                    ["git", "-C", str(tmp_dir), "sparse-checkout", "set", *NUCLEI_CVE_DIRS],
+                    ["git", "-C", str(work_dir), "sparse-checkout", "set", *NUCLEI_CVE_DIRS],
                     check=True,
                 )
 
@@ -642,8 +637,8 @@ def ingest_cves(
         }
     finally:
         conn.close()
-        if owned_tmp and tmp_dir.exists():
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
 
 
 # ---------------------------------------------------------------------------
@@ -847,7 +842,7 @@ def ingest_logos(
     *,
     logos_dir: Path | str = DEFAULT_LOGOS_DIR,
     max_logos: int = 500,
-    seed_dir: Path | str | None = Path("/tmp/hexbrainai-ref/public/logos"),
+    seed_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Populate `data/logos/` and `programs.logo_file` (basename) for top programs."""
     out_dir = Path(logos_dir)

@@ -1,6 +1,6 @@
 # Boresight: Brand Identity, Visual System & GitHub SEO/SEM Guide
 
-This guide codifies the visual identity, dark/light color system, `assets/` inventory, GitHub metadata (`gh repo edit`), cross-repo `xonoxitron` positioning, and launch copy for **Boresight** (`v0.2.0`, `https://github.com/xonoxitron/boresight`). For the original brand collision audit and UI token derivations, see [`docs/BRANDING.md`](BRANDING.md).
+This guide codifies the visual identity, dark/light color system, `assets/` inventory, GitHub metadata (`gh repo edit`), cross-repo `xonoxitron` positioning, and launch copy for **Boresight** (`v0.3.0`, `https://github.com/xonoxitron/boresight`). For the original brand collision audit and UI token derivations, see [`docs/BRANDING.md`](BRANDING.md).
 
 ---
 
@@ -32,6 +32,8 @@ Every vector SVG is XML-validated (`viewBox`, explicit `width`/`height`, zero re
 | [`assets/boresight-social-preview.svg`](../assets/boresight-social-preview.svg) | `1280 × 640` | Vector SVG | Master vector source for the 2:1 OpenGraph GitHub Social Preview |
 | [`assets/boresight-social-preview.png`](../assets/boresight-social-preview.png) | `1280 × 640` | Lossless PNG | **GitHub Repository Social Preview** (*Settings → General → Social preview*, exact 2:1 OpenGraph) |
 | [`assets/boresight-atlas-dark.png`](../assets/boresight-atlas-dark.png) | `1440 × 900` | Lossless PNG | README Visual Tour hero: 5-Lens Command Deck Lens 1 Semantic Map with Optical Starburst & Intelligence Rail (`/`) |
+| [`assets/boresight-atlas-light.png`](../assets/boresight-atlas-light.png) | `1440 × 900` | Lossless PNG | README Visual Tour: Light Archival Vellum (`#F6F4ED`) optical theme on Semantic Map (`/?lens=semantic&report=341876`) |
+| [`assets/boresight-enrich-dark.png`](../assets/boresight-enrich-dark.png) | `1440 × 900` | Lossless PNG | README Visual Tour: Interactive Multi-Scanner & SBOM Enricher (`/enrich`) with P0 KEV + H1 precedents + Nuclei CLI + ATT&CK/OWASP/SigmaHQ |
 | [`assets/boresight-polar-dark.png`](../assets/boresight-polar-dark.png) | `1440 × 900` | Lossless PNG | README Visual Tour: Lens 2 Original Optical Polar Reticle (`/`, `[2]`) |
 | [`assets/boresight-cve-risk-dark.png`](../assets/boresight-cve-risk-dark.png) | `1440 × 900` | Lossless PNG | README Visual Tour: Lens 5 CVE Year × log-EPSS Risk Matrix (`/`, `[5]`) |
 | [`assets/boresight-workbench-dark.png`](../assets/boresight-workbench-dark.png) | `1440 × 900` | Lossless PNG | README Visual Tour: Local Intelligence Workbench (`/analyst`) with live ASMIE analysis & citations |
@@ -62,7 +64,7 @@ Every vector SVG is XML-validated (`viewBox`, explicit `width`/`height`, zero re
 
 - **Label Background (`labelColor`)**: `171612`
 - **Neutral Value Background (`color`)**: `201E18` (CI, License, Corpus, Vectors, Trainset)
-- **Focal Accent (`color`)**: `FF622E` (Version `v0.2.0`, Engine `ASMIE v0.4.0`)
+- **Focal Accent (`color`)**: `FF622E` (Version `v0.3.0`, Engine `ASMIE v0.4.0`)
 - **Offline Lock Accent (`color`)**: `5EC98B` (Runtime `100% Offline · 0 Cloud`)
 
 ### 3.3 Self-Hosted Typography
@@ -117,7 +119,7 @@ gh repo edit xonoxitron/boresight \
 | Repository | Layer | Relationship to Boresight |
 | :--- | :--- | :--- |
 | [**`xonoxitron/asmie`**](https://github.com/xonoxitron/asmie) (`v0.4.0`, MIT) | Bare-Metal Inference Engine | Pinned submodule powering Boresight's local LLM decode (`33.44 / 11.61 tok/s`), `89.8x` `ASPX` prefix restore, `1.32 us` `.asml` LoRA, JSON/ENUM FSMs, and `ARAG v1` vector conventions |
-| [**`xonoxitron/boresight`**](https://github.com/xonoxitron/boresight) (`v0.2.0`, MIT) | Local Security Intelligence Hub | Unifies `15,316` HackerOne reports, `11` lateral feeds, `6,354` CVEs, `74,840` Int8 vectors, 5-Lens Command Deck, dual MCP, OpenAI/Ollama/Anthropic APIs, Rust/C99/Go/Node `ARAG v1`, and 60K LoRA trainsets |
+| [**`xonoxitron/boresight`**](https://github.com/xonoxitron/boresight) (`v0.3.0`, MIT) | Local Security Intelligence Hub | Unifies `15,316` HackerOne reports, `11` lateral feeds, `6,354` CVEs, `74,840` Int8 vectors, Retrieval v2, 5-Lens Command Deck & `/enrich`, 16-tool Dual MCP + 5 Resources, OpenAI/Ollama/Anthropic tool calling, 1-cmd `init`/`hunt`/`enrich`, Rust/C99/Go/Node `ARAG v1`, and 60K LoRA trainsets |
 | [**`xonoxitron/metamorph`**](https://github.com/xonoxitron/metamorph) (`v2.5.0`, Apache-2.0) | Zero-Day Research Agent Skill | Queries Boresight via Stdio/HTTP MCP for CVE/KEV mapping, prior-art duplicate sweeps, and defense-bypass playbooks |
 | [**`xonoxitron/bounty-report-studio`**](https://github.com/xonoxitron/bounty-report-studio) (MIT) | Offline Disclosure Workbench | Downstream drafting companion after Boresight pre-report triage & duplicate-risk scoring |
 | [**`xonoxitron/ebpf-sentinel`**](https://github.com/xonoxitron/ebpf-sentinel) (MIT) | Rust eBPF Runtime Detection | Defensive telemetry counterpart to Boresight's `MITRE-ATTACK` and `SigmaHQ` corpus |
@@ -136,4 +138,4 @@ gh repo edit xonoxitron/boresight \
 ### Verified Headline Proof Points (Safe to Cite Anywhere)
 
 - **Corpus Scale**: `15,316` HackerOne reports (`100%`, recovering `2,676` summary-only disclosures), `43,082` fence-aware passages, `10,088` lateral entries across `11` feeds (`Exploit-DB`, `HackTricks`, `PayloadsAllTheThings`, `OWASP-CheatSheets`, `MITRE-CWE`, `MITRE-ATTACK`, `OWASP-WSTG`, `MITRE-CAPEC`, `GTFOBins`, `SigmaHQ`, `LOLBAS`), `6,354` CVEs (`5,111` Nuclei YAML, `1,863` KEV, `6,351` EPSS), `2,006,593` Chaos subdomains, `74,840` 384d Int8 vectors (`0` orphans), `60,380`-record 5-track zero-leakage ML trainset (`111 MiB`), `372 MiB` (`23/23` SHA-256) portable pack.
-- **Measured Performance**: ASMIE `v0.4.0` Q4_0 `33.44 tok/s` prefill / `11.61 tok/s` decode (`0.019 s` mmap), **`89.8x`** `ASPX` prefix restore / **`22.0x`** TTFT speedup, **`1.32 us/op`** `.asml` LoRA hot-swap (`379K swaps/s`), **`6/6`** exact 18-class ENUM accuracy, ONNX INT8 `98.8%` triplet accuracy (`3.67 ms/q`), pure Rust `ARAG v1` **`2.04 ms`** (`7.51M vec/s`), C99 **`3.43 ms`** (`4.47M vec/s`), Go `7.98 ms`, Node 25 `14.47 ms`, `/api/semantic-map` (`18,972` pts) **`15.3 ms`** warm, SQLite FTS5 **`3.87 ms`**, **44/44** verification & deep QA tests PASS with **0 external browser or runtime network requests** and **0 `U+2014` em-dashes** enforced in CI.
+- **Measured Performance**: Retrieval v2 **`100%` Exact-ID Hit@1 (`9/9`, `6.0x` faster)** & **`0.8900` cross-scope MRR@10** (beating both lexical `0.8850` & semantic `0.7237`), **`13.5x-1,318x` SQL speedups** (`data_version()` `0.016 ms`, `get_graph()` `1.52 s` cold / `0.020 ms` warm, `semantic_map()` `0.053 ms` warm), ASMIE `v0.4.0` Q4_0 `33.44 tok/s` prefill / `11.61 tok/s` decode (`0.019 s` mmap), **`89.8x`** `ASPX` prefix restore / **`22.0x`** TTFT speedup, **`1.32 us/op`** `.asml` LoRA hot-swap (`379K swaps/s`), **`6/6`** exact 18-class ENUM accuracy, ONNX INT8 `98.8%` triplet accuracy (`3.67 ms/q`), pure Rust `ARAG v1` **`2.04 ms`** (`7.51M vec/s`), C99 **`3.43 ms`** (`4.47M vec/s`), Go `7.98 ms`, Node 25 `14.47 ms`, **`59/59` verification & deep QA tests PASS (`569.98 s`)** with **0 external browser or runtime network requests**, strict offline CSP, **10-point version parity**, and **0 `U+2014` em-dashes** enforced in CI.

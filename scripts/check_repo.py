@@ -5,7 +5,9 @@ Zero external dependencies (Python 3 stdlib only). Modeled on xonoxitron/asmie
 and xonoxitron/metamorph quality gates.
 
 Checks performed:
-  1. Governance files presence & version parity (pyproject.toml, __init__.py, CHANGELOG.md)
+  1. Governance files presence & full version parity (pyproject.toml, __init__.py,
+     CHANGELOG.md, frontend/package.json, frontend/package-lock.json, Makefile,
+     deploy/Dockerfile, deploy/docker-compose.yml, deploy/boresight.service)
   2. Secret & runtime-key hygiene (.receipt_key ignore rule, high-confidence credential scan)
   3. Oversized binary gate (> 5 MiB outside ignored runtime directories)
   4. Brand SVG XML safety & dimensions (assets/*.svg, frontend/public/favicon.svg)
@@ -218,30 +220,57 @@ class RepoAuditor:
                 if must_ignore not in gi_text:
                     self.err(f".gitignore missing required entry: {must_ignore}")
 
-        pyproj_v = None
-        init_v = None
-        changelog_v = None
+        def _regex_ver(rel: str, pattern: str) -> str | None:
+            p = ROOT / rel
+            if not p.exists():
+                return None
+            m = re.search(pattern, p.read_text(encoding="utf-8"), re.M)
+            return m.group(1) if m else None
 
-        pyproj = ROOT / "pyproject.toml"
-        if pyproj.exists():
-            m = re.search(r'^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"', pyproj.read_text(encoding="utf-8"), re.M)
-            pyproj_v = m.group(1) if m else None
+        def _json_ver(rel: str, *, lock_root_pkg: bool = False) -> str | None:
+            p = ROOT / rel
+            if not p.exists():
+                return None
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except ValueError:
+                return None
+            if lock_root_pkg:
+                pkgs = data.get("packages") or {}
+                root_pkg = pkgs.get("") if isinstance(pkgs, dict) else None
+                val = root_pkg.get("version") if isinstance(root_pkg, dict) else None
+            else:
+                val = data.get("version")
+            return str(val) if isinstance(val, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", val) else None
 
-        init_py = ROOT / "backend" / "boresight" / "__init__.py"
-        if init_py.exists():
-            m = re.search(r'^__version__\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"', init_py.read_text(encoding="utf-8"), re.M)
-            init_v = m.group(1) if m else None
-
-        changelog = ROOT / "CHANGELOG.md"
-        if changelog.exists():
-            m = re.search(r"^## \[([0-9]+\.[0-9]+\.[0-9]+)\]", changelog.read_text(encoding="utf-8"), re.M)
-            changelog_v = m.group(1) if m else None
-
-        versions = {"pyproject.toml": pyproj_v, "__init__.py": init_v, "CHANGELOG.md": changelog_v}
-        if None in versions.values():
-            self.err(f"version missing in one of core manifests: {versions}")
+        versions: Dict[str, str | None] = {
+            "pyproject.toml": _regex_ver("pyproject.toml", r'^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"'),
+            "backend/boresight/__init__.py": _regex_ver(
+                "backend/boresight/__init__.py", r'^__version__\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"'
+            ),
+            "CHANGELOG.md": _regex_ver("CHANGELOG.md", r"^## \[([0-9]+\.[0-9]+\.[0-9]+)\]"),
+            "frontend/package.json": _json_ver("frontend/package.json"),
+            "frontend/package-lock.json": _json_ver("frontend/package-lock.json"),
+            "frontend/package-lock.json[packages.'']": _json_ver(
+                "frontend/package-lock.json", lock_root_pkg=True
+            ),
+            "Makefile": _regex_ver("Makefile", r"^BORESIGHT_VERSION\s*:=\s*([0-9]+\.[0-9]+\.[0-9]+)\b"),
+            "deploy/Dockerfile": _regex_ver(
+                "deploy/Dockerfile", r'org\.opencontainers\.image\.version="([0-9]+\.[0-9]+\.[0-9]+)"'
+            ),
+            "deploy/docker-compose.yml": _regex_ver(
+                "deploy/docker-compose.yml", r"^\s*image:\s*boresight:([0-9]+\.[0-9]+\.[0-9]+)\b"
+            ),
+            "deploy/boresight.service": _regex_ver(
+                "deploy/boresight.service", r"^Description=Boresight v([0-9]+\.[0-9]+\.[0-9]+)\b"
+            ),
+        }
+        missing = [k for k, v in versions.items() if v is None]
+        if missing:
+            self.err(f"version missing in manifests ({', '.join(missing)}): {versions}")
         elif len(set(versions.values())) != 1:
             self.err(f"version mismatch across manifests: {versions}")
+        self.stats["version_manifests_checked"] = len(versions)
 
     def check_secrets_and_sizes(self) -> None:
         scanned = 0

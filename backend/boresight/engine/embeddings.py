@@ -15,12 +15,57 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from ..config import BoresightSettings, EMBEDDER_PRESETS, get_settings
-from ..core.cves import find_cves
+from ..core.cves import find_cves, get_cve
 from ..core.custom_docs import search_custom_docs_fts
 from ..core.taxonomy import CLASS_BY_ID, CLASS_ORDER, OTHER, SEVERITIES, STATUSES, class_of, guess_weakness, sev_index, status_label
 
 if TYPE_CHECKING:
     from ..core.db import Database
+
+# Lightweight security acronym expansion for dense query encoding (improves short-acronym semantic recall)
+_SECURITY_ACRONYMS: Dict[str, str] = {
+    "imds": "AWS EC2 instance metadata service 169.254.169.254 SSRF",
+    "idor": "insecure direct object reference broken access control authorization",
+    "ssti": "server side template injection Jinja2 Twig",
+    "xxe": "XML external entity injection DTD file disclosure",
+    "lfi": "local file inclusion path directory traversal",
+    "rfi": "remote file inclusion",
+    "ato": "account takeover authentication bypass session hijack",
+    "sqli": "SQL injection database query",
+    "rce": "remote code execution OS command injection",
+    "csrf": "cross site request forgery",
+    "ssrf": "server side request forgery internal metadata",
+    "xss": "cross site scripting JavaScript injection",
+    "jwt": "JSON web token signature alg none authentication",
+    "cors": "cross origin resource sharing Access-Control-Allow-Origin",
+    "crlf": "CRLF header injection HTTP response splitting",
+    "bola": "broken object level authorization IDOR API",
+    "bfla": "broken function level authorization privilege escalation API",
+    "saml": "SAML XML signature wrapping authentication bypass",
+    "oauth": "OAuth redirect_uri authorization code token leak",
+    "k8s": "Kubernetes cluster container privilege escalation",
+}
+
+
+def expand_security_query(query: str) -> str:
+    """Expand short offensive-security acronyms for dense query embeddings without altering exact IDs."""
+    text = (query or "").strip()
+    if not text:
+        return ""
+    tokens = re.findall(r"[a-zA-Z0-9_.-]+", text)
+    if len(tokens) > 8:
+        return text
+    expansions: List[str] = []
+    seen = set()
+    for tok in tokens:
+        low = tok.lower()
+        exp = _SECURITY_ACRONYMS.get(low)
+        if exp and low not in seen:
+            seen.add(low)
+            expansions.append(exp)
+    if not expansions:
+        return text
+    return f"{text} ({'; '.join(expansions)})"
 
 
 def quantize_int8(vec_f32: np.ndarray) -> Tuple[bytes, float, float]:
@@ -151,26 +196,29 @@ class _ScopeMatrix:
     matrix: np.ndarray  # (N, dim) int8 / float16 / float32
     scales: np.ndarray  # (N,) float32
     id_to_row: Dict[Any, int]
-    version_sig: Tuple[int, str, str]
+    version_sig: Tuple[str, str]
     loaded_at: float
+    _f32_scaled: Optional[np.ndarray] = None
 
     @property
     def nbytes(self) -> int:
         return int(self.matrix.nbytes + self.scales.nbytes)
+
+    def _ensure_f32_scaled(self) -> np.ndarray:
+        mat = self._f32_scaled
+        if mat is not None:
+            return mat
+        built = self.matrix.astype(np.float32)
+        built *= self.scales[:, None]
+        self._f32_scaled = built
+        return built
 
     def score_query(self, q_f32: np.ndarray) -> np.ndarray:
         n = self.matrix.shape[0]
         if n == 0:
             return np.zeros((0,), dtype=np.float32)
         q = np.asarray(q_f32, dtype=np.float32).reshape(-1)
-        if self.dtype == "int8":
-            out = np.empty((n,), dtype=np.float32)
-            chunk = 16384
-            for start in range(0, n, chunk):
-                end = min(n, start + chunk)
-                out[start:end] = (self.matrix[start:end].astype(np.float32) @ q) * self.scales[start:end]
-            return out
-        return (self.matrix.astype(np.float32) @ q) * self.scales
+        return self._ensure_f32_scaled() @ q
 
     def vector_for_id(self, item_id: Any) -> Optional[np.ndarray]:
         idx = self.id_to_row.get(item_id)
@@ -228,16 +276,8 @@ class HybridSearchEngine:
         row = self.db.fetchone(f"SELECT model_id FROM {table} LIMIT 1")
         return str(row["model_id"]) if row else None
 
-    def _scope_version_sig(self, scope: str) -> Tuple[int, str, str]:
-        table, _id_col, _parent = _SCOPE_TABLES[scope]
-        row = self.db.fetchone(
-            f"SELECT COUNT(*) AS n, COALESCE(MAX(created_at), '') AS mx, "
-            "COALESCE((SELECT v FROM meta WHERE k = 'data_at'), '') AS da "
-            f"FROM {table}"
-        )
-        if not row:
-            return (0, "", "")
-        return (int(row["n"]), str(row["mx"]), str(row["da"]))
+    def _scope_version_sig(self, scope: str) -> Tuple[str, str]:
+        return (scope, self.db.data_version())
 
     def _load_scope(self, scope: str) -> Optional[_ScopeMatrix]:
         if scope not in _SCOPE_TABLES:
@@ -247,12 +287,13 @@ class HybridSearchEngine:
             cached = self._matrices.get(scope)
             if cached is not None and cached.version_sig == sig:
                 return cached
-        if sig[0] == 0:
+        table, id_col, parent_col = _SCOPE_TABLES[scope]
+        has_any = self.db.fetchone(f"SELECT 1 FROM {table} LIMIT 1")
+        if has_any is None:
             with self._lock:
                 self._matrices.pop(scope, None)
             return None
 
-        table, id_col, parent_col = _SCOPE_TABLES[scope]
         model_id = self._active_model_id(table)
         if not model_id:
             return None
@@ -393,6 +434,229 @@ class HybridSearchEngine:
             idx = np.argsort(scores)[::-1]
         return [(sm.ids[int(i)], float(scores[int(i)])) for i in idx], True
 
+    def _exact_id_hits(
+        self,
+        query: str,
+        scopes: Sequence[str],
+        *,
+        program: Optional[str],
+        topic: Optional[str],
+        min_severity: Optional[str],
+        status: Optional[str],
+        source: Optional[str],
+    ) -> List[Dict[str, Any]]:
+        """Resolve canonical security identifiers (CVE, CWE, ATT&CK, CAPEC, WSTG, EDB, #report_id) to rank #1."""
+        from ..core.db import escape_like, parse_exact_security_id
+
+        parsed = parse_exact_security_id(query)
+        if parsed is None:
+            return []
+        ekind, eid = parsed
+        scope_set = set(scopes)
+        out: List[Dict[str, Any]] = []
+        seen: set[Tuple[str, Any]] = set()
+
+        def _add_items(items: List[Dict[str, Any]], score_val: float, alias_tag: Optional[str] = None) -> None:
+            for idx, item in enumerate(items):
+                raw_id = item.pop("_raw_id", item.get("id"))
+                key = (item["scope"], raw_id)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if alias_tag and alias_tag not in (item.get("title") or ""):
+                    item["title"] = f"[{alias_tag}] {item['title']}"
+                item["exact_id_match"] = eid
+                item["rrf_score"] = round(score_val - idx * 0.001, 6)
+                item["semantic_score"] = None
+                item["bm25_score"] = None
+                out.append(item)
+
+        if ekind == "report" and "reports" in scope_set:
+            rid = int(eid)
+            row = self.db.fetchone("SELECT id FROM reports WHERE id = ?", (rid,))
+            if row:
+                hyd = self._hydrate_scope(
+                    "reports",
+                    [rid],
+                    program=program,
+                    topic=topic,
+                    min_severity=min_severity,
+                    status=status,
+                    source=source,
+                )
+                _add_items(hyd, 1.05)
+
+        elif ekind == "cve":
+            if "cves" in scope_set:
+                c = get_cve(self.db, eid)
+                if c:
+                    hyd = self._hydrate_scope(
+                        "cves",
+                        [eid],
+                        program=program,
+                        topic=topic,
+                        min_severity=min_severity,
+                        status=status,
+                        source=source,
+                    )
+                    _add_items(hyd, 1.05)
+            if "reports" in scope_set:
+                rep_ids = [
+                    int(r["id"])
+                    for r in self.db.fetchall(
+                        "SELECT id FROM reports WHERE cve_ids LIKE ? ESCAPE '\\' ORDER BY votes DESC LIMIT 5",
+                        (escape_like(eid),),
+                    )
+                ]
+                if rep_ids:
+                    hyd = self._hydrate_scope(
+                        "reports",
+                        rep_ids,
+                        program=program,
+                        topic=topic,
+                        min_severity=min_severity,
+                        status=status,
+                        source=source,
+                    )
+                    _add_items(hyd, 0.95)
+
+        elif ekind == "cwe":
+            if "techniques" in scope_set:
+                trows = self.db.exact_technique_rows("cwe", eid, limit=4)
+                if trows:
+                    hyd = self._hydrate_scope(
+                        "techniques",
+                        [int(r["id"]) for r in trows],
+                        program=program,
+                        topic=topic,
+                        min_severity=min_severity,
+                        status=status,
+                        source=source,
+                    )
+                    _add_items(hyd, 1.05)
+            if "reports" in scope_set:
+                rep_ids = [
+                    int(r["id"])
+                    for r in self.db.fetchall(
+                        "SELECT id FROM reports WHERE upper(cwe_id) = ? ORDER BY votes DESC LIMIT 5",
+                        (eid,),
+                    )
+                ]
+                if rep_ids:
+                    hyd = self._hydrate_scope(
+                        "reports",
+                        rep_ids,
+                        program=program,
+                        topic=topic,
+                        min_severity=min_severity,
+                        status=status,
+                        source=source,
+                    )
+                    _add_items(hyd, 0.92)
+
+        elif ekind in ("attack", "capec", "wstg", "edb") and "techniques" in scope_set:
+            trows = self.db.exact_technique_rows(ekind, eid, limit=5)
+            if trows:
+                alias_tag = eid if any(r.get("_exact_alias_id") for r in trows) else None
+                hyd = self._hydrate_scope(
+                    "techniques",
+                    [int(r["id"]) for r in trows],
+                    program=program,
+                    topic=topic,
+                    min_severity=min_severity,
+                    status=status,
+                    source=source,
+                )
+                _add_items(hyd, 1.05, alias_tag=alias_tag)
+
+        return out
+
+    def _embedded_id_hits(
+        self,
+        query: str,
+        scopes: Sequence[str],
+        *,
+        program: Optional[str],
+        topic: Optional[str],
+        min_severity: Optional[str],
+        status: Optional[str],
+        source: Optional[str],
+    ) -> List[Dict[str, Any]]:
+        """Extract explicit security IDs embedded inside longer natural-language queries."""
+        import re
+
+        found_ids: List[Tuple[str, str]] = []
+        seen_ids: set[Tuple[str, str]] = set()
+        patterns = (
+            ("cve", re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)),
+            ("cwe", re.compile(r"\bCWE-\d{1,5}\b", re.IGNORECASE)),
+            ("attack", re.compile(r"\bT\d{4}(?:\.\d{3})?\b")),
+            ("capec", re.compile(r"\bCAPEC-\d{1,4}\b", re.IGNORECASE)),
+            ("wstg", re.compile(r"\bWSTG-[A-Z]{4}-\d{2}\b", re.IGNORECASE)),
+            ("edb", re.compile(r"\bEDB-\d{3,6}\b", re.IGNORECASE)),
+        )
+        for kind, rx in patterns:
+            for m in rx.finditer(query or ""):
+                val = m.group(0).upper()
+                key = (kind, val)
+                if key not in seen_ids:
+                    seen_ids.add(key)
+                    found_ids.append(key)
+                    if len(found_ids) >= 3:
+                        break
+            if len(found_ids) >= 3:
+                break
+
+        if not found_ids:
+            return []
+
+        scope_set = set(scopes)
+        out: List[Dict[str, Any]] = []
+        seen_out: set[Tuple[str, Any]] = set()
+
+        def _push(items: Sequence[Dict[str, Any]], score: float) -> None:
+            for it in items:
+                raw_id = it.pop("_raw_id")
+                k = (it["scope"], raw_id)
+                if k in seen_out:
+                    continue
+                seen_out.add(k)
+                it["rrf_score"] = round(score, 6)
+                it["semantic_score"] = None
+                it["bm25_score"] = round(score * 25.0, 4)
+                it["exact_id_match"] = True
+                it["_exact_key"] = k
+                out.append(it)
+
+        for ekind, eid in found_ids:
+            if ekind == "cve" and "cves" in scope_set:
+                row = self.db.fetchone("SELECT id FROM cves WHERE upper(id) = ?", (eid,))
+                if row:
+                    hyd = self._hydrate_scope(
+                        "cves",
+                        [str(row["id"])],
+                        program=program,
+                        topic=topic,
+                        min_severity=min_severity,
+                        status=status,
+                        source=source,
+                    )
+                    _push(hyd, 0.96)
+            elif ekind in ("cwe", "attack", "capec", "wstg", "edb") and "techniques" in scope_set:
+                trows = self.db.exact_technique_rows(ekind, eid, limit=3)
+                if trows:
+                    hyd = self._hydrate_scope(
+                        "techniques",
+                        [int(r["id"]) for r in trows],
+                        program=program,
+                        topic=topic,
+                        min_severity=min_severity,
+                        status=status,
+                        source=source,
+                    )
+                    _push(hyd, 0.96)
+        return out
+
     def _lexical_candidates(
         self,
         scope: str,
@@ -404,119 +668,196 @@ class HybridSearchEngine:
         min_severity: Optional[str] = None,
         status: Optional[str] = None,
         source: Optional[str] = None,
-    ) -> List[Tuple[Any, float]]:
+    ) -> List[Tuple[Any, float, bool]]:
+        """AND-first, OR-fallback FTS5 candidate retrieval returning `(id, positive_bm25, is_and)`."""
         from ..core.db import PROGRAM_SQL, WEAK_SQL, escape_like, fts_query
 
         if scope == "reports":
-            expr = fts_query(query, True, any_word=True)
-            if not expr:
-                return []
-            where: List[str] = ["reports_fts MATCH ?"]
-            args: List[Any] = [expr]
+            where_base: List[str] = []
+            args_base: List[Any] = []
             if program:
-                where.append(f"({PROGRAM_SQL} LIKE ? ESCAPE '\\' OR r.program LIKE ? ESCAPE '\\')")
+                where_base.append(f"({PROGRAM_SQL} LIKE ? ESCAPE '\\' OR r.program LIKE ? ESCAPE '\\')")
                 pat = escape_like(program)
-                args.extend([pat, pat])
+                args_base.extend([pat, pat])
             if min_severity and min_severity.lower() in SEVERITIES:
                 idx = SEVERITIES.index(min_severity.lower())
                 allowed = SEVERITIES[idx:]
-                where.append(f"r.severity IN ({','.join('?' for _ in allowed)})")
-                args.extend(allowed)
+                where_base.append(f"r.severity IN ({','.join('?' for _ in allowed)})")
+                args_base.extend(allowed)
             if status:
                 sub = next((x[2] for x in STATUSES if x[0] == status.lower() or x[2] == status.lower()), None)
                 if sub:
-                    where.append("r.substate = ?")
-                    args.append(sub)
-            try:
-                rows = self.db.fetchall(
-                    "SELECT r.id, -bm25(reports_fts, 10.0, 4.0, 4.0, 2.0, 1.0) AS score, "
-                    f"{WEAK_SQL.replace('weakness', 'r.weakness')} AS eff_weak "
-                    "FROM reports_fts JOIN reports r ON r.id = reports_fts.rowid "
-                    f"WHERE {' AND '.join(where)} ORDER BY bm25(reports_fts, 10.0, 4.0, 4.0, 2.0, 1.0) LIMIT ?",
-                    tuple(args + [limit]),
-                )
-            except Exception:
+                    where_base.append("r.substate = ?")
+                    args_base.append(sub)
+
+            def _run_rep(expr: Optional[str], lim_n: int) -> List[Tuple[int, float]]:
+                if not expr:
+                    return []
+                wh = ["reports_fts MATCH ?"] + where_base
+                try:
+                    rows = self.db.fetchall(
+                        "SELECT r.id, -bm25(reports_fts, 10.0, 4.0, 4.0, 2.0, 1.0) AS score, "
+                        f"{WEAK_SQL.replace('weakness', 'r.weakness')} AS eff_weak "
+                        "FROM reports_fts JOIN reports r ON r.id = reports_fts.rowid "
+                        f"WHERE {' AND '.join(wh)} ORDER BY bm25(reports_fts, 10.0, 4.0, 4.0, 2.0, 1.0) LIMIT ?",
+                        tuple([expr] + args_base + [lim_n]),
+                    )
+                except Exception:
+                    return []
+                res_list: List[Tuple[int, float]] = []
+                for r in rows:
+                    if topic and not _matches_topic(r["eff_weak"], topic):
+                        continue
+                    res_list.append((int(r["id"]), float(r["score"])))
+                return res_list
+
+            words_rep = _clean_words(query)
+            if not words_rep:
                 return []
-            out: List[Tuple[Any, float]] = []
-            for r in rows:
-                if topic and not _matches_topic(r["eff_weak"], topic):
-                    continue
-                out.append((int(r["id"]), float(r["score"])))
+            and_expr = " ".join(f'"{w}"' for w in words_rep)
+            or_words = _or_fallback_words(words_rep, max_terms=4)
+            or_expr = " OR ".join(f'"{w}"' for w in or_words) if len(or_words) > 1 else None
+            out: List[Tuple[Any, float, bool]] = []
+            seen: set[int] = set()
+            for rid, sc_val in _run_rep(and_expr, limit):
+                seen.add(rid)
+                out.append((rid, sc_val, True))
+            if len(out) < min(10, limit) and or_expr and or_expr != and_expr:
+                for rid, sc_val in _run_rep(or_expr, min(limit, 24)):
+                    if rid not in seen:
+                        seen.add(rid)
+                        out.append((rid, sc_val, False))
+                    if len(out) >= limit:
+                        break
             return out
 
         if scope == "sections":
             words = _clean_words(query)
             if not words:
                 return []
-            expr = " OR ".join(f'"{w}"' for w in words)
-            try:
-                rows = self.db.fetchall(
-                    "SELECT s.id, s.report_id, -bm25(sections_fts, 2.0, 1.0) AS score, "
-                    "COALESCE(r.program_name, r.program) AS prog, r.severity, r.substate, "
-                    "COALESCE(r.weakness, NULLIF(r.weakness_guess, '')) AS eff_weak "
-                    "FROM sections_fts JOIN sections s ON s.id = sections_fts.rowid "
-                    "JOIN reports r ON r.id = s.report_id "
-                    "WHERE sections_fts MATCH ? ORDER BY bm25(sections_fts, 2.0, 1.0) LIMIT ?",
-                    (expr, limit * 3),
-                )
-            except Exception:
-                return []
-            out = []
-            for r in rows:
-                if program and program.lower() not in (r["prog"] or "").lower():
-                    continue
-                if topic and not _matches_topic(r["eff_weak"], topic):
-                    continue
-                if not _passes_sev_status(r["severity"], r["substate"], min_severity, status):
-                    continue
-                out.append((int(r["id"]), float(r["score"])))
-                if len(out) >= limit:
-                    break
-            return out
+
+            def _run_sec(expr: str, lim_n: int) -> List[Tuple[int, float]]:
+                try:
+                    rows = self.db.fetchall(
+                        "SELECT s.id, s.report_id, -bm25(sections_fts, 2.0, 1.0) AS score, "
+                        "COALESCE(r.program_name, r.program) AS prog, r.severity, r.substate, "
+                        "COALESCE(r.weakness, NULLIF(r.weakness_guess, '')) AS eff_weak "
+                        "FROM sections_fts JOIN sections s ON s.id = sections_fts.rowid "
+                        "JOIN reports r ON r.id = s.report_id "
+                        "WHERE sections_fts MATCH ? ORDER BY bm25(sections_fts, 2.0, 1.0) LIMIT ?",
+                        (expr, lim_n * 2),
+                    )
+                except Exception:
+                    return []
+                res_list: List[Tuple[int, float]] = []
+                for r in rows:
+                    if program and program.lower() not in (r["prog"] or "").lower():
+                        continue
+                    if topic and not _matches_topic(r["eff_weak"], topic):
+                        continue
+                    if not _passes_sev_status(r["severity"], r["substate"], min_severity, status):
+                        continue
+                    res_list.append((int(r["id"]), float(r["score"])))
+                    if len(res_list) >= lim_n:
+                        break
+                return res_list
+
+            and_expr = " ".join(f'"{w}"' for w in words)
+            or_words = _or_fallback_words(words)
+            or_expr = " OR ".join(f'"{w}"' for w in or_words)
+            out_s: List[Tuple[Any, float, bool]] = []
+            seen_s: set[int] = set()
+            for sid, sc_val in _run_sec(and_expr, limit):
+                seen_s.add(sid)
+                out_s.append((sid, sc_val, True))
+            if len(out_s) < min(10, limit) and len(or_words) > 1:
+                for sid, sc_val in _run_sec(or_expr, min(limit, 24)):
+                    if sid not in seen_s:
+                        seen_s.add(sid)
+                        out_s.append((sid, sc_val, False))
+                    if len(out_s) >= limit:
+                        break
+            return out_s
 
         if scope == "techniques":
             words = _clean_words(query)
             if not words:
                 return []
-            expr = " OR ".join(f'"{w}"' for w in words)
             src_clause = " AND lower(t.source) = lower(?)" if (source and source.strip()) else ""
-            q_args: List[Any] = [expr]
-            if source and source.strip():
-                q_args.append(source.strip())
-            q_args.append(limit)
-            try:
-                rows = self.db.fetchall(
-                    "SELECT t.id, -bm25(techniques_fts, 3.0, 6.0, 1.0) AS score "
-                    "FROM techniques_fts JOIN techniques t ON t.id = techniques_fts.rowid "
-                    f"WHERE techniques_fts MATCH ?{src_clause} ORDER BY bm25(techniques_fts, 3.0, 6.0, 1.0) LIMIT ?",
-                    tuple(q_args),
-                )
-                return [(int(r["id"]), float(r["score"])) for r in rows]
-            except Exception:
-                return []
+
+            def _run_tech(expr: str, lim_n: int) -> List[Tuple[int, float]]:
+                q_args: List[Any] = [expr]
+                if source and source.strip():
+                    q_args.append(source.strip())
+                q_args.append(lim_n)
+                try:
+                    rows = self.db.fetchall(
+                        "SELECT t.id, -bm25(techniques_fts, 3.0, 6.0, 1.0) AS score "
+                        "FROM techniques_fts JOIN techniques t ON t.id = techniques_fts.rowid "
+                        f"WHERE techniques_fts MATCH ?{src_clause} ORDER BY bm25(techniques_fts, 3.0, 6.0, 1.0) LIMIT ?",
+                        tuple(q_args),
+                    )
+                    return [(int(r["id"]), float(r["score"])) for r in rows]
+                except Exception:
+                    return []
+
+            and_expr = " ".join(f'"{w}"' for w in words)
+            or_words = _or_fallback_words(words)
+            or_expr = " OR ".join(f'"{w}"' for w in or_words)
+            out_t: List[Tuple[Any, float, bool]] = []
+            seen_t: set[int] = set()
+            for tid, sc_val in _run_tech(and_expr, limit):
+                seen_t.add(tid)
+                out_t.append((tid, sc_val, True))
+            if len(out_t) < min(10, limit) and len(or_words) > 1:
+                for tid, sc_val in _run_tech(or_expr, min(limit, 24)):
+                    if tid not in seen_t:
+                        seen_t.add(tid)
+                        out_t.append((tid, sc_val, False))
+                    if len(out_t) >= limit:
+                        break
+            return out_t
 
         if scope == "cves":
             words = _clean_words(query)
             if not words:
                 return []
-            expr = " OR ".join(f'"{w}"' for w in words)
-            try:
-                rows = self.db.fetchall(
-                    "SELECT c.id, -bm25(cves_fts) AS score "
-                    "FROM cves_fts JOIN cves c ON c.rowid = cves_fts.rowid "
-                    "WHERE cves_fts MATCH ? ORDER BY bm25(cves_fts) LIMIT ?",
-                    (expr, limit),
-                )
-                if rows:
+
+            def _run_cve(expr: str, lim_n: int) -> List[Tuple[str, float]]:
+                try:
+                    rows = self.db.fetchall(
+                        "SELECT c.id, -bm25(cves_fts) AS score "
+                        "FROM cves_fts JOIN cves c ON c.rowid = cves_fts.rowid "
+                        "WHERE cves_fts MATCH ? ORDER BY bm25(cves_fts) LIMIT ?",
+                        (expr, lim_n),
+                    )
                     return [(str(r["id"]), float(r["score"])) for r in rows]
-            except Exception:
-                pass
+                except Exception:
+                    return []
+
+            and_expr = " ".join(f'"{w}"' for w in words)
+            or_words = _or_fallback_words(words)
+            or_expr = " OR ".join(f'"{w}"' for w in or_words)
+            out_c: List[Tuple[Any, float, bool]] = []
+            seen_c: set[str] = set()
+            for cid, sc_val in _run_cve(and_expr, limit):
+                seen_c.add(cid)
+                out_c.append((cid, sc_val, True))
+            if len(out_c) < min(10, limit) and len(or_words) > 1:
+                for cid, sc_val in _run_cve(or_expr, min(limit, 24)):
+                    if cid not in seen_c:
+                        seen_c.add(cid)
+                        out_c.append((cid, sc_val, False))
+                    if len(out_c) >= limit:
+                        break
+            if out_c:
+                return out_c
             hits = find_cves(self.db, query, limit=limit)
-            return [(str(h["id"]), float(limit - i)) for i, h in enumerate(hits)]
+            return [(str(h["id"]), float(limit - i), False) for i, h in enumerate(hits)]
 
         if scope == "custom_docs":
             rows = search_custom_docs_fts(self.db, query, program=program, limit=limit)
-            return [(int(r["id"]), float(r.get("bm25_score") or 0.0)) for r in rows]
+            return [(int(r["id"]), float(r.get("bm25_score") or 0.0), True) for r in rows]
 
         return []
 
@@ -535,7 +876,7 @@ class HybridSearchEngine:
         source: Optional[str] = None,
         limit: int = 10,
     ) -> Dict[str, Any]:
-        """Search across one or all scopes with tunable Reciprocal Rank Fusion (RRF)."""
+        """Search across one or all scopes with exact-ID fast-path and score-calibrated global RRF."""
         t0 = time.perf_counter()
         if query is not None and len(query) > 4096:
             raise ValueError("query exceeds maximum length of 4096 characters")
@@ -592,28 +933,63 @@ class HybridSearchEngine:
         else:
             scopes = [scope] if scope in _SCOPE_TABLES else ["reports"]
 
+        # 1. Exact security identifier fast-path (standalone OR embedded in NL query)
+        exact_items: List[Dict[str, Any]] = []
+        exact_keys: set[Tuple[str, Any]] = set()
+        if req_mode in ("hybrid", "lexical"):
+            exact_items = self._exact_id_hits(
+                q,
+                scopes,
+                program=program,
+                topic=topic,
+                min_severity=min_severity,
+                status=status,
+                source=src_filter,
+            )
+            if not exact_items:
+                exact_items = self._embedded_id_hits(
+                    q,
+                    scopes,
+                    program=program,
+                    topic=topic,
+                    min_severity=min_severity,
+                    status=status,
+                    source=src_filter,
+                )
+            for item in exact_items:
+                ek = item.pop("_exact_key", None)
+                exact_keys.add(ek if ek is not None else (item["scope"], item["id"]))
+
+        # 2. Dense query encoding with security acronym expansion
         q_vec: Optional[np.ndarray] = None
         if req_mode in ("hybrid", "semantic") and q and self.embedder.available:
             try:
-                q_vec = self.embedder.encode([q], is_query=True)[0]
+                sem_q = expand_security_query(q)
+                q_vec = self.embedder.encode([sem_q], is_query=True)[0]
             except Exception:
                 q_vec = None
 
-        fused_items: List[Dict[str, Any]] = []
+        # 3. Collect & hydrate candidates across all requested scopes
         any_vec_used = False
-        candidate_depth = max(lim * 8, 60)
+        candidate_depth = max(lim * 5, 45)
+        q_terms = _clean_words(q)
+        n_q_terms = max(1, len(q_terms))
+        multi_scope = len(scopes) > 1
+
+        hydrated_by_key: Dict[Tuple[str, Any], Dict[str, Any]] = {}
+        vec_scores: Dict[Tuple[str, Any], float] = {}
+        lex_meta: Dict[Tuple[str, Any], Tuple[float, bool, int]] = {}  # (bm25, is_and, scope_rank)
 
         for sc in scopes:
             vec_hits: List[Tuple[Any, float]] = []
             has_vecs = False
             if q_vec is not None and req_mode in ("hybrid", "semantic"):
-                # Expand semantic candidate pool when filtering techniques by lateral source
                 sem_depth = max(candidate_depth, 1000) if (sc == "techniques" and src_filter) else candidate_depth
                 vec_hits, has_vecs = self._semantic_candidates(sc, q_vec, sem_depth)
                 if has_vecs:
                     any_vec_used = True
 
-            lex_hits: List[Tuple[Any, float]] = []
+            lex_hits: List[Tuple[Any, float, bool]] = []
             if req_mode in ("hybrid", "lexical") or (req_mode == "semantic" and not has_vecs):
                 lex_hits = self._lexical_candidates(
                     sc,
@@ -626,10 +1002,7 @@ class HybridSearchEngine:
                     source=src_filter,
                 )
 
-            vec_rank = {iid: (rank + 1, score) for rank, (iid, score) in enumerate(vec_hits)}
-            lex_rank = {iid: (rank + 1, score) for rank, (iid, score) in enumerate(lex_hits)}
-            all_ids = list(dict.fromkeys([iid for iid, _ in vec_hits] + [iid for iid, _ in lex_hits]))
-
+            all_ids = list(dict.fromkeys([iid for iid, _ in vec_hits] + [iid for iid, _, _ in lex_hits]))
             if not all_ids:
                 continue
 
@@ -642,42 +1015,131 @@ class HybridSearchEngine:
                 status=status,
                 source=src_filter,
             )
-            # Re-rank surviving semantic candidates contiguously after source filtering so RRF weights stay calibrated
-            if sc == "techniques" and src_filter and vec_hits:
-                kept_ids = {item["_raw_id"] for item in hydrated}
-                filtered_vec = [(iid, sc_val) for iid, sc_val in vec_hits if iid in kept_ids]
-                vec_rank = {iid: (rank + 1, score) for rank, (iid, score) in enumerate(filtered_vec)}
+            kept_ids = {item["_raw_id"] for item in hydrated}
             for item in hydrated:
-                iid = item["_raw_id"]
-                vr = vec_rank.get(iid)
-                lr = lex_rank.get(iid)
-                if req_mode == "semantic" and has_vecs:
-                    rrf = (1.0 / (k_val + vr[0])) if vr else 0.0
-                elif req_mode == "lexical" or not has_vecs:
-                    rrf = (1.0 / (k_val + lr[0])) if lr else 0.0
-                else:
-                    rrf = (a_val / (k_val + vr[0]) if vr else 0.0) + (
-                        (1.0 - a_val) / (k_val + lr[0]) if lr else 0.0
-                    )
-                item.pop("_raw_id", None)
-                item["rrf_score"] = round(rrf, 6)
-                item["semantic_score"] = round(vr[1], 4) if vr else None
-                item["bm25_score"] = round(lr[1], 4) if lr else None
-                fused_items.append(item)
+                raw_id = item.pop("_raw_id")
+                key = (sc, raw_id)
+                if key not in exact_keys:
+                    hydrated_by_key[key] = item
+
+            for iid, cos_val in vec_hits:
+                key = (sc, iid)
+                if iid in kept_ids and key not in exact_keys:
+                    vec_scores[key] = cos_val
+
+            l_rank = 0
+            for iid, bm25_val, is_and in lex_hits:
+                key = (sc, iid)
+                if iid in kept_ids and key not in exact_keys:
+                    l_rank += 1
+                    lex_meta[key] = (bm25_val, is_and, l_rank)
+
+        # 4. Compute GLOBAL calibrated rankings across all scopes (fixes cross-scope RRF rank ties!)
+        global_vec_order = sorted(vec_scores.items(), key=lambda kv: kv[1], reverse=True)
+        global_vec_rank: Dict[Tuple[str, Any], Tuple[int, float]] = {
+            k: (idx + 1, sc_val) for idx, (k, sc_val) in enumerate(global_vec_order)
+        }
+
+        _SCOPE_TIE = {"reports": 0.08, "cves": 0.07, "techniques": 0.06, "custom_docs": 0.05, "sections": 0.0}
+        max_bm25 = max([max(0.0, v[0]) for v in lex_meta.values()], default=1.0)
+        max_bm25 = max(max_bm25, 5.0)
+
+        lex_strengths: List[Tuple[Tuple[str, Any], float, float, float]] = []
+        for key, (bm25_val, is_and, sc_rank) in lex_meta.items():
+            item = hydrated_by_key.get(key)
+            if item is None:
+                continue
+            title_low = (item.get("title") or "").lower()
+            snip_low = (item.get("snippet") or "").lower()
+            prog_low = (item.get("program") or item.get("product") or "").lower()
+            src_low = (item.get("source") or "").lower()
+            head_low = f"{title_low} {prog_low} {src_low}"
+            body_low = f"{head_low} {snip_low}"
+            title_cov = sum(1 for w in q_terms if w in head_low) / n_q_terms
+            body_cov = sum(1 for w in q_terms if w in body_low) / n_q_terms
+            bm25_pos = max(0.0, bm25_val)
+            bm25_sat = bm25_pos / (bm25_pos + 10.0)
+            bm25_rel = bm25_pos / max_bm25
+            if multi_scope:
+                strength = (
+                    (2.4 if is_and else 0.0)
+                    + 1.8 * title_cov
+                    + 0.8 * body_cov
+                    + 1.2 * bm25_rel
+                    + 0.5 * bm25_sat
+                    + _SCOPE_TIE.get(key[0], 0.0)
+                    - 0.002 * sc_rank
+                )
+            else:
+                # Single-scope: preserve AND-first + BM25 ordering cleanly with title coverage boost
+                strength = (2.5 if is_and else 0.0) + 1.0 * title_cov + bm25_sat + 0.5 * bm25_rel - 0.004 * sc_rank
+            lex_strengths.append((key, strength, title_cov, bm25_rel))
+
+        lex_strengths.sort(key=lambda x: x[1], reverse=True)
+        global_lex_rank: Dict[Tuple[str, Any], Tuple[int, float, bool, float, float]] = {}
+        for idx, (k, _strength, t_cov, b_rel) in enumerate(lex_strengths):
+            bm25_val, is_and, _sc_rank = lex_meta[k]
+            global_lex_rank[k] = (idx + 1, bm25_val, is_and, t_cov, b_rel)
+
+        # 5. Score-calibrated fusion (principled BM25 dominance + semantic confidence calibration)
+        fused_items: List[Dict[str, Any]] = list(exact_items)
+        for key, item in hydrated_by_key.items():
+            vr = global_vec_rank.get(key)
+            lr = global_lex_rank.get(key)
+            is_and_flag = bool(lr and lr[2])
+            if req_mode == "semantic" and any_vec_used:
+                rrf = (1.0 / (k_val + vr[0])) if vr else 0.0
+            elif req_mode == "lexical" or not any_vec_used:
+                rrf = (1.0 / (k_val + lr[0])) if lr else 0.0
+            else:
+                v_part = 0.0
+                if vr:
+                    cos_v = vr[1]
+                    if lr is not None:
+                        v_wt = a_val
+                    else:
+                        # Smoothly calibrate semantic-only candidates by cosine confidence so
+                        # moderate semantic siblings do not displace strong exact/AND lexical hits.
+                        conf = min(1.0, max(0.35, (cos_v - 0.12) / 0.62))
+                        v_wt = a_val * conf
+                    v_part = v_wt / (k_val + vr[0])
+                l_part = 0.0
+                if lr:
+                    l_rank_i, _bm25_v, is_and_v, t_cov, b_rel = lr
+                    l_part = (1.0 - a_val) / (k_val + l_rank_i)
+                    # Calibrated precision boost for AND-matching + high relative BM25 lexical hits
+                    if is_and_v:
+                        rank_decay = 1.0 / (1.0 + 0.35 * (l_rank_i - 1))
+                        l_part += (0.0024 * (0.45 + 0.55 * b_rel) + 0.0022 * t_cov) * rank_decay
+                    elif l_rank_i <= 3 and b_rel >= 0.80 and t_cov >= 0.40:
+                        l_part += 0.0014 * t_cov * b_rel
+                rrf = v_part + l_part
+
+            item["rrf_score"] = round(rrf, 6)
+            item["semantic_score"] = round(vr[1], 4) if vr else None
+            item["bm25_score"] = round(lr[1], 4) if lr else None
+            item["_tie_both"] = 1 if (vr is not None and lr is not None) else 0
+            item["_tie_and"] = 1 if is_and_flag else 0
+            fused_items.append(item)
 
         fused_items.sort(
             key=lambda x: (
                 x["rrf_score"],
-                x["semantic_score"] if x["semantic_score"] is not None else -1.0,
+                x.get("_tie_both", 1 if x.get("exact_id_match") else 0),
+                x.get("_tie_and", 1 if x.get("exact_id_match") else 0),
                 x["bm25_score"] if x["bm25_score"] is not None else -1.0,
+                x["semantic_score"] if x["semantic_score"] is not None else -1.0,
             ),
             reverse=True,
         )
+        for it in fused_items:
+            it.pop("_tie_both", None)
+            it.pop("_tie_and", None)
         results = fused_items[:lim]
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         effective_mode = req_mode
         degraded = False
-        if req_mode in ("hybrid", "semantic") and not any_vec_used:
+        if req_mode in ("hybrid", "semantic") and not any_vec_used and not exact_items:
             effective_mode = "lexical"
             degraded = True
 
@@ -934,7 +1396,7 @@ class HybridSearchEngine:
         if not neighbors:
             # Graceful lexical fallback: FTS5 on title + same weakness
             lex = self._lexical_candidates("reports", target["title"], lim + 2)
-            cand_ids = [int(i) for i, _ in lex if int(i) != int(report_id)][:lim]
+            cand_ids = [int(i) for i, _, _ in lex if int(i) != int(report_id)][:lim]
             if not cand_ids:
                 rel = self.db.related_reports(target, limit=lim)
                 neighbors = [
@@ -983,18 +1445,7 @@ class HybridSearchEngine:
         }
 
     def _semantic_map_sig(self) -> Tuple[Any, ...]:
-        em = self.db.fetchone(
-            "SELECT COALESCE(MAX(created_at), '') AS em_ts, COUNT(*) AS em_n FROM embedding_meta"
-        )
-        da = self.db.fetchone("SELECT COALESCE((SELECT v FROM meta WHERE k = 'data_at'), '') AS da")
-        return (
-            str(da["da"]) if da else "",
-            str(em["em_ts"]) if em else "",
-            int(em["em_n"]) if em else 0,
-            self._scope_version_sig("reports"),
-            self._scope_version_sig("techniques"),
-            self._scope_version_sig("cves"),
-        )
+        return (self.db.data_version(), self.embedder.model_id)
 
     @staticmethod
     def _project_coords(
@@ -1591,17 +2042,45 @@ class HybridSearchEngine:
         }
 
 
+_STOP_WORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "could",
+    "do", "does", "for", "from", "has", "have", "how", "if", "in", "into",
+    "is", "it", "its", "may", "my", "no", "not", "of", "on", "or", "our",
+    "should", "that", "the", "their", "them", "there", "these", "this", "to",
+    "use", "using", "via", "was", "we", "were", "what", "when", "where",
+    "which", "who", "will", "with", "would", "you", "your",
+})
+_KEEP_SHORT_SEC = frozenset({
+    "xss", "rce", "lfi", "rfi", "xxe", "ato", "jwt", "waf", "csp", "dos",
+    "sql", "api", "dns", "ssh", "smb", "ftp", "rdp", "acl", "iam", "aws",
+    "gcp", "ssl", "tls", "cve", "cwe", "2fa", "mfa", "otp", "sso", "uri",
+    "url", "xml", "php", "pdf", "svg", "zip", "tar", "git",
+})
+
+
 def _clean_words(text: str) -> List[str]:
     import re
 
-    stop = {
-        "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "how",
-        "in", "into", "is", "it", "of", "on", "or", "that", "the", "this", "to",
-        "was", "with", "via", "using", "can",
-    }
-    words = [w for w in re.findall(r"\w+", (text or "").lower()) if len(w) > 1]
-    filtered = [w for w in words if w not in stop]
-    return (filtered or words)[:12]
+    seen: set[str] = set()
+    raw_words: List[str] = []
+    for w in re.findall(r"\w+", (text or "").lower()):
+        if len(w) > 1 and w not in seen:
+            seen.add(w)
+            raw_words.append(w)
+    filtered = [w for w in raw_words if w not in _STOP_WORDS]
+    return (filtered or raw_words)[:10]
+
+
+def _or_fallback_words(words: Sequence[str], max_terms: int = 5) -> List[str]:
+    """Select the highest-signal tokens for FTS5 OR fallback to prevent corpus-wide scans."""
+    if len(words) <= max_terms:
+        return list(words)
+    ranked = sorted(
+        words,
+        key=lambda w: (1 if (w in _KEEP_SHORT_SEC or any(c.isdigit() for c in w)) else 0, len(w)),
+        reverse=True,
+    )
+    return ranked[:max_terms]
 
 
 def _matches_topic(weakness: Optional[str], topic: str) -> bool:

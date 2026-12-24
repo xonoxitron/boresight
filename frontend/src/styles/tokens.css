@@ -5,22 +5,28 @@
   --raise: #201e18;
   --line: #322f25;
   --line-hi: #4d4839;
+  --line-subtle: #26231b;
   --ink: #efe6d0;
   --dim: #918a77;
   --signal: #ff622e;
   --hot: #ff622e;
   --kev: #ff3b30;
+  --kev-ink: #ffb8b3;
   --red: #ff3b30;
   --amber: #e6a83a;
   --local: #5ec98b;
 
   /* RGB triplets for canvas & alpha layers */
   --bg-rgb: 17, 17, 14;
+  --panel-rgb: 23, 22, 18;
+  --raise-rgb: 32, 30, 24;
+  --line-rgb: 50, 47, 37;
   --ink-rgb: 239, 230, 208;
   --signal-rgb: 255, 98, 46;
   --kev-rgb: 255, 59, 48;
   --amber-rgb: 230, 168, 58;
   --local-rgb: 94, 201, 139;
+  --shadow-rgb: 0, 0, 0;
 
   /* Severity & CVE risk scale */
   --sev-0: #696354;
@@ -34,4 +40,44 @@
   --font-mono: "Recursive", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
   color-scheme: dark;
+}
+
+/* Warm Archival Vellum Optical Light Theme (docs/BRANDING.md §3.1 Light Mode) */
+:root[data-theme="light"] {
+  --bg: #f6f4ed;
+  --panel: #efece2;
+  --raise: #e5e0d2;
+  --line: #d4cdbc;
+  --line-hi: #aba28d;
+  --line-subtle: #e0dacb;
+  --ink: #151411;
+  --dim: #5e594c;
+  --signal: #d94616;
+  --hot: #d94616;
+  --kev: #c62820;
+  --kev-ink: #8f1b15;
+  --red: #c62820;
+  --amber: #9e6809;
+  --local: #1b7a4a;
+
+  /* RGB triplets for canvas & alpha layers */
+  --bg-rgb: 246, 244, 237;
+  --panel-rgb: 239, 236, 226;
+  --raise-rgb: 229, 224, 210;
+  --line-rgb: 212, 205, 188;
+  --ink-rgb: 21, 20, 17;
+  --signal-rgb: 217, 70, 22;
+  --kev-rgb: 198, 40, 32;
+  --amber-rgb: 158, 104, 9;
+  --local-rgb: 27, 122, 74;
+  --shadow-rgb: 21, 20, 17;
+
+  /* Severity & CVE risk scale calibrated for archival vellum contrast */
+  --sev-0: #787264;
+  --sev-1: #5e594c;
+  --sev-2: #a86c08;
+  --sev-3: #d94616;
+  --sev-4: #c62820;
+
+  color-scheme: light;
 }

@@ -1,8 +1,8 @@
 # Boresight: Verified Hardware Benchmarks, Latency & Footprint Report
 
 > **Status:** 100% Real Hardware Measurements (Zero Synthetic Estimates)
-> **Version:** Boresight `v0.2.0` · ASMIE `v0.4.0` (`8bf2c1b`) · Corpus `15,316` H1 + `11` Lateral Feeds + `6,354` CVEs + `74,840` Int8 Vectors
-> **Reproduce Commands:** `bash examples/run_all_smoke.sh`, `.venv/bin/python -m pytest -v tests/`, `cargo run --release --offline --manifest-path examples/10_broad_compatibility/03_rust_arag_reader/Cargo.toml --target-dir /tmp/boresight-rust-arag`, `.venv/bin/python examples/09_bare_metal_asmie/01_direct_asmie_and_aspx_cache.py`, `.venv/bin/python examples/09_bare_metal_asmie/02_constrained_json_and_enum.py`, `.venv/bin/python examples/09_bare_metal_asmie/03_swap_onnx_embedders.py`, `make -C examples/07_portable_360_embed run`
+> **Version:** Boresight `v0.3.0` · ASMIE `v0.4.0` (`8bf2c1b`) · Corpus `15,316` H1 + `11` Lateral Feeds + `6,354` CVEs + `74,840` Int8 Vectors
+> **Reproduce Commands:** `BORESIGHT_OFFLINE=1 .venv/bin/python scripts/eval_retrieval.py --strict`, `bash examples/run_all_smoke.sh`, `.venv/bin/python -m pytest -v tests/`, `cargo run --release --offline --manifest-path examples/10_broad_compatibility/03_rust_arag_reader/Cargo.toml --target-dir /tmp/boresight-rust-arag`, `.venv/bin/python examples/09_bare_metal_asmie/01_direct_asmie_and_aspx_cache.py`, `.venv/bin/python examples/09_bare_metal_asmie/02_constrained_json_and_enum.py`, `.venv/bin/python examples/09_bare_metal_asmie/03_swap_onnx_embedders.py`, `make -C examples/07_portable_360_embed run`
 
 ---
 
@@ -86,7 +86,34 @@ Benchmark task: Parse Boresight's `29.9 MiB` single-file `data/portable/latest/v
 
 ---
 
-## 5. SQLite FTS5, Hybrid RRF & Local API Retrieval Latencies
+## 5. Retrieval v2 Quality & SQL Performance Benchmarks (`v0.2.0` -> `v0.3.0`)
+
+Measured reproducibly via `BORESIGHT_OFFLINE=1 .venv/bin/python scripts/eval_retrieval.py --strict` (`readonly=True`, verified `0` byte / `0` mtime mutation on `data/boresight.db`; total harness wall time reduced from **`137.23 s` -> `41.32 s`**, SLA gates **`0/4 FAIL` -> `4/4 PASS`**):
+
+### 5.1 Before (`v0.2.0`) vs After (`v0.3.0`) SQL & Cache Latency
+
+| SQL / Matrix Operation | `v0.2.0` Baseline | **`v0.3.0` Measured** | Speedup | Engineering Cause |
+| :--- | ---: | ---: | ---: | :--- |
+| **`get_graph()` cold** | `20,487.20 ms` | **`1,522.51 ms`** | **`13.5x`** | 5 SQLite indexes + rewritten `surfaces` join + memoized `class_of` |
+| **`get_graph()` warm p50** | `22.998 ms` | **`0.020 ms`** | **`1,150x`** | `PRAGMA data_version` + `meta.data_at` O(1) cache validation |
+| **`data_version()` warm p50** | `21.089 ms` | **`0.016 ms`** | **`1,318x`** | Replaced full-table scan with `PRAGMA data_version` |
+| **`get_program_dots("Shopify")` cold / warm p50** | `79.97` / `21.323 ms` | **`67.17`** / **`0.024 ms`** | **`888x`** *(warm)* | Indexed program lookup + O(1) `data_version()` cache |
+| **`semantic_map()` warm p50 (`18,972` pts)** | `13.195 ms` | **`0.053 ms`** | **`249x`** | RAM-cached PCA + `tanh` projection + O(1) version check |
+
+### 5.2 Before (`v0.2.0`) vs After (`v0.3.0`) Retrieval v2 Quality & Latency (`seed=42`)
+
+| Benchmark Suite | Metric | `v0.2.0` Baseline | **`v0.3.0` Measured** | Improvement |
+| :--- | :--- | ---: | ---: | :--- |
+| **Exact Security IDs (`N=9`)** *(CVE, CWE, ATT&CK, CAPEC, WSTG, `#id`)* | Hybrid Hit@1 · p50 | `1/9 (11.1%)` · `216.4 ms` | **`9/9 (100.0%)`** · **`36.1 ms`** | **`+88.9 pp`** · **`6.0x`** faster |
+| **Exact Security IDs (`N=9`)** | Lexical / `quick_search` Hit@1 | `2/9 (22.2%)` / `2/9` | **`9/9 (100.0%)`** / **`9/9`** | **`+77.8 pp`** (`100%` parity) |
+| **Security Acronyms (`N=12`, `scope='all'`)** | Semantic MRR@10 · P@10 · p50 | `0.9167` · `0.7667` · `183.74 ms` | **`1.0000`** · **`0.9917`** · **`26.94 ms`** | **`+0.225 P@10`** · **`6.8x`** faster |
+| **Security Acronyms (`N=12`, `scope='all'`)** | Hybrid P@10 · p50 | `0.9333` · `232.26 ms` | **`0.9917`** · **`47.22 ms`** | **`+0.058 P@10`** · **`4.9x`** faster |
+| **Acronym Spotlight: `IMDS`** | Semantic / Hybrid P@10 | `0.00` / `0.40` | **`0.90`** / **`0.90`** | **`+0.90`** / **`+0.50`** |
+| **Held-Out Triplets (`scope='all'`, `N=100`)** | Hybrid MRR@10 | `0.7802` | **`0.8900`** | **`+0.1098`** *(beats lexical `0.8850` & semantic `0.7237`)* |
+| **Held-Out Triplets (`scope='all'`, `N=100`)** | Hybrid Hit@1 · R@10 · p50 | `73.0%` · `91.0%` · `405.97 ms` | **`87.0%`** · **`92.0%`** · **`136.83 ms`** | **`+14.0 pp Hit@1`** · **`3.0x`** faster |
+| **Held-Out Triplets (`matched-scope`, `N=100`)** | Hybrid MRR@10 · Hit@1 · p50 | `0.8188` · `75.0%` · `78.66 ms` | **`0.8796`** · **`85.0%`** · **`44.91 ms`** | **`+0.0608 MRR`** · **`+10.0 pp Hit@1`** · **`1.75x`** faster |
+
+### 5.3 Additional SQLite FTS5, Hybrid RRF & Local API Retrieval Latencies
 
 Measured on the 100%-complete `data/boresight.db` (`294.97 MiB`, `15,316` H1 reports, `43,082` passages, `10,088` lateral techniques across 11 sources, `6,354` CVEs, `433,428` `cve_map`, `74,840` Int8 vectors):
 
@@ -96,13 +123,12 @@ Measured on the 100%-complete `data/boresight.db` (`294.97 MiB`, `15,316` H1 rep
 | **`node:sqlite` FTS5 BM25 (Standalone Pack DB)** | **`2.52 ms`** | `journal_mode=DELETE` | `15,316` reports |
 | **SQLite FTS5 Lexical Search (`search_reports`)** | **`3.87 ms`** | `PRAGMA journal_mode=WAL` | `15,316` reports |
 | **Stack CVE Lookup (`find_cves`, 2 technologies)** | **`5.70 ms`** | Version + KEV + EPSS + Nuclei | `6,354` CVEs + `433,428` `cve_map` |
-| **Command Deck Semantic Map (`/api/semantic-map`)** | **`15.28 ms`** | `883.0 ms` cold exact 2D PCA + `tanh` (`0` boundary-wall pts; `674 KiB` gz) | `18,972` pts (`15,316` H1 + `1,793` lateral + `1,863` KEV) + 18 clusters |
+| **Command Deck Semantic Map (`kb.semantic_map()` / HTTP)** | **`0.053 ms`** / **`15.28 ms`** | `883.0 ms` cold exact 2D PCA + `tanh` (`0` boundary-wall pts; `674 KiB` gz) | `18,972` pts (`15,316` H1 + `1,793` lateral + `1,863` KEV) + 18 clusters |
 | **Optical Starburst Neighbors (`/api/semantic-neighbors/{id}`)** | **`85.36 ms`** | H1 Int8 cosine top-10 + 6 cross-domain lateral sources | `15,316` reports + `10,088` lateral vectors |
-| **Program Matrix (`/api/program-matrix`) / CVE Matrix (`/api/cve-matrix`)** | **`35.49 ms`** · **`46.77 ms`** | Cold `594.7 ms` / `167.8 ms`; cached via `meta.data_at` | `430` programs · `6,354` CVEs (`1,863` KEV, `5,111` checks) |
-| **Radial Atlas Graph (`kb.graph()`)** | **`25.14 ms`** | `21.8 s` cold full scan (invalidated via `meta.data_at`) | `15,316` reports + `433,428` CVEs |
+| **Program Matrix (`/api/program-matrix`) / CVE Matrix (`/api/cve-matrix`)** | **`35.49 ms`** · **`46.77 ms`** | Cold `594.7 ms` / `167.8 ms`; cached via `PRAGMA data_version` | `430` programs · `6,354` CVEs (`1,863` KEV, `5,111` checks) |
+| **Radial Atlas Graph (`kb.graph()`)** | **`0.020 ms`** | `1,522.51 ms` cold (**13.5x** faster than `v0.2.0`) | `15,316` reports + `433,428` CVEs |
 | **Source-Filtered Lateral Hybrid (`MITRE-ATTACK`)** | **`34.60 ms`** | `36 ms` Stdio MCP (`OWASP-CheatSheets`) · `115 ms` HTTP MCP (`SigmaHQ`) | `10,088` lateral vectors |
-| **Hybrid Int8 + BM25 RRF (`reports`)** | **`51.70 ms`** | `426.9 ms` cold vector matrix load | `15,316 × 384d` Int8 + FTS5 |
-| **Hybrid Int8 + BM25 RRF (`scope="all"`)** | **`209.90 ms`** | `713.9 ms` cold load across all 4 tables | All **`74,840`** Int8 vectors + 4 FTS5 tables |
+| **Hybrid Int8 + BM25 RRF (`scope="all"`, Retrieval v2)** | **`136.83 ms`** *(p50)* | Cached FP32 BLAS SGEMV + calibrated cross-scope RRF (`3.0x` faster than `v0.2.0`) | All **`74,840`** Int8 vectors + 4 FTS5 tables |
 | **Ollama `/api/embed` (`all-minilm-l6-v2:int8`)** | **`4.89 ms`** | `211.5 ms` cold single / `245.4 ms` 6-text batch (`+0.4990` cos #1) | 384d INT8 ONNX HTTP |
 | **Feature Test Planner (`plan_tests`)** | **`230.40 ms`** | Statistical lift across full write-ups | `43,082` passages |
 
@@ -142,29 +168,33 @@ Measured on the 100%-complete `data/boresight.db` (`294.97 MiB`, `15,316` H1 rep
 | **11,439-Triplet Audit + MiniLM Baseline (`03_finetune_embedder_recipe.py`)** | **`4.16 s`** | `0` malformed triplets, `0` leaks, `96.7%` acc |
 | **ASMIE `v0.4.0` CTest Suite (`8/8` suites)** | **`9.32 s`** | `test_kernels`, `test_frontier`, `test_nano`, `test_fuzz_security`, `test_isa_parity`, `test_formats`, `test_runtime`, `test_diff_fuzz` |
 | **Portable Knowledge Pack Export (`372 MiB`, `23` files)** | **`18.5 s`** | `VACUUM` + `DELETE` mode + `jsonl.gz` + `ARAG v1` + SHA-256 manifest |
+| **Read-Only Retrieval v2 & SQL Eval Harness (`eval_retrieval.py --strict`)** | **`41.32 s`** | `4/4` SLA gates PASS (`137.23 s -> 41.32 s`, `0` DB mutations) |
 | **5-Track 60,380-Record Trainset Generation** | **`27.8 s`** | Union-Find cluster splitting + 5-way leakage audit (`passed=true`) |
-| **Full `pytest` End-to-End & Deep QA Suite (`44/44` tests)** | **`572.7 s`** | Includes live ASMIE Q4_0, Ollama/Anthropic SSE, 18 adversarial fuzzing tests, Playwright Chrome across 5 lenses + 13 routes at 1440x900 & 1024x768, 60K JSONL, and 74.8K `ARAG v1` |
+| **Full `pytest` End-to-End & Deep QA Suite (`59/59` PASS)** | **`569.98 s`** | Includes Retrieval v2 SLAs, `hunt`/`enrich`/XXE, OpenAI/Anthropic/Ollama tool calling, 16-tool MCP + 5 Resources, live ASMIE Q4_0, strict CSP Playwright Chrome across Dark & Light themes, 60K JSONL, and 74.8K `ARAG v1` (see [`docs/VERIFICATION.md`](VERIFICATION.md)) |
 
 ---
 
 ## 7. Reproducing Every Measurement
 
 ```bash
-# 1. Fast deterministic offline smoke suite across examples 01_-10_ (Rust, C99, Go, Node 25, Python SDK, CLI, MCP, scanner & ecosystem bridges, Docker/CI, trainset, embedders)
+# 1. Reproducible read-only Retrieval v2 & SQL performance benchmark harness (4/4 SLAs)
+BORESIGHT_OFFLINE=1 .venv/bin/python scripts/eval_retrieval.py --strict
+
+# 2. Fast deterministic offline smoke suite across examples 01_-10_ (64 files: Rust, C99, Go, Node 25, Python SDK, CLI hunt/enrich, MCP, scanner & ecosystem bridges, Docker/CI, trainset, embedders)
 bash examples/run_all_smoke.sh
 
-# 2. Direct ASMIE v0.4.0 ASPX prefix cache, constrained JSON/ENUM FSM, and ONNX embedder benchmarks
+# 3. Direct ASMIE v0.4.0 ASPX prefix cache, constrained JSON/ENUM FSM, and ONNX embedder benchmarks
 .venv/bin/python examples/09_bare_metal_asmie/01_direct_asmie_and_aspx_cache.py
 .venv/bin/python examples/09_bare_metal_asmie/02_constrained_json_and_enum.py
 .venv/bin/python examples/09_bare_metal_asmie/03_swap_onnx_embedders.py
 .venv/bin/python examples/08_trainset_and_lora/04_asmie_lora_hotswap_demo.py
 
-# 3. Cross-language ARAG v1 Int8 vector benchmarks (Rust, C99, Go, Node 25)
+# 4. Cross-language ARAG v1 Int8 vector benchmarks (Rust, C99, Go, Node 25)
 cargo run --release --offline --manifest-path examples/10_broad_compatibility/03_rust_arag_reader/Cargo.toml --target-dir /tmp/boresight-rust-arag
 make -C examples/07_portable_360_embed run && make -C examples/07_portable_360_embed clean
 go run examples/07_portable_360_embed/go_arag_reader.go
 node examples/07_portable_360_embed/node_sqlite_and_vectors.mjs
 
-# 4. Full independent verification & deep QA suite (schema, 0-leakage, pack, SDK, MCP, OpenAI/Ollama/Anthropic, Command Deck, live ASMIE, Playwright UI)
+# 5. Full independent verification & deep QA suite (schema, 0-leakage, pack, SDK, 16-tool MCP+Resources, OpenAI/Ollama/Anthropic tools, Command Deck, /enrich, live ASMIE, Playwright UI)
 .venv/bin/python -m pytest -v tests/
 ```

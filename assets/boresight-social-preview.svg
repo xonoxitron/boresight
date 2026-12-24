@@ -40,7 +40,7 @@
   <rect x="1004" y="50" width="204" height="38" rx="8" fill="#171612" stroke="#4D4839" stroke-width="1.2"/>
   <text x="1106" y="74" text-anchor="middle"
         font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
-        font-size="13.5" font-weight="600" letter-spacing="1.4" fill="#EFE6D0">v0.2.0 · MIT LICENSE</text>
+        font-size="13.5" font-weight="600" letter-spacing="1.4" fill="#EFE6D0">v0.3.0 · MIT LICENSE</text>
 
   <!-- CENTER STAGE: LEFT RETICLE + RIGHT HERO LOCKUP -->
 <g transform="translate(210.00, 274.00) scale(0.71000)">
@@ -67,7 +67,7 @@
 
   <text x="398" y="368"
         font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
-        font-size="13.8" font-weight="400" fill="#918A77">5-Lens Command Deck · Dual MCP · OpenAI / Ollama / Anthropic · Py/C99/Go/Rust/Node · 60K LoRA</text>
+        font-size="13.4" font-weight="400" fill="#918A77">16 MCP Tools + 5 Resources · OpenAI/Anthropic/Ollama Tools · Hunt &amp; Enrich · 1-Cmd Init</text>
 
   <!-- BOTTOM 4-METRIC INSTRUMENT TELEMETRY DOCK -->
   <rect x="72" y="446" width="1136" height="124" rx="12" fill="#171612" stroke="#322F25" stroke-width="1.2"/>
@@ -85,7 +85,7 @@
 
   <!-- Cell 3 -->
   <text x="666" y="500" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="30" font-weight="700" fill="#EFE6D0">74,840 Int8</text>
-  <text x="666" y="534" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="12.5" font-weight="500" fill="#918A77">384d Hybrid RAG · ARAG v1</text>
+  <text x="666" y="534" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="12.5" font-weight="500" fill="#918A77">100% ID Hit@1 · ARAG v1</text>
 
   <!-- Cell 4 -->
   <text x="950" y="500" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="30" font-weight="700" fill="#5EC98B">0 Cloud</text>

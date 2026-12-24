@@ -46,8 +46,10 @@ from pathlib import Path
 import shutil
 import sqlite3
 import struct
+import tarfile
 import tempfile
 import time
+import zipfile
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -787,18 +789,113 @@ def verify_pack(pack_dir: Path | str) -> Dict[str, Any]:
     return result
 
 
+MAX_IMPORT_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety cap on uncompressed pack extraction
+
+
+def _is_within_dir(base_dir: Path, target: Path) -> bool:
+    try:
+        target.resolve().relative_to(base_dir.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _validate_archive_member_name(name: str) -> Path:
+    if not name or "\x00" in name:
+        raise ValueError(f"Unsafe archive entry name: {name!r}")
+    norm = name.replace("\\", "/")
+    if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
+        raise ValueError(f"Absolute path forbidden in pack archive: {name!r}")
+    parts = [p for p in norm.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts):
+        raise ValueError(f"Path traversal ('..') forbidden in pack archive: {name!r}")
+    return Path(*parts) if parts else Path(".")
+
+
+def _extract_pack_archive(archive_path: Path, dest_dir: Path) -> Path:
+    """Safely extract a `.tar.gz`/`.tgz` or `.zip` Portable Pack with strict zip-slip/tar-slip guards."""
+    dest_resolved = dest_dir.resolve()
+    name_low = archive_path.name.lower()
+    total_extracted = 0
+
+    if name_low.endswith(".zip"):
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            for info in zf.infolist():
+                # Reject symlinks stored in zip unix external_attr (0o120000)
+                unix_mode = (info.external_attr >> 16) & 0o170000
+                if unix_mode == 0o120000:
+                    raise ValueError(f"Symlinks are forbidden in pack archive: {info.filename!r}")
+                rel = _validate_archive_member_name(info.filename)
+                if rel == Path("."):
+                    continue
+                target = (dest_resolved / rel).resolve()
+                if not _is_within_dir(dest_resolved, target):
+                    raise ValueError(f"Zip-slip target escapes extraction root: {info.filename!r}")
+                if info.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                total_extracted += int(info.file_size)
+                if total_extracted > MAX_IMPORT_ARCHIVE_BYTES:
+                    raise ValueError("Pack archive exceeds maximum uncompressed size limit.")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src_f, target.open("wb") as dst_f:
+                    shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
+    elif name_low.endswith((".tar.gz", ".tgz", ".tar")):
+        with tarfile.open(archive_path, "r:*") as tf:
+            for member in tf.getmembers():
+                if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                    raise ValueError(f"Links/special files are forbidden in pack archive: {member.name!r}")
+                rel = _validate_archive_member_name(member.name)
+                if rel == Path("."):
+                    continue
+                target = (dest_resolved / rel).resolve()
+                if not _is_within_dir(dest_resolved, target):
+                    raise ValueError(f"Tar-slip target escapes extraction root: {member.name!r}")
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                if not member.isfile():
+                    continue
+                total_extracted += int(member.size)
+                if total_extracted > MAX_IMPORT_ARCHIVE_BYTES:
+                    raise ValueError("Pack archive exceeds maximum uncompressed size limit.")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                extracted = tf.extractfile(member)
+                if extracted is None:
+                    continue
+                with extracted, target.open("wb") as dst_f:
+                    shutil.copyfileobj(extracted, dst_f, length=1024 * 1024)
+    else:
+        raise ValueError(f"Unsupported pack archive format: {archive_path.name}")
+
+    if (dest_resolved / "manifest.json").is_file():
+        return dest_resolved
+    subdirs = [p for p in dest_resolved.iterdir() if p.is_dir() and (p / "manifest.json").is_file()]
+    if len(subdirs) == 1:
+        return subdirs[0]
+    raise FileNotFoundError(f"Extracted archive {archive_path.name} does not contain a valid manifest.json")
+
+
 def import_pack(
     pack_dir: Path | str,
     target_db_path: Path | str,
     *,
     overwrite: bool = False,
 ) -> Dict[str, Any]:
-    """Verify a Portable Knowledge Pack and restore `boresight.db` atomically."""
-    ver = verify_pack(pack_dir)
+    """Verify a Portable Knowledge Pack directory or `.tar.gz`/`.tgz`/`.zip` archive and restore `boresight.db` atomically."""
+    src_path = Path(pack_dir).expanduser().resolve()
+    if src_path.is_file():
+        with tempfile.TemporaryDirectory(prefix="boresight_import_") as td:
+            extracted_dir = _extract_pack_archive(src_path, Path(td))
+            res = import_pack(extracted_dir, target_db_path, overwrite=overwrite)
+            res["source_archive"] = str(src_path)
+            return res
+
+    ver = verify_pack(src_path)
     if not ver["passed"]:
         raise RuntimeError(f"Refusing to import invalid pack: {ver['errors']}")
 
-    src_db = Path(pack_dir).resolve() / "boresight.db"
+    src_db = src_path / "boresight.db"
     dst_db = Path(target_db_path).resolve()
     if dst_db.exists() and not overwrite:
         raise FileExistsError(f"Target DB already exists (pass overwrite=True): {dst_db}")

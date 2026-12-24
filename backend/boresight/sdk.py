@@ -341,10 +341,11 @@ class BoresightKB:
         *,
         program: Optional[str] = None,
         vuln_class: Optional[str] = None,
+        q: Optional[str] = None,
         limit: int = 50,
         offset: int = 0,
     ) -> Dict[str, Any]:
-        return list_custom_docs(self.db, program=program, vuln_class=vuln_class, limit=limit, offset=offset)
+        return list_custom_docs(self.db, program=program, vuln_class=vuln_class, q=q, limit=limit, offset=offset)
 
     def delete_custom_doc(self, slug: str) -> bool:
         if self.db.readonly:
@@ -375,6 +376,44 @@ class BoresightKB:
             if v is not None
         }
         return self.tools.execute("boresight_search_custom_docs", args, caller="sdk", record_audit=False)["data"]
+
+    def hunt_target(
+        self,
+        target: str,
+        *,
+        focus: Optional[str] = None,
+        technologies: Optional[Sequence[str]] = None,
+        limit: int = 8,
+    ) -> Dict[str, Any]:
+        """Build a 1-shot offline Target Attack Dossier."""
+        args: Dict[str, Any] = {"target": target, "limit": limit}
+        if focus:
+            args["focus"] = focus
+        if technologies:
+            args["technologies"] = list(technologies)
+        return self.tools.execute("boresight_hunt_target", args, caller="sdk", record_audit=False)["data"]
+
+    def enrich_findings(
+        self,
+        content: str | bytes,
+        *,
+        fmt: str = "auto",
+        fail_on: str = "none",
+        epss_threshold_pct: float = 50.0,
+        limit: int = 3,
+    ) -> Dict[str, Any]:
+        """Parse and enrich Nuclei JSONL, Burp XML, SARIF 2.1.0, Nmap XML, or CycloneDX/SPDX SBOMs offline."""
+        from .core.workflows import MAX_ENRICH_BYTES, enrich_findings as _enrich
+
+        return _enrich(
+            self.tools,
+            content,
+            fmt=fmt,
+            max_bytes=MAX_ENRICH_BYTES,
+            limit=limit,
+            fail_on=fail_on,
+            epss_threshold_pct=epss_threshold_pct,
+        )
 
     def graph(self) -> Dict[str, Any]:
         return self.db.get_graph()

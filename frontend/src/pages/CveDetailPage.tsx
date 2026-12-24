@@ -2,7 +2,9 @@ import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import Sheet from "@/components/Sheet";
 import { Meter, Sev } from "@/components/Bars";
+import { SkeletonLines } from "@/components/Skeleton";
 import { getCveDetail } from "@/lib/api";
+import { copyText } from "@/lib/export";
 import type { CveDetail } from "@/lib/types";
 import p from "@/styles/plain.module.css";
 import r from "./ReportPage.module.css";
@@ -37,7 +39,7 @@ export default function CveDetailPage() {
   if (loading) {
     return (
       <Sheet here="cves" className={`${p.page} ${p.wide}`}>
-        <p style={{ color: "var(--dim)" }}>Loading {cveId}…</p>
+        <SkeletonLines lines={5} />
       </Sheet>
     );
   }
@@ -133,7 +135,7 @@ export default function CveDetailPage() {
         >
           Analyze {cve.id} in Workbench →
         </Link>
-        <Link to="/?view=cves">Open on CVE Risk Matrix</Link>
+        <Link to={`/?lens=cves&cve=${encodeURIComponent(cve.id)}`}>Open on CVE Risk Matrix</Link>
         <a
           href={`https://nvd.nist.gov/vuln/detail/${encodeURIComponent(cve.id)}`}
           target="_blank"
@@ -172,11 +174,12 @@ export default function CveDetailPage() {
             <button
               type="button"
               onClick={() => {
-                navigator.clipboard
-                  ?.writeText(nucleiCmd)
-                  .then(() => {
-                    setCopied(true);
-                    setTimeout(() => setCopied(false), 1600);
+                copyText(nucleiCmd)
+                  .then((ok) => {
+                    if (ok) {
+                      setCopied(true);
+                      setTimeout(() => setCopied(false), 1600);
+                    }
                   })
                   .catch(() => {});
               }}

@@ -11,6 +11,7 @@ import {
 } from "@/lib/api";
 import { num } from "@/lib/format";
 import { useSystemHealth } from "@/lib/SystemContext";
+import { useTheme } from "@/lib/ThemeContext";
 import type {
   ChainsResponse,
   CveMatrixResponse,
@@ -26,6 +27,7 @@ import FindModal from "@/components/FindModal";
 import type { FindPickTarget } from "@/components/FindModal";
 import AnalystDrawer from "@/components/AnalystDrawer";
 import type { AtlasContextSummary } from "@/components/AnalystDrawer";
+import ShortcutsModal from "@/components/ShortcutsModal";
 import SemanticMapLens from "@/components/deck/SemanticMapLens";
 import type { SemanticColorMode, ZoomHandle } from "@/components/deck/SemanticMapLens";
 import OpticalPolarLens from "@/components/deck/OpticalPolarLens";
@@ -51,12 +53,18 @@ function parseInitialUrl(): {
   classId: string | null;
   weakness: string | null;
   program: string | null;
+  reportId: number | null;
+  cveId: string | null;
 } {
   const q = new URLSearchParams(window.location.search);
-  const view = (q.get("view") || "").toLowerCase();
+  const view = (q.get("lens") || q.get("view") || "").toLowerCase();
   const classId = q.get("class")?.toUpperCase() || null;
   const weakness = q.get("weakness") || null;
   const program = q.get("program") || null;
+  const rawReport = q.get("report");
+  const parsedReport = rawReport ? Number.parseInt(rawReport, 10) : NaN;
+  const reportId = Number.isFinite(parsedReport) && parsedReport > 0 ? parsedReport : null;
+  const cveId = q.get("cve")?.trim().toUpperCase() || null;
 
   let lens: DeckLens = "semantic";
   if (view === "polar" || view === "classes") lens = "polar";
@@ -64,16 +72,22 @@ function parseInitialUrl(): {
   else if (view === "programs") lens = "programs";
   else if (view === "cves") lens = "cves";
   else if (view === "semantic") lens = "semantic";
+  else if (reportId) lens = "semantic";
+  else if (cveId) lens = "cves";
   else if (weakness) lens = "polar";
   else if (program) lens = "programs";
   else if (classId) lens = "polar";
 
-  return { lens, classId, weakness, program };
+  return { lens, classId, weakness, program, reportId, cveId };
 }
 
 function syncBrowserUrl(lens: DeckLens, selection: DeckSelection, polarFocusClass: string | null) {
   const q = new URLSearchParams();
-  if (lens !== "semantic") q.set("view", lens);
+  const hasSelection = Boolean(selection || (polarFocusClass && lens === "polar"));
+  if (lens !== "semantic" || hasSelection) {
+    q.set("lens", lens);
+  }
+  if (selection?.kind === "report") q.set("report", String(selection.id));
   if (selection?.kind === "class") q.set("class", selection.id);
   else if (polarFocusClass && lens === "polar") q.set("class", polarFocusClass);
   if (selection?.kind === "weakness") {
@@ -88,12 +102,23 @@ function syncBrowserUrl(lens: DeckLens, selection: DeckSelection, polarFocusClas
 
 export default function AtlasPage() {
   const { health } = useSystemHealth();
+  const { theme, toggleTheme } = useTheme();
   const init = useMemo(() => parseInitialUrl(), []);
 
   // Active lens & selection state
   const [lens, setLens] = useState<DeckLens>(init.lens);
-  const [selection, setSelection] = useState<DeckSelection>(null);
+  const [selection, setSelection] = useState<DeckSelection>(() => {
+    if (init.reportId) return { kind: "report", id: init.reportId };
+    if (init.cveId) return { kind: "cve", id: init.cveId };
+    if (init.weakness && init.classId) {
+      return { kind: "weakness", classId: init.classId, name: init.weakness };
+    }
+    if (init.classId) return { kind: "class", id: init.classId };
+    if (init.program && init.lens !== "semantic") return { kind: "program", name: init.program };
+    return null;
+  });
   const [finding, setFinding] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [customAnalystCtx, setCustomAnalystCtx] = useState<AtlasContextSummary | null>(null);
 
@@ -181,14 +206,31 @@ export default function AtlasPage() {
         setSemanticData(res);
         setSemanticError(null);
 
-        // Apply URL deep-link initial selection immediately when possible
-        if (init.weakness && init.classId) {
-          setSelection({ kind: "weakness", classId: init.classId, name: init.weakness });
-        } else if (init.classId) {
+        // Enrich URL deep-link selection with exact coordinates & cluster metadata once map loads
+        if (init.reportId) {
+          const pt = res.points.find((p) => p.kind === 0 && Number(p.id) === init.reportId);
+          setSelection((prev) =>
+            prev?.kind === "report" && prev.id === init.reportId
+              ? {
+                  kind: "report",
+                  id: init.reportId,
+                  title: pt?.title ?? prev.title,
+                  program: pt?.prog ?? prev.program,
+                  classId: pt?.clsId ?? prev.classId,
+                  x: pt?.x ?? prev.x,
+                  y: pt?.y ?? prev.y,
+                }
+              : prev,
+          );
+        } else if (init.classId && !init.weakness) {
           const cl = res.clusters.find((c) => c.id.toUpperCase() === init.classId);
-          setSelection({ kind: "class", id: init.classId, name: cl?.name });
-        } else if (init.program && init.lens !== "semantic") {
-          setSelection({ kind: "program", name: init.program });
+          if (cl) {
+            setSelection((prev) =>
+              prev?.kind === "class" && prev.id === init.classId
+                ? { kind: "class", id: init.classId, name: cl.name }
+                : prev,
+            );
+          }
         }
       })
       .catch((err) => {
@@ -301,6 +343,16 @@ export default function AtlasPage() {
         if (!live) return;
         setCveData(res);
         setCveError(null);
+        if (init.cveId) {
+          const match = res.points.find((p) => p.id.toUpperCase() === init.cveId);
+          if (match) {
+            setSelection((prev) =>
+              prev?.kind === "cve" && prev.id.toUpperCase() === init.cveId
+                ? { kind: "cve", id: match.id, point: match }
+                : prev,
+            );
+          }
+        }
       })
       .catch((err) => {
         if (!live) return;
@@ -348,13 +400,15 @@ export default function AtlasPage() {
     setZoomPct(100);
   }, []);
 
-  // Keyboard shortcuts: [1]-[5], F or /, A, +/-/0, Esc
+  // Keyboard shortcuts: [1]-[5], F or /, A, T, ?, +/-/0, Esc
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable;
       if (e.key === "Escape") {
-        if (finding) setFinding(false);
+        if (shortcutsOpen) setShortcutsOpen(false);
+        else if (finding) setFinding(false);
         else if (drawerOpen) setDrawerOpen(false);
         else if (selection) setSelection(null);
         else if (lens === "polar" && polarFocusClass) setPolarFocusClass(null);
@@ -373,11 +427,20 @@ export default function AtlasPage() {
       else if (e.key === "5") switchLens("cves");
       else if (e.key === "f" || e.key === "/") {
         e.preventDefault();
+        setShortcutsOpen(false);
         setFinding(true);
       } else if (e.key === "a" || e.key === "A") {
         e.preventDefault();
         setFinding(false);
+        setShortcutsOpen(false);
         setDrawerOpen((v) => !v);
+      } else if (e.key === "?") {
+        e.preventDefault();
+        setFinding(false);
+        setShortcutsOpen((v) => !v);
+      } else if (e.key === "t" || e.key === "T") {
+        e.preventDefault();
+        toggleTheme();
       } else if (e.key === "+" || e.key === "=") {
         zoomRef.current?.zoomIn();
       } else if (e.key === "-") {
@@ -388,7 +451,7 @@ export default function AtlasPage() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [finding, drawerOpen, selection, lens, polarFocusClass, semClassFilter, semProgramFilter, switchLens]);
+  }, [shortcutsOpen, finding, drawerOpen, selection, lens, polarFocusClass, semClassFilter, semProgramFilter, switchLens, toggleTheme]);
 
   // Handle jumps from Global FindModal
   const handleFindPick = useCallback((target: FindPickTarget) => {
@@ -455,6 +518,8 @@ export default function AtlasPage() {
     (semanticData?.clusters.reduce((acc, c) => acc + c.bounty, 0) ?? 0);
   const totalProgramsStat = graph.programs || programRows.length;
   const asmieVer = health?.asmie?.version || "v0.4.0";
+  const version = health?.version || "0.3.0";
+  const embedderOnly = Boolean(health && health.asmie && !health.asmie.available);
   const isaLabel = health?.asmie?.isa?.replace(/^x86_64-/, "").toUpperCase() || "AVX2-FMA";
   const hasZoom = lens === "semantic" || lens === "chains" || lens === "cves";
 
@@ -482,7 +547,7 @@ export default function AtlasPage() {
         >
           <BoresightMark size={22} />
           <span className={s.brandName}>BORESIGHT</span>
-          <span className={s.verPill}>v0.2.0</span>
+          <span className={s.verPill}>v{version}</span>
         </button>
 
         <nav className={s.lensNav} aria-label="Command Deck Lenses">
@@ -516,16 +581,48 @@ export default function AtlasPage() {
           >
             Analyst <kbd>A</kbd>
           </button>
-          <Link className={s.actBtn} to="/analyst">
+          <Link className={`${s.actBtn} ${s.desktopLink}`} to="/analyst">
             Workbench
           </Link>
           <Link className={s.actBtn} to="/triage">
             Triage
           </Link>
-          <Link to="/system" className={s.localBadge} title={`Bare-Metal ${isaLabel} · Zero Cloud`}>
-            <span className={s.localDot} />
-            <span className={s.localFull}>LOCAL · ASMIE {asmieVer}</span>
-            <span className={s.localShort}>LOCAL</span>
+          <Link className={s.actBtn} to="/enrich">
+            Enrich
+          </Link>
+          <button
+            type="button"
+            className={s.actBtn}
+            onClick={toggleTheme}
+            title={`Switch to ${theme === "dark" ? "Light Archival Vellum" : "Dark Obsidian"} theme (T)`}
+            aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
+          >
+            {theme === "dark" ? "Light" : "Dark"}
+          </button>
+          <button
+            type="button"
+            className={`${s.actBtn} ${s.actBtnCompact}`}
+            onClick={() => setShortcutsOpen(true)}
+            title="Keyboard Shortcuts (?)"
+            aria-label="Keyboard Shortcuts"
+          >
+            ?
+          </button>
+          <Link
+            to="/system"
+            className={s.localBadge}
+            data-embedder={embedderOnly ? "" : undefined}
+            title={
+              embedderOnly
+                ? "Embedder-Only Mode (LLM GGUF optional)"
+                : `Bare-Metal ${isaLabel} · Zero Cloud`
+            }
+          >
+            <span className={embedderOnly ? s.amberDot : s.localDot} />
+            <span className={s.localFull}>
+              {embedderOnly ? "Embedder-Only" : `LOCAL · ASMIE ${asmieVer}`}
+            </span>
+            <span className={s.localShort}>{embedderOnly ? "EMB" : "LOCAL"}</span>
           </Link>
         </div>
       </header>
@@ -1002,10 +1099,14 @@ export default function AtlasPage() {
             <strong>11</strong> Lateral Corpora
           </span>
           <span>·</span>
-          <span style={{ color: "var(--local)" }}>0 CLOUD · {isaLabel}</span>
+          <span style={{ color: embedderOnly ? "var(--amber)" : "var(--local)" }}>
+            {embedderOnly ? "Embedder-Only Mode (LLM GGUF optional)" : `0 CLOUD · ${isaLabel}`}
+          </span>
         </div>
 
         <nav className={s.footLinks} aria-label="Corpus routes">
+          <Link to="/analyst">Workbench</Link>
+          <Link to="/enrich">Enrich</Link>
           <Link to="/browse">Browse</Link>
           <Link to="/bypasses">Bypasses</Link>
           <Link to="/payloads">Payloads</Link>
@@ -1027,6 +1128,8 @@ export default function AtlasPage() {
           onClose={() => setFinding(false)}
         />
       )}
+
+      {shortcutsOpen && <ShortcutsModal onClose={() => setShortcutsOpen(false)} />}
     </div>
   );
 }

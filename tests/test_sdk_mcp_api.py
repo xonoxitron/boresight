@@ -163,7 +163,9 @@ def test_mcp_stdio_all_14_tools_aliases_and_prompts(snapshot_db_path: Path) -> N
     assert replies[1]["result"]["serverInfo"]["name"] == "boresight"
     assert replies[2]["result"] == {}
     tools = replies[3]["result"]["tools"]
-    assert len(tools) == 14
+    assert len(tools) == 16
+    tool_names_stdio = {t["name"] for t in tools}
+    assert {"boresight_hunt_target", "boresight_enrich_findings"} <= tool_names_stdio
     assert all(t["annotations"]["readOnlyHint"] is True for t in tools)
     assert {p["name"] for p in replies[4]["result"]["prompts"]} == {"hunt_program", "check_finding"}
     assert "Shopify" in replies[5]["result"]["messages"][0]["content"]["text"]
@@ -203,15 +205,24 @@ def test_mcp_http_guards_and_all_14_tools(api_client: TestClient) -> None:
     # Notification -> 202
     assert api_client.post("/api/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"}).status_code == 202
 
-    # Valid batch calling all 14 tools in two small batches
+    # Valid batch calling all 16 tools
     r_list = api_client.post("/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).json()
     tool_names = [t["name"] for t in r_list["result"]["tools"]]
-    assert len(tool_names) == 14
+    assert len(tool_names) == 16
 
     # Grab a valid report ID
     sr = api_client.post("/api/v1/search_reports", json={"query": "SSRF", "limit": 1}).json()
     rid = sr["reports"][0]["id"]
 
+    sample_nuclei = json.dumps({
+        "template-id": "CVE-2021-41773",
+        "info": {
+            "name": "Apache HTTP Server 2.4.49 Path Traversal",
+            "severity": "critical",
+            "classification": {"cve-id": ["CVE-2021-41773"], "cwe-id": ["CWE-22"]},
+        },
+        "host": "https://edge.example.internal",
+    })
     calls = [
         ("boresight_list_classes", {}),
         ("boresight_search_reports", {"query": "XSS", "limit": 2}),
@@ -227,6 +238,8 @@ def test_mcp_http_guards_and_all_14_tools(api_client: TestClient) -> None:
         ("boresight_semantic_search", {"query": "SSRF redirect bypass", "limit": 3}),
         ("boresight_similar_reports", {"report_id": rid, "limit": 3}),
         ("boresight_search_custom_docs", {"query": "oauth", "limit": 3}),
+        ("boresight_hunt_target", {"target": "Shopify", "focus": "SSRF", "limit": 3}),
+        ("boresight_enrich_findings", {"content": sample_nuclei, "format": "nuclei", "limit": 2}),
     ]
     for idx, (name, args) in enumerate(calls, 100):
         resp = api_client.post(
@@ -248,7 +261,7 @@ def test_rest_v1_openapi_atlas_and_docs_crud(api_client: TestClient) -> None:
     assert oa.status_code == 200
     spec = oa.json()
     assert spec["openapi"] == "3.1.0"
-    assert len(spec["paths"]) == 14
+    assert len(spec["paths"]) == 16
 
     # Tool aliases over REST
     for ep in ("/api/v1/list_classes", "/api/v1/boresight_list_classes", "/api/v1/hexbrain_list_classes"):

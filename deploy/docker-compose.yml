@@ -1,10 +1,12 @@
-# Boresight v0.2.0: Hardened Offline Docker Compose Stack
+# Boresight v0.3.0: Hardened Offline Docker Compose Stack
 #
 # Quickstart:
 #   docker compose -f deploy/docker-compose.yml up --build
 #
 # By default, binds strictly to host loopback 127.0.0.1:8787 with BORESIGHT_OFFLINE=1,
+# BORESIGHT_READONLY=1 (safe on UID-1000 host bind mounts without SQLite WAL write errors),
 # read-only container root filesystem, non-root UID 65532, and all Linux capabilities dropped.
+# Set BORESIGHT_READONLY=0 when mounting a 65532:65532-owned writable /data volume.
 
 services:
   boresight:
@@ -12,7 +14,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: runtime
-    image: boresight:0.1.0
+    image: boresight:0.3.0
     container_name: boresight
     restart: unless-stopped
     user: "65532:65532"
@@ -27,6 +29,7 @@ services:
       - "127.0.0.1:${BORESIGHT_PORT:-8787}:8787"
     environment:
       BORESIGHT_OFFLINE: "1"
+      BORESIGHT_READONLY: "${BORESIGHT_READONLY:-1}"
       BORESIGHT_HOST: "0.0.0.0"
       BORESIGHT_PORT: "8787"
       BORESIGHT_DB: "/data/boresight.db"

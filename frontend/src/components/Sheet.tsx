@@ -1,13 +1,21 @@
+import { useCallback, useEffect, useState } from "react";
 import type { ReactNode } from "react";
-import { Link } from "react-router-dom";
-import BoresightMark from "./BoresightMark";
+import { Link, useNavigate } from "react-router-dom";
+import { EMPTY_GRAPH, getGraph } from "@/lib/api";
 import { useSystemHealth } from "@/lib/SystemContext";
+import { useTheme } from "@/lib/ThemeContext";
+import type { Graph } from "@/lib/types";
+import BoresightMark from "./BoresightMark";
+import FindModal from "./FindModal";
+import type { FindPickTarget } from "./FindModal";
+import ShortcutsModal from "./ShortcutsModal";
 import s from "./Sheet.module.css";
 
 export type NavSection =
   | "atlas"
   | "analyst"
   | "triage"
+  | "enrich"
   | "browse"
   | "bypasses"
   | "payloads"
@@ -19,6 +27,7 @@ const NAV: [NavSection, string, string][] = [
   ["atlas", "/", "Atlas"],
   ["analyst", "/analyst", "Analyst"],
   ["triage", "/triage", "Triage"],
+  ["enrich", "/enrich", "Enrich"],
   ["browse", "/browse", "Browse"],
   ["bypasses", "/bypasses", "Bypasses"],
   ["payloads", "/payloads", "Payloads"],
@@ -34,6 +43,8 @@ const TICKS = Array.from({ length: 120 }, (_, i) => {
   return `M${(400 + x * r0).toFixed(1)} ${(400 + y * r0).toFixed(1)}L${(400 + x * 380).toFixed(1)} ${(400 + y * 380).toFixed(1)}`;
 }).join("");
 
+let cachedSheetGraph: Graph | null = null;
+
 export default function Sheet({
   here = "",
   className = "",
@@ -45,9 +56,87 @@ export default function Sheet({
   actions?: ReactNode;
   children: ReactNode;
 }) {
+  const navigate = useNavigate();
   const { health } = useSystemHealth();
+  const { theme, toggleTheme } = useTheme();
+  const [findOpen, setFindOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [graph, setGraph] = useState<Graph>(() => cachedSheetGraph ?? EMPTY_GRAPH);
+
   const isa = health?.asmie?.isa?.replace(/^x86_64-/, "").toUpperCase() || "AVX2-FMA";
   const asmieVer = health?.asmie?.version || "v0.4.0";
+  const version = health?.version || "0.3.0";
+  const embedderOnly = Boolean(health && health.asmie && !health.asmie.available);
+
+  const openFind = useCallback(() => {
+    setShortcutsOpen(false);
+    setFindOpen(true);
+    if (!cachedSheetGraph) {
+      getGraph()
+        .then((g) => {
+          cachedSheetGraph = g;
+          setGraph(g);
+        })
+        .catch(() => {});
+    }
+  }, []);
+
+  const handleFindPick = useCallback(
+    (target: FindPickTarget) => {
+      if (target.kind === "class") {
+        navigate(`/?lens=polar&class=${encodeURIComponent(target.id)}`);
+      } else if (target.kind === "weakness") {
+        navigate(
+          `/?lens=polar&class=${encodeURIComponent(target.classId)}&weakness=${encodeURIComponent(target.name)}`,
+        );
+      } else if (target.kind === "program") {
+        navigate(`/program/${encodeURIComponent(target.name)}`);
+      }
+    },
+    [navigate],
+  );
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inInput =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+
+      if (e.key === "Escape") {
+        if (shortcutsOpen) {
+          e.preventDefault();
+          setShortcutsOpen(false);
+          return;
+        }
+        if (findOpen) {
+          e.preventDefault();
+          setFindOpen(false);
+          return;
+        }
+        return;
+      }
+
+      if (inInput || e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.key === "/" || e.key === "f" || e.key === "F") {
+        e.preventDefault();
+        openFind();
+      } else if (e.key === "?") {
+        e.preventDefault();
+        setFindOpen(false);
+        setShortcutsOpen((v) => !v);
+      } else if (e.key === "t" || e.key === "T") {
+        e.preventDefault();
+        toggleTheme();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [findOpen, shortcutsOpen, openFind, toggleTheme]);
 
   return (
     <div className={s.sheet}>
@@ -81,14 +170,45 @@ export default function Sheet({
 
         <div className={s.right}>
           {actions && <span className={s.extra}>{actions}</span>}
+          <button
+            type="button"
+            className={s.iconBtn}
+            onClick={openFind}
+            title="Global Hybrid Search (F or /)"
+            aria-label="Open Search"
+          >
+            Find <kbd>/</kbd>
+          </button>
+          <button
+            type="button"
+            className={s.iconBtn}
+            onClick={toggleTheme}
+            title={`Switch to ${theme === "dark" ? "Light Archival Vellum" : "Dark Obsidian"} theme (T)`}
+            aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
+          >
+            {theme === "dark" ? "Light" : "Dark"}
+          </button>
+          <button
+            type="button"
+            className={s.kbdHelp}
+            onClick={() => setShortcutsOpen(true)}
+            title="Keyboard Shortcuts (?)"
+            aria-label="Keyboard Shortcuts"
+          >
+            ?
+          </button>
           <Link
             to="/system"
-            className={s.localPill}
+            className={embedderOnly ? s.embedderPill : s.localPill}
             aria-current={here === "system" ? "page" : undefined}
-            title="Bare-Metal ASMIE & Corpus Console"
+            title={
+              embedderOnly
+                ? "Embedder-Only Mode: hybrid vector + FTS5 search active; local LLM GGUF optional"
+                : "Bare-Metal ASMIE & Corpus Console"
+            }
           >
-            <span className={health ? s.localDot : s.offlineDot} />
-            {health ? `LOCAL · ${isa}` : "SYSTEM"}
+            <span className={health ? (embedderOnly ? s.offlineDot : s.localDot) : s.offlineDot} />
+            {embedderOnly ? "Embedder-Only" : health ? `LOCAL · ${isa}` : "SYSTEM"}
           </Link>
         </div>
       </header>
@@ -96,19 +216,32 @@ export default function Sheet({
       <main className={className}>{children}</main>
 
       <footer className={s.foot}>
-        <span>Boresight v0.2.0 · Every disclosed bug, zeroed to bare metal.</span>
-        <span className={s.attest}>
-          <span className={health ? s.localDot : s.offlineDot} />
-          LOCAL · ASMIE {asmieVer} · {isa} · 0 CLOUD
+        <span>Boresight v{version} · Every disclosed bug, zeroed to bare metal.</span>
+        <span className={embedderOnly ? s.embedderFoot : s.attest}>
+          <span className={health ? (embedderOnly ? s.offlineDot : s.localDot) : s.offlineDot} />
+          {embedderOnly
+            ? "Embedder-Only Mode (LLM GGUF optional) · 0 CLOUD"
+            : `LOCAL · ASMIE ${asmieVer} · ${isa} · 0 CLOUD`}
         </span>
         <nav aria-label="Secondary links">
           <Link to="/">Atlas</Link>
           <Link to="/analyst">Workbench</Link>
           <Link to="/triage">Triage</Link>
+          <Link to="/enrich">Enrich</Link>
           <Link to="/browse">Corpus</Link>
           <Link to="/system">System</Link>
         </nav>
       </footer>
+
+      {findOpen && (
+        <FindModal
+          graph={graph}
+          onPick={handleFindPick}
+          onClose={() => setFindOpen(false)}
+        />
+      )}
+
+      {shortcutsOpen && <ShortcutsModal onClose={() => setShortcutsOpen(false)} />}
     </div>
   );
 }

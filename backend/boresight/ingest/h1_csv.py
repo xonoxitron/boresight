@@ -20,8 +20,7 @@ from ._db import (
 )
 
 H1_CSV_URL = "https://raw.githubusercontent.com/reddelexc/hackerone-reports/master/data.csv"
-USER_AGENT = "boresight-ingest/0.1"
-LOCAL_CACHE_CSV = Path("/tmp/h1-data.csv")
+USER_AGENT = "boresight-ingest/0.3"
 BATCH_SIZE = 250
 
 
@@ -41,8 +40,6 @@ def _load_csv_text(source: str | Path | None) -> tuple[str, str]:
             return p.read_text(encoding="utf-8"), str(p)
         src_url = str(source)
     else:
-        if LOCAL_CACHE_CSV.exists() and LOCAL_CACHE_CSV.stat().st_size > 500_000:
-            return LOCAL_CACHE_CSV.read_text(encoding="utf-8"), str(LOCAL_CACHE_CSV)
         src_url = H1_CSV_URL
 
     with httpx.Client(timeout=30.0, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as client:

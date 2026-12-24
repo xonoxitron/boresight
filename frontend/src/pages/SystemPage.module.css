@@ -25,7 +25,7 @@
 .controls button[aria-pressed="true"] {
   border-color: var(--local);
   color: var(--local);
-  background: rgba(94, 201, 139, 0.1);
+  background: rgba(var(--local-rgb), 0.1);
 }
 
 .grid2 {

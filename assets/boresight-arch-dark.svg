@@ -35,7 +35,7 @@
     <line x1="270" y1="24" x2="270" y2="40" stroke="#4D4839" stroke-width="1"/>
     <text x="286" y="36.5"
           font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif"
-          font-size="13" font-weight="400" fill="#B8B09C">100% Local Offensive-Security Intelligence Stack · v0.2.0</text>
+          font-size="13" font-weight="400" fill="#B8B09C">100% Local Offensive-Security Intelligence Stack · v0.3.0</text>
 
     <circle cx="886" cy="32" r="3.5" fill="#5EC98B"/>
     <text x="1244" y="36.5" text-anchor="end"
@@ -100,7 +100,7 @@
 
       <rect x="468" y="194" width="248" height="74" rx="8" fill="#171612" stroke="#322F25" stroke-width="1"/>
       <text x="592" y="225" font-size="13.5" font-weight="600" fill="#EFE6D0">Hybrid Int8 Vector RAG</text>
-      <text x="592" y="247" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#B8B09C">74,840 × 384d · &lt;15 ms · RRF</text>
+      <text x="592" y="247" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" fill="#B8B09C">74,840 × 384d · Retrieval v2 RRF</text>
 
       <rect x="732" y="194" width="248" height="74" rx="8" fill="#171612" stroke="#322F25" stroke-width="1"/>
       <text x="856" y="225" font-size="13.5" font-weight="600" fill="#EFE6D0">5-Track ML Trainsets</text>
@@ -167,28 +167,28 @@
     <g font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" text-anchor="middle">
       <rect x="204" y="456" width="196" height="94" rx="8" fill="#171612" stroke="#322F25" stroke-width="1"/>
       <text x="302" y="488" font-size="13.5" font-weight="700" fill="#EFE6D0">Command Deck UI</text>
-      <text x="302" y="510" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" fill="#B8B09C">5-Lens Canvas + SVG</text>
-      <text x="302" y="528" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10" fill="#918A77">Map · Polar · CVE Risk</text>
+      <text x="302" y="510" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.0" fill="#B8B09C">5-Lens + /enrich + Light</text>
+      <text x="302" y="528" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" fill="#918A77">Map · Polar · CVE · Dossier</text>
 
       <rect x="415" y="456" width="196" height="94" rx="8" fill="#171612" stroke="#322F25" stroke-width="1"/>
       <text x="513" y="488" font-size="13.5" font-weight="700" fill="#EFE6D0">Dual MCP Servers</text>
       <text x="513" y="510" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.2" fill="#B8B09C">Stdio &amp; HTTP JSON-RPC</text>
-      <text x="513" y="528" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10" fill="#918A77">14 Tools · HMAC</text>
+      <text x="513" y="528" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10" fill="#918A77">16 Tools · 5 Resources</text>
 
       <rect x="626" y="456" width="196" height="94" rx="8" fill="#171612" stroke="#322F25" stroke-width="1"/>
       <text x="724" y="488" font-size="13.5" font-weight="700" fill="#EFE6D0">AI APIs &amp; REST v1</text>
       <text x="724" y="510" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.5" fill="#B8B09C">OpenAI · Ollama · Anthropic</text>
-      <text x="724" y="528" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10" fill="#918A77">/v1/messages · OpenAPI</text>
+      <text x="724" y="528" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.5" fill="#918A77">Tools · /hunt · /enrich</text>
 
       <rect x="837" y="456" width="196" height="94" rx="8" fill="#171612" stroke="#322F25" stroke-width="1"/>
       <text x="935" y="488" font-size="13.5" font-weight="700" fill="#EFE6D0">Zero-Server SDKs</text>
       <text x="935" y="510" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.5" fill="#B8B09C">Py · C99 · Go · Rust · Node</text>
-      <text x="935" y="528" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10" fill="#918A77">mmap ARAG v1 · 2.0 ms</text>
+      <text x="935" y="528" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10" fill="#918A77">mmap ARAG v1 · 2.04 ms</text>
 
       <rect x="1048" y="456" width="196" height="94" rx="8" fill="#201E18" stroke="#5EC98B" stroke-opacity="0.52" stroke-width="1"/>
       <text x="1146" y="488" font-size="13.5" font-weight="700" fill="#EFE6D0">CLI &amp; Air-Gap Pack</text>
-      <text x="1146" y="510" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#5EC98B">boresight ask · triage</text>
-      <text x="1146" y="528" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#918A77">pack export / verify</text>
+      <text x="1146" y="510" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.0" fill="#5EC98B">init · hunt · enrich · ask</text>
+      <text x="1146" y="528" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="9.8" fill="#918A77">pack export / verify / import</text>
     </g>
   </g>
 

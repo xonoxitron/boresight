@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { money, num, pct } from "@/lib/format";
+import { useTheme } from "@/lib/ThemeContext";
 import type { DeckSelection, Graph, GraphClass, GraphWeakness } from "@/lib/types";
 import { sevIndex } from "@/lib/taxonomy";
-import { classColor, compactMoney, sevColor } from "./palette";
+import { classColor, compactMoney, getOpticalCanvasColors, sevColor } from "./palette";
 import s from "./deck.module.css";
 
 export type PolarMetric = "reports" | "bounty";
@@ -132,6 +133,8 @@ export default function OpticalPolarLens({
   onFocusClass: (classId: string | null) => void;
   onSelect: (sel: DeckSelection) => void;
 }) {
+  const { theme } = useTheme();
+  const pal = useMemo(() => getOpticalCanvasColors(theme), [theme]);
   const wrapRef = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ w: 1000, h: 680 });
   const [hovered, setHovered] = useState<ArcSeg | null>(null);
@@ -192,7 +195,7 @@ export default function OpticalPolarLens({
       // Outer ring expands ALL weaknesses of focusedClass cleanly across 360 deg!
       const weaks = [...focusedClass.weaknesses].sort((a, b) => valOfWeak(b) - valOfWeak(a));
       const total = weaks.reduce((t, w) => t + valOfWeak(w), 0) || 1;
-      const baseCol = colorMode === "severity" ? sevColor(meanSevIndex(focusedClass)) : classColor(focusedClass.id);
+      const baseCol = colorMode === "severity" ? sevColor(meanSevIndex(focusedClass), theme) : classColor(focusedClass.id, theme);
 
       inner.push({
         key: `cls:${focusedClass.id}`,
@@ -223,7 +226,7 @@ export default function OpticalPolarLens({
           mid: (a0 + a1) * 0.5,
           spanDeg: ((a1 - a0) * 180) / Math.PI,
           value: v,
-          color: colorMode === "severity" ? sevColor(weaknessSevIndex(w)) : classColor(focusedClass.id),
+          color: colorMode === "severity" ? sevColor(weaknessSevIndex(w), theme) : classColor(focusedClass.id, theme),
           cls: focusedClass,
           weakness: w,
           label: w.name,
@@ -247,7 +250,7 @@ export default function OpticalPolarLens({
       const a1 = cursor + span;
       cursor = a1 + pad;
 
-      const col = colorMode === "severity" ? sevColor(meanSevIndex(c)) : classColor(c.id);
+      const col = colorMode === "severity" ? sevColor(meanSevIndex(c), theme) : classColor(c.id, theme);
       inner.push({
         key: `cls:${c.id}`,
         start: a0,
@@ -283,7 +286,7 @@ export default function OpticalPolarLens({
           mid: (wa0 + wa1) * 0.5,
           spanDeg: ((wa1 - wa0) * 180) / Math.PI,
           value: wv,
-          color: colorMode === "severity" ? sevColor(weaknessSevIndex(w)) : classColor(c.id),
+          color: colorMode === "severity" ? sevColor(weaknessSevIndex(w), theme) : classColor(c.id, theme),
           cls: c,
           weakness: w,
           label: w.name,
@@ -293,7 +296,7 @@ export default function OpticalPolarLens({
     }
 
     return { innerArcs: inner, outerArcs: outer, totalMetric: total };
-  }, [graph.classes, metric, colorMode, focusedClass]);
+  }, [graph.classes, metric, colorMode, focusedClass, theme]);
 
   // Collision-resolved radial callouts on prominent arcs (strictly clamped inside viewport, never overlapping 000/180 deg)
   const callouts = useMemo<CalloutItem[]>(() => {
@@ -431,7 +434,7 @@ export default function OpticalPolarLens({
         count: wk?.count ?? selection.count ?? 0,
         bounty: wk?.bounty ?? selection.bounty ?? 0,
         share: graph.total > 0 ? (wk?.count ?? 0) / graph.total : 0,
-        color: classColor(selection.classId),
+        color: classColor(selection.classId, theme),
       };
     }
     if (focusedClass) {
@@ -441,7 +444,7 @@ export default function OpticalPolarLens({
         count: focusedClass.count,
         bounty: focusedClass.bounty,
         share: graph.total > 0 ? focusedClass.count / graph.total : 0,
-        color: classColor(focusedClass.id),
+        color: classColor(focusedClass.id, theme),
       };
     }
     return {
@@ -450,9 +453,9 @@ export default function OpticalPolarLens({
       count: graph.total,
       bounty: graph.totalBounty,
       share: 1,
-      color: "#FF622E",
+      color: pal.signal,
     };
-  }, [hovered, selection, focusedClass, graph, totalMetric]);
+  }, [hovered, selection, focusedClass, graph, totalMetric, theme, pal.signal]);
 
   const titleLines = wrapLines(aperture.title, Math.max(14, Math.floor((rAperture * 1.48) / 7.5)), 3);
 
@@ -509,10 +512,10 @@ export default function OpticalPolarLens({
           <circle cx={cx} cy={cy} r={rOuter2 + 24} fill="url(#polarApertureGlow)" />
 
           {/* Outer Graduated 72-tick Azimuthal Bezel */}
-          <circle cx={cx} cy={cy} r={rBezel} fill="none" stroke="#322F25" strokeWidth="1" />
-          <circle cx={cx} cy={cy} r={rOuter2 + 3} fill="none" stroke="#25231C" strokeWidth="0.9" />
-          <path d={bezelTicks.minor} fill="none" stroke="#4D4839" strokeWidth="1" strokeOpacity="0.6" />
-          <path d={bezelTicks.major} fill="none" stroke="#918A77" strokeWidth="1.4" strokeOpacity="0.85" />
+          <circle cx={cx} cy={cy} r={rBezel} fill="none" stroke={pal.line} strokeWidth="1" />
+          <circle cx={cx} cy={cy} r={rOuter2 + 3} fill="none" stroke={pal.lineSubtle} strokeWidth="0.9" />
+          <path d={bezelTicks.minor} fill="none" stroke={pal.lineHi} strokeWidth="1" strokeOpacity="0.65" />
+          <path d={bezelTicks.major} fill="none" stroke={pal.dim} strokeWidth="1.4" strokeOpacity="0.88" />
 
           {/* Cardinal degree markers (000 / 090 / 180 / 270) */}
           <g
@@ -520,8 +523,8 @@ export default function OpticalPolarLens({
             fontSize="10"
             fontWeight="600"
             letterSpacing="1.2"
-            fill="#918A77"
-            fillOpacity="0.82"
+            fill={pal.dim}
+            fillOpacity="0.88"
             textAnchor="middle"
           >
             <text x={cx} y={cy - rBezel - 11}>
@@ -552,8 +555,8 @@ export default function OpticalPolarLens({
                   key={seg.key}
                   d={d}
                   fill={seg.color}
-                  fillOpacity={isSel || isHov ? 0.94 : dimmed ? 0.28 : 0.72}
-                  stroke={isSel ? "#FF622E" : isHov ? "#EFE6D0" : "#11110E"}
+                  fillOpacity={isSel || isHov ? 0.94 : dimmed ? 0.28 : theme === "light" ? 0.84 : 0.72}
+                  stroke={isSel ? pal.signal : isHov ? pal.ink : pal.bg}
                   strokeWidth={isSel ? 2 : isHov ? 1.5 : 1}
                   style={{ cursor: "pointer", transition: "fill-opacity 0.14s" }}
                   onMouseEnter={() => setHovered(seg)}
@@ -584,8 +587,8 @@ export default function OpticalPolarLens({
                   key={seg.key}
                   d={d}
                   fill={seg.color}
-                  fillOpacity={isSel || isHov ? 0.98 : isParentHov ? 0.8 : dimmed ? 0.2 : 0.56}
-                  stroke={isSel ? "#FF622E" : isHov ? "#EFE6D0" : "#11110E"}
+                  fillOpacity={isSel || isHov ? 0.98 : isParentHov ? 0.84 : dimmed ? 0.2 : theme === "light" ? 0.68 : 0.56}
+                  stroke={isSel ? pal.signal : isHov ? pal.ink : pal.bg}
                   strokeWidth={isSel ? 1.8 : isHov ? 1.4 : 0.8}
                   style={{ cursor: "pointer", transition: "fill-opacity 0.14s" }}
                   onMouseEnter={() => setHovered(seg)}
@@ -602,8 +605,8 @@ export default function OpticalPolarLens({
               cx={cx}
               cy={cy}
               r={rAperture}
-              fill="#14130F"
-              stroke="#322F25"
+              fill={pal.panel}
+              stroke={pal.line}
               strokeWidth="1.2"
             />
             <circle
@@ -619,7 +622,7 @@ export default function OpticalPolarLens({
             {/* Cardinal aperture crosshair ticks */}
             <path
               d={`M ${cx} ${cy - rAperture} V ${cy - rAperture + 10} M ${cx} ${cy + rAperture - 10} V ${cy + rAperture} M ${cx - rAperture} ${cy} H ${cx - rAperture + 10} M ${cx + rAperture - 10} ${cy} H ${cx + rAperture}`}
-              stroke="#918A77"
+              stroke={pal.dim}
               strokeWidth="1.2"
               strokeOpacity="0.7"
             />
@@ -643,7 +646,7 @@ export default function OpticalPolarLens({
               fontFamily="var(--font-sans)"
               fontSize={rAperture > 115 ? "14" : "12"}
               fontWeight="600"
-              fill="#EFE6D0"
+              fill={pal.ink}
             >
               {titleLines.map((ln, idx) => (
                 <text
@@ -664,7 +667,7 @@ export default function OpticalPolarLens({
               fontFamily="var(--font-mono)"
               fontSize={rAperture > 115 ? "24" : "19"}
               fontWeight="700"
-              fill="#EFE6D0"
+              fill={pal.ink}
             >
               {num(aperture.count)}
             </text>
@@ -676,7 +679,7 @@ export default function OpticalPolarLens({
               textAnchor="middle"
               fontFamily="var(--font-mono)"
               fontSize="10.5"
-              fill="#918A77"
+              fill={pal.dim}
             >
               {aperture.bounty > 0 ? `${money(aperture.bounty)} · ` : ""}
               {pct(aperture.share, 1)} share
@@ -697,8 +700,8 @@ export default function OpticalPolarLens({
                   width="128"
                   height="24"
                   rx="4"
-                  fill="#201E18"
-                  stroke="#FF622E"
+                  fill={pal.raise}
+                  stroke={pal.signal}
                   strokeWidth="1"
                 />
                 <text
@@ -708,7 +711,7 @@ export default function OpticalPolarLens({
                   fontFamily="var(--font-mono)"
                   fontSize="10"
                   fontWeight="600"
-                  fill="#FF622E"
+                  fill={pal.signal}
                 >
                   ← ALL 18 CLASSES
                 </text>
@@ -732,11 +735,11 @@ export default function OpticalPolarLens({
                   <polyline
                     points={`${c.anchorX.toFixed(1)},${c.anchorY.toFixed(1)} ${c.elbowX.toFixed(1)},${c.y.toFixed(1)} ${c.x.toFixed(1)},${c.y.toFixed(1)}`}
                     fill="none"
-                    stroke={c.active ? "#FF622E" : c.color}
-                    strokeOpacity={c.active ? 0.95 : 0.45}
-                    strokeWidth={c.active ? 1.4 : 0.9}
+                    stroke={c.active ? pal.signal : c.color}
+                    strokeOpacity={c.active ? 0.95 : 0.55}
+                    strokeWidth={c.active ? 1.4 : 0.95}
                   />
-                  <circle cx={c.x} cy={c.y} r={2.4} fill={c.active ? "#FF622E" : c.color} />
+                  <circle cx={c.x} cy={c.y} r={2.4} fill={c.active ? pal.signal : c.color} />
                   <text
                     x={textX}
                     y={c.y + 3.5}
@@ -744,10 +747,10 @@ export default function OpticalPolarLens({
                     fontFamily="var(--font-mono)"
                     fontSize="10.5"
                     fontWeight={c.active ? "600" : "500"}
-                    fill={c.active ? "#EFE6D0" : "#C8BFA8"}
+                    fill={c.active ? pal.ink : pal.inkSoft}
                   >
                     {c.label}{" "}
-                    <tspan fill={c.active ? "#FF622E" : "#918A77"}>{c.countText}</tspan>
+                    <tspan fill={c.active ? pal.signal : pal.dim}>{c.countText}</tspan>
                   </text>
                 </g>
               );

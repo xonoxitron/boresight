@@ -9,7 +9,25 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PYTHON="${BORESIGHT_PYTHON:-/usr/bin/python3.12}"
+
+if [[ -n "${BORESIGHT_PYTHON:-}" ]]; then
+  PYTHON="$BORESIGHT_PYTHON"
+elif [[ -x "$REPO_ROOT/.venv/bin/python" ]]; then
+  PYTHON="$REPO_ROOT/.venv/bin/python"
+elif command -v python3.12 >/dev/null 2>&1; then
+  PYTHON="$(command -v python3.12)"
+elif command -v python3 >/dev/null 2>&1; then
+  PYTHON="$(command -v python3)"
+else
+  echo "[boresight] ERROR: No Python 3 interpreter found. Run 'make setup' first." >&2
+  exit 1
+fi
+
+if [[ ! -x "$PYTHON" ]]; then
+  echo "[boresight] ERROR: Python interpreter is not executable: $PYTHON" >&2
+  exit 1
+fi
+
 CLI="$REPO_ROOT/scripts/boresight_ingest.py"
 
 MODE="${1:---full}"

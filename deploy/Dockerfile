@@ -1,11 +1,14 @@
-# Boresight v0.2.0: Multi-Stage Hardened Container Image
+# Boresight v0.3.0: Multi-Stage Hardened Container Image
 # 100% Local Offensive-Security Intelligence Engine powered by ASMIE v0.4.0
 #
 # Build:
-#   docker build -f deploy/Dockerfile -t boresight:0.2.0 .
+#   docker build -f deploy/Dockerfile -t boresight:0.3.0 .
 #
-# Run (mount local ./data containing boresight.db and provisioned models):
-#   docker run --rm -p 127.0.0.1:8787:8787 -v "$(pwd)/data:/data" boresight:0.2.0
+# Run (mount local ./data read-only with BORESIGHT_READONLY=1 to avoid UID-1000 WAL conflicts):
+#   docker run --rm -p 127.0.0.1:8787:8787 -e BORESIGHT_READONLY=1 -v "$(pwd)/data:/data:ro" boresight:0.3.0
+#
+# Writable run (when ./data is owned by UID:GID 65532:65532):
+#   docker run --rm -p 127.0.0.1:8787:8787 -e BORESIGHT_READONLY=0 -v "$(pwd)/data:/data" boresight:0.3.0
 
 # ============================================================================
 # Stage 1: Native ASMIE v0.4.0 Assembly & C99 Builder
@@ -56,7 +59,7 @@ FROM python:3.12-slim-bookworm AS runtime
 LABEL org.opencontainers.image.title="Boresight" \
       org.opencontainers.image.description="100% local offensive-security intelligence engine and radial vulnerability atlas powered by ASMIE v0.4.0" \
       org.opencontainers.image.source="https://github.com/xonoxitron/boresight" \
-      org.opencontainers.image.version="0.1.0" \
+      org.opencontainers.image.version="0.3.0" \
       org.opencontainers.image.licenses="MIT"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -69,12 +72,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     BORESIGHT_ASMIE_LIB=/usr/local/lib/libasmie.so \
     BORESIGHT_ASMIE_PY_DIR=/app/asmie/bindings/python \
     BORESIGHT_OFFLINE=1 \
+    BORESIGHT_READONLY=1 \
     BORESIGHT_HOST=0.0.0.0 \
     BORESIGHT_PORT=8787
 
 RUN groupadd --gid 65532 boresight \
     && useradd --uid 65532 --gid 65532 --home-dir /nonexistent --shell /usr/sbin/nologin boresight \
-    && mkdir -p /app/asmie/bindings/python /app/frontend/dist /data \
+    && mkdir -p /app/asmie/bindings/python /app/frontend/dist /app/scripts /data \
     && chown -R 65532:65532 /app /data
 
 WORKDIR /app
@@ -82,6 +86,7 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY backend ./backend
 COPY db ./db
+COPY scripts ./scripts
 COPY asmie/bindings/python/asmie.py /app/asmie/bindings/python/asmie.py
 COPY --from=asmie-builder /src/asmie/build/libasmie.so* /usr/local/lib/
 COPY --from=asmie-builder /src/asmie/build/asmie-cli /usr/local/bin/asmie-cli

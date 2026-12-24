@@ -1,10 +1,13 @@
 import { useEffect, useState } from "react";
+import { copyText } from "@/lib/export";
 import { num } from "@/lib/format";
+import { SkeletonLines } from "./Skeleton";
 import s from "@/pages/AtlasPage.module.css";
 
 export default function HostList({ program, suffix }: { program: string; suffix: string }) {
   const [typed, setTyped] = useState("");
   const [q, setQ] = useState("");
+  const [copied, setCopied] = useState(false);
   const [list, setList] = useState<{ key: string; total: number; rows: string[] } | null>(null);
   const key = `program=${encodeURIComponent(program)}&suffix=${encodeURIComponent(suffix)}&q=${encodeURIComponent(q)}`;
 
@@ -41,19 +44,42 @@ export default function HostList({ program, suffix }: { program: string; suffix:
   };
 
   const ready = list?.key === key;
+
+  const copyVisible = async () => {
+    if (!ready || !list.rows.length) return;
+    const ok = await copyText(list.rows.join("\n"));
+    if (ok) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    }
+  };
+
   return (
     <>
-      <input
-        className={s.filter}
-        value={typed}
-        onChange={(e) => setTyped(e.target.value)}
-        placeholder="Filter: api, staging, admin, graphql"
-        aria-label="Filter subdomains"
-        maxLength={80}
-        spellCheck={false}
-      />
+      <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap", marginBottom: "8px" }}>
+        <input
+          className={s.filter}
+          style={{ marginBottom: 0, flex: "1 1 220px" }}
+          value={typed}
+          onChange={(e) => setTyped(e.target.value)}
+          placeholder="Filter: api, staging, admin, graphql"
+          aria-label="Filter subdomains"
+          maxLength={80}
+          spellCheck={false}
+        />
+        {ready && list.rows.length > 0 && (
+          <button
+            type="button"
+            className={s.more}
+            style={{ marginTop: 0, whiteSpace: "nowrap" }}
+            onClick={copyVisible}
+          >
+            {copied ? `Copied ${num(list.rows.length)} hosts` : `Copy visible (${num(list.rows.length)})`}
+          </button>
+        )}
+      </div>
       {!ready ? (
-        <p className={s.note}>Loading…</p>
+        <SkeletonLines lines={4} compact />
       ) : (
         <>
           {q && <p className={s.note}>{num(list.total)} match</p>}

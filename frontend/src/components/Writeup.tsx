@@ -1,12 +1,17 @@
+import { isValidElement, useState } from "react";
+import type { ReactNode } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Link } from "react-router-dom";
+import { copyText } from "@/lib/export";
+import s from "./Writeup.module.css";
 
 /**
  * Safe third-party Markdown renderer:
  * - Raw HTML is strictly disabled (react-markdown default without rehype-raw).
  * - Remote <img> tags are neutralized into safe outbound links so viewing a report NEVER leaks a request to an external server.
  * - Optional linkifyCitations turns `#123456` and `CVE-YYYY-NNNN` in local analyst prose into internal Boresight links.
+ * - Every fenced <pre><code> block includes a 1-click Copy button.
  */
 function preprocess(text: string, linkifyCitations: boolean): string {
   // Fix "##Heading" authored without a space after hashes
@@ -26,6 +31,44 @@ function preprocess(text: string, linkifyCitations: boolean): string {
   return out;
 }
 
+function extractNodeText(node: ReactNode): string {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(extractNodeText).join("");
+  if (isValidElement<{ children?: ReactNode }>(node)) {
+    return extractNodeText(node.props.children);
+  }
+  return "";
+}
+
+function CopyablePre({ children }: { children?: ReactNode }) {
+  const [copied, setCopied] = useState(false);
+
+  const onCopy = async () => {
+    const raw = extractNodeText(children).replace(/\n$/, "");
+    if (!raw) return;
+    const ok = await copyText(raw);
+    if (ok) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    }
+  };
+
+  return (
+    <div className={s.preWrap}>
+      <button
+        type="button"
+        className={s.copyBtn}
+        data-copied={copied ? "" : undefined}
+        onClick={onCopy}
+        aria-label="Copy code block"
+      >
+        {copied ? "Copied" : "Copy"}
+      </button>
+      <pre>{children}</pre>
+    </div>
+  );
+}
+
 export default function Writeup({
   children,
   linkifyCitations = false,
@@ -37,6 +80,7 @@ export default function Writeup({
     <Markdown
       remarkPlugins={[remarkGfm]}
       components={{
+        pre: ({ children: kids }) => <CopyablePre>{kids}</CopyablePre>,
         img: ({ src, alt }) =>
           typeof src === "string" && /^https?:/i.test(src) ? (
             <a href={src} target="_blank" rel="noopener noreferrer nofollow">

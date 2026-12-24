@@ -80,6 +80,7 @@ CREATE INDEX IF NOT EXISTS reports_weakness      ON reports(weakness);
 CREATE INDEX IF NOT EXISTS reports_weakness_eff  ON reports(COALESCE(weakness, NULLIF(weakness_guess, '')));
 CREATE INDEX IF NOT EXISTS reports_disclosed     ON reports(disclosed_at);
 CREATE INDEX IF NOT EXISTS reports_votes         ON reports(votes DESC, id DESC);
+CREATE INDEX IF NOT EXISTS reports_bounty        ON reports(bounty DESC, votes DESC);
 CREATE INDEX IF NOT EXISTS reports_program       ON reports(COALESCE(program_name, program));
 CREATE INDEX IF NOT EXISTS reports_handle        ON reports(lower(program));
 CREATE INDEX IF NOT EXISTS reports_substate      ON reports(substate);
@@ -230,6 +231,7 @@ CREATE TABLE IF NOT EXISTS techniques (
 
 CREATE INDEX IF NOT EXISTS techniques_topic ON techniques(topic);
 CREATE INDEX IF NOT EXISTS techniques_class ON techniques(class_id);
+CREATE INDEX IF NOT EXISTS techniques_source_lower ON techniques(lower(source));
 
 CREATE VIRTUAL TABLE IF NOT EXISTS techniques_fts USING fts5(
   topic, path, text,
@@ -285,6 +287,8 @@ CREATE TABLE IF NOT EXISTS cves (
 
 CREATE INDEX IF NOT EXISTS cves_product  ON cves(product);
 CREATE INDEX IF NOT EXISTS cves_vendor   ON cves(vendor);
+CREATE INDEX IF NOT EXISTS cves_product_lower ON cves(lower(product));
+CREATE INDEX IF NOT EXISTS cves_vendor_lower  ON cves(lower(vendor));
 CREATE INDEX IF NOT EXISTS cves_kev_epss ON cves(kev DESC, epss DESC);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS cves_fts USING fts5(
@@ -592,6 +596,7 @@ CREATE TABLE IF NOT EXISTS tool_receipts (
 
 CREATE INDEX IF NOT EXISTS tool_receipts_session ON tool_receipts(session_id, id);
 CREATE INDEX IF NOT EXISTS tool_receipts_tool    ON tool_receipts(tool_name, created_at DESC);
+CREATE INDEX IF NOT EXISTS tool_receipts_caller  ON tool_receipts(caller, id DESC);
 
 -- Persistent local episodic memory across analyst sessions (100% offline)
 CREATE TABLE IF NOT EXISTS agent_memory (

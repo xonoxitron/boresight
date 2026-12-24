@@ -69,7 +69,11 @@ def live_server_url(snapshot_db_path: Path) -> Iterator[str]:
                     '<img src="https://evil.invalid/raw-html-pixel.png" onerror="window.__bs_xss_img=1" />\n\n'
                     "![tracker](https://evil.invalid/md-pixel.png)\n\n"
                     "[bad link](javascript:window.__bs_xss_js=1)\n\n"
-                    "[safe link](https://hackerone.com/reports/341876)\n"
+                    "[safe link](https://hackerone.com/reports/341876)\n\n"
+                    "```http\n"
+                    "GET /latest/meta-data/iam/security-credentials/ HTTP/1.1\n"
+                    "Host: 169.254.169.254\n"
+                    "```\n"
                 ),
             ),
         )
@@ -185,6 +189,13 @@ def test_playwright_all_routes_zero_external_requests_and_xss_neutralized(
         for route in routes:
             resp = page.goto(f"{live_server_url}{route}", wait_until="networkidle", timeout=30_000)
             assert resp is not None and resp.status == 200, f"Route {route} returned {resp.status if resp else None}"
+            if route == "/":
+                hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                csp = hdrs.get("content-security-policy", "")
+                assert "script-src 'self'" in csp and "'unsafe-eval'" not in csp, f"Weak CSP on /: {csp!r}"
+                assert hdrs.get("x-frame-options") == "DENY"
+                assert hdrs.get("x-content-type-options") == "nosniff"
+                assert hdrs.get("referrer-policy") == "no-referrer"
             page.wait_for_timeout(350)
             body_text = page.inner_text("body")
             assert len(body_text.strip()) > 20, f"Route {route} rendered empty body"
@@ -397,9 +408,15 @@ def test_playwright_v02_five_lenses_shortcuts_and_responsive_viewports(live_serv
         page.on("pageerror", lambda err: page_errors.append(str(err)))
 
         # ---- LENS 1: Semantic Map (default [1]) + Click H1 dot -> Optical Starburst + Rail ----
-        page.goto(f"{live_server_url}/", wait_until="networkidle", timeout=30_000)
+        root_resp = page.goto(f"{live_server_url}/", wait_until="networkidle", timeout=30_000)
+        assert root_resp is not None and root_resp.status == 200
+        root_hdrs = {k.lower(): v for k, v in root_resp.headers.items()}
+        assert "script-src 'self'" in root_hdrs.get("content-security-policy", "")
+        assert root_hdrs.get("x-frame-options") == "DENY"
+        assert root_hdrs.get("x-content-type-options") == "nosniff"
+        assert root_hdrs.get("referrer-policy") == "no-referrer"
         page.wait_for_selector("canvas[aria-label*='Semantic Vector Atlas']", timeout=15_000)
-        page.wait_for_function("() => document.body.innerText.includes('18,972')", timeout=15_000)
+        page.get_by_text("18,972").first.wait_for(state="visible", timeout=15_000)
         _check_no_overflow(page, "1440x900 lens1 semantic")
 
         # Turn off cluster beacons briefly so a clean H1 report dot is guaranteed clickable for Optical Starburst
@@ -444,14 +461,14 @@ def test_playwright_v02_five_lenses_shortcuts_and_responsive_viewports(live_serv
         page.keyboard.press("2")
         polar_svg = page.locator("svg[aria-label*='Optical Polar']")
         polar_svg.wait_for(state="visible", timeout=20_000)
-        page.wait_for_function("() => document.body.innerText.includes('18 Vulnerability Classes')", timeout=20_000)
+        page.get_by_text("18 Vulnerability Classes").first.wait_for(state="visible", timeout=20_000)
         _check_no_overflow(page, "1440x900 lens2 polar overview")
 
         # Click a class callout label (e.g., ACL) to trigger 360-degree drill-down + Intelligence Rail
         acl_callout = polar_svg.locator("text", has_text="ACL").first
         acl_callout.click()
         page.wait_for_selector("aside[aria-label='Live Intelligence Rail']", timeout=10_000)
-        page.wait_for_function("() => document.body.innerText.includes('ALL 18 CLASSES')", timeout=10_000)
+        page.get_by_text("ALL 18 CLASSES").first.wait_for(state="visible", timeout=10_000)
         page.wait_for_timeout(250)
         _check_no_overflow(page, "1440x900 lens2 polar focused")
 
@@ -543,7 +560,7 @@ def test_playwright_v02_five_lenses_shortcuts_and_responsive_viewports(live_serv
         page.keyboard.press("5")
         cve_canvas = page.locator("canvas[aria-label*='CVE Publication Year']")
         cve_canvas.wait_for(state="visible", timeout=15_000)
-        page.wait_for_function("() => document.body.innerText.includes('1,863')", timeout=15_000)
+        page.get_by_text("1,863").first.wait_for(state="visible", timeout=15_000)
         _check_no_overflow(page, "1440x900 lens5 cves")
 
         kev_btn = page.get_by_role("button", name="KEV Only")
@@ -616,6 +633,157 @@ def test_playwright_v02_five_lenses_shortcuts_and_responsive_viewports(live_serv
             page.keyboard.press(key)
             page.wait_for_timeout(300)
             _check_no_overflow(page, f"1024x768 lens{key} {name}")
+
+        browser.close()
+
+    assert external_requests == [], f"OFFLINE VIOLATION: {external_requests}"
+    assert console_errors == [], f"Console errors: {console_errors}"
+    assert page_errors == [], f"Page errors: {page_errors}"
+    assert failed_api == [], f"Failed API responses: {failed_api}"
+
+
+def test_playwright_v03_deep_linking_enrich_theme_shortcuts_copy_and_hunt(live_server_url: str) -> None:
+    """Verify all Boresight v0.3.0 UI features under strict offline CSP:
+    - Bidirectional Command Deck deep-linking (?lens=semantic&report=341876, ?lens=polar&class=SSRF, ?lens=cves&cve=CVE-2024-3400)
+    - /enrich interactive scanner enricher (sample loader, KPI cards, findings table, export buttons)
+    - Light/Dark optical theme toggle + localStorage persistence
+    - ? Keyboard Shortcuts modal & global F FindModal on /browse Sheet page
+    - Copy button on Writeup fenced code blocks
+    - /program/shopify Generate Target Hunt Dossier calling live POST /api/v1/hunt
+    - Strict offline CSP & security headers, 0 console errors, 0 page errors, 0 external requests, 0 failed API calls.
+    """
+    from playwright.sync_api import sync_playwright
+
+    # Verify strict security headers on both SPA root and JSON API health endpoint
+    for path in ("/", "/api/v1/system/health"):
+        r = httpx.get(f"{live_server_url}{path}", timeout=10.0)
+        assert r.status_code == 200
+        csp = r.headers.get("content-security-policy", "")
+        assert "default-src 'self'" in csp and "script-src 'self'" in csp and "'unsafe-eval'" not in csp
+        assert r.headers.get("x-frame-options") == "DENY"
+        assert r.headers.get("x-content-type-options") == "nosniff"
+        assert r.headers.get("referrer-policy") == "no-referrer"
+        assert "geolocation=()" in r.headers.get("permissions-policy", "")
+
+    external_requests: List[str] = []
+    console_errors: List[str] = []
+    page_errors: List[str] = []
+    failed_api: List[str] = []
+    seen_neighbors_341876: List[str] = []
+    seen_hunt_calls: List[int] = []
+    seen_enrich_calls: List[int] = []
+
+    with sync_playwright() as p:
+        chrome_bin = "/usr/bin/google-chrome" if Path("/usr/bin/google-chrome").exists() else None
+        browser = p.chromium.launch(headless=True, executable_path=chrome_bin)
+        context = browser.new_context(viewport={"width": 1440, "height": 900})
+        page = context.new_page()
+
+        page.on(
+            "request",
+            lambda req: (
+                external_requests.append(f"{req.method} {req.url}")
+                if not req.url.startswith((live_server_url, "data:", "blob:", "about:"))
+                else None
+            ),
+        )
+
+        def _on_resp(resp) -> None:
+            if resp.url.startswith(live_server_url) and "/api/" in resp.url:
+                if "/api/semantic-neighbors/341876" in resp.url and resp.status == 200:
+                    seen_neighbors_341876.append(resp.url)
+                if resp.url.endswith("/api/v1/hunt"):
+                    seen_hunt_calls.append(resp.status)
+                if "/api/v1/enrich" in resp.url:
+                    seen_enrich_calls.append(resp.status)
+                if resp.status >= 400:
+                    failed_api.append(f"{resp.status} {resp.url}")
+
+        page.on("response", _on_resp)
+        page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        # 1) Bidirectional Command Deck deep-linking
+        # 1a) /?lens=semantic&report=341876 -> restores #341876 starburst + Intelligence Rail on load
+        page.goto(f"{live_server_url}/?lens=semantic&report=341876", wait_until="networkidle", timeout=30_000)
+        page.wait_for_selector("canvas[aria-label*='Semantic Vector Atlas']", timeout=15_000)
+        rail = page.locator("aside[aria-label='Live Intelligence Rail']")
+        rail.wait_for(state="visible", timeout=15_000)
+        rail.get_by_text("341876").first.wait_for(state="visible", timeout=15_000)
+        assert len(seen_neighbors_341876) >= 1, "Deep-link /?lens=semantic&report=341876 did not fetch starburst neighbors!"
+
+        # 1b) /?lens=polar&class=SSRF -> restores Optical Polar focused on SSRF
+        page.goto(f"{live_server_url}/?lens=polar&class=SSRF", wait_until="networkidle", timeout=30_000)
+        page.locator("svg[aria-label*='Optical Polar']").wait_for(state="visible", timeout=20_000)
+        page.get_by_text("ALL 18 CLASSES").first.wait_for(state="visible", timeout=15_000)
+        rail.wait_for(state="visible", timeout=15_000)
+        assert "SSRF" in rail.inner_text().upper() or "SERVER-SIDE REQUEST FORGERY" in rail.inner_text().upper()
+
+        # 1c) /?lens=cves&cve=CVE-2024-3400 -> restores CVE Risk lens + Intelligence Rail for CVE-2024-3400
+        page.goto(f"{live_server_url}/?lens=cves&cve=CVE-2024-3400", wait_until="networkidle", timeout=30_000)
+        page.locator("canvas[aria-label*='CVE Publication Year']").wait_for(state="visible", timeout=15_000)
+        rail.wait_for(state="visible", timeout=15_000)
+        rail.get_by_text("CVE-2024-3400").first.wait_for(state="visible", timeout=15_000)
+
+        # 2) /enrich Interactive Scanner Enricher
+        page.goto(f"{live_server_url}/enrich", wait_until="networkidle", timeout=30_000)
+        page.get_by_role("button", name="Load Sample Multi-Scanner Payload").click()
+        page.get_by_text("P0 KEV").first.wait_for(state="visible", timeout=20_000)
+        page.get_by_text("CVE-2024-3400").first.wait_for(state="visible", timeout=15_000)
+        page.get_by_text("CVE-2021-41773").first.wait_for(state="visible", timeout=15_000)
+        assert any(code == 200 for code in seen_enrich_calls), f"/api/v1/enrich not called cleanly: {seen_enrich_calls}"
+        for label in ("P0 KEV", "P1 High", "P2 Med", "Nuclei Ready"):
+            assert page.get_by_text(label).first.is_visible(), f"KPI card '{label}' missing on /enrich"
+        for btn_name in ("Copy .md", "Download .md", "Download .json", "Download .sarif"):
+            assert page.get_by_role("button", name=btn_name).is_visible(), f"Export button '{btn_name}' missing on /enrich"
+
+        # 3) Light / Dark Optical Theme Toggle + Persistence across reload
+        assert page.evaluate("() => document.documentElement.dataset.theme") == "dark"
+        page.get_by_role("button", name="Switch to light theme").click()
+        page.wait_for_timeout(150)
+        assert page.evaluate("() => document.documentElement.dataset.theme") == "light"
+        assert page.evaluate("() => window.localStorage.getItem('boresight.opticalTheme')") == "light"
+        page.reload(wait_until="networkidle", timeout=30_000)
+        assert page.evaluate("() => document.documentElement.dataset.theme") == "light"
+        # Toggle back to dark cleanly
+        page.get_by_role("button", name="Switch to dark theme").click()
+        page.wait_for_timeout(150)
+        assert page.evaluate("() => document.documentElement.dataset.theme") == "dark"
+
+        # 4) `?` Keyboard Shortcuts Modal opens & closes cleanly
+        page.keyboard.press("?")
+        shortcuts_dlg = page.locator("div[role='dialog'][aria-label='Keyboard Shortcuts']")
+        shortcuts_dlg.wait_for(state="visible", timeout=10_000)
+        assert "COMMAND DECK LENSES" in shortcuts_dlg.inner_text().upper()
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(150)
+        assert shortcuts_dlg.count() == 0
+
+        # 5) Global `F` opens FindModal on /browse (Sheet page)
+        page.goto(f"{live_server_url}/browse", wait_until="networkidle", timeout=30_000)
+        page.wait_for_timeout(200)
+        page.keyboard.press("f")
+        find_input = page.locator("input[placeholder*='Search'], [role='dialog'] input").first
+        find_input.wait_for(state="visible", timeout=10_000)
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(150)
+
+        # 6) Copy button present on Writeup fenced code blocks
+        page.goto(f"{live_server_url}/report/9999991", wait_until="networkidle", timeout=30_000)
+        copy_btn = page.locator("button[aria-label='Copy code block']").first
+        copy_btn.wait_for(state="visible", timeout=10_000)
+        assert copy_btn.inner_text().strip().upper() == "COPY"
+
+        # 7) /program/shopify Hunt Dossier button calls live POST /api/v1/hunt
+        page.goto(f"{live_server_url}/program/shopify", wait_until="networkidle", timeout=30_000)
+        hunt_btn = page.get_by_role("button", name="Generate Target Hunt Dossier")
+        hunt_btn.wait_for(state="visible", timeout=15_000)
+        with page.expect_response(lambda r: r.url.endswith("/api/v1/hunt") and r.status == 200, timeout=30_000):
+            hunt_btn.click()
+        page.get_by_text("TARGET HUNT DOSSIER ·").first.wait_for(state="visible", timeout=20_000)
+        assert 200 in seen_hunt_calls, f"/api/v1/hunt did not return 200: {seen_hunt_calls}"
+        for btn_name in ("Copy .md", "Download .md", "Download .json"):
+            assert page.get_by_role("button", name=btn_name).first.is_visible()
 
         browser.close()
 

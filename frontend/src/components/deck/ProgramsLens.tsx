@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { money, num, pct } from "@/lib/format";
+import { useTheme } from "@/lib/ThemeContext";
+import type { OpticalTheme } from "@/lib/ThemeContext";
 import type { DeckSelection, ProgramMatrixRow } from "@/lib/types";
-import { SEV_COLORS, SEV_LABELS, classColor, compactMoney, hexToRgba } from "./palette";
+import { SEV_COLORS, SEV_LABELS, classColor, compactMoney, getOpticalCanvasColors, hexToRgba } from "./palette";
 import s from "./deck.module.css";
 
 export type ProgramMetric = "reports" | "bounty" | "subdomains";
@@ -85,19 +87,34 @@ function squarifyLayout(
   return tiles;
 }
 
-function tileSurface(row: ProgramMatrixRow, mode: ProgramColorMode): { bg: string; accent: string } {
+function tileSurface(
+  row: ProgramMatrixRow,
+  mode: ProgramColorMode,
+  theme: OpticalTheme,
+): { bg: string; accent: string } {
+  const pal = getOpticalCanvasColors(theme);
+  const tintAlpha = theme === "light" ? 0.22 : 0.28;
   if (mode === "class") {
-    const col = classColor(row.top_class);
+    const col = classColor(row.top_class, theme);
     return {
-      bg: `linear-gradient(155deg, ${hexToRgba(col, 0.28)} 0%, rgba(23, 22, 18, 0.94) 100%)`,
+      bg: `linear-gradient(155deg, ${hexToRgba(col, tintAlpha)} 0%, ${pal.tileBase} 100%)`,
       accent: col,
     };
   }
   if (mode === "valid_rate") {
     const vr = row.valid_rate;
-    const col = vr >= 0.85 ? "#5EC98B" : vr >= 0.65 ? "#7ED8A9" : vr >= 0.45 ? "#E6A83A" : "#FF622E";
+    const col =
+      vr >= 0.85
+        ? pal.local
+        : vr >= 0.65
+          ? theme === "light"
+            ? "#2A8A59"
+            : "#7ED8A9"
+          : vr >= 0.45
+            ? pal.amber
+            : pal.signal;
     return {
-      bg: `linear-gradient(155deg, ${hexToRgba(col, 0.25)} 0%, rgba(23, 22, 18, 0.95) 100%)`,
+      bg: `linear-gradient(155deg, ${hexToRgba(col, tintAlpha)} 0%, ${pal.tileBase} 100%)`,
       accent: col,
     };
   }
@@ -107,14 +124,14 @@ function tileSurface(row: ProgramMatrixRow, mode: ProgramColorMode): { bg: strin
   const weighted = total > 0 ? (sc[1] * 1 + sc[2] * 2 + sc[3] * 3 + sc[4] * 4) / total : 1.5;
   const col =
     weighted >= 2.65
-      ? "#FF3B30"
+      ? pal.kev
       : weighted >= 2.15
-        ? "#FF622E"
+        ? pal.signal
         : weighted >= 1.65
-          ? "#E6A83A"
-          : "#8A8270";
+          ? pal.amber
+          : pal.dim;
   return {
-    bg: `linear-gradient(155deg, ${hexToRgba(col, 0.28)} 0%, rgba(23, 22, 18, 0.95) 100%)`,
+    bg: `linear-gradient(155deg, ${hexToRgba(col, tintAlpha)} 0%, ${pal.tileBase} 100%)`,
     accent: col,
   };
 }
@@ -140,6 +157,7 @@ export default function ProgramsLens({
   onVisibleCount: (visible: number, total: number) => void;
   onSelect: (sel: DeckSelection) => void;
 }) {
+  const { theme } = useTheme();
   const innerRef = useRef<HTMLDivElement>(null);
   const [box, setBox] = useState({ w: 960, h: 600 });
   const [hovered, setHovered] = useState<{ row: ProgramMatrixRow; x: number; y: number } | null>(null);
@@ -209,7 +227,7 @@ export default function ProgramsLens({
           aria-label="Program Attack-Surface Squarified Treemap"
         >
           {tiles.map((t) => {
-            const surf = tileSurface(t.row, colorMode);
+            const surf = tileSurface(t.row, colorMode, theme);
             const isSel =
               selection?.kind === "program" &&
               selection.name.toLowerCase() === t.row.name.toLowerCase();

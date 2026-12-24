@@ -1,6 +1,6 @@
 # Boresight: Brand & Visual Identity Specification
 
-> **Status**: Canonical brand specification (`v0.2.0`, replaces placeholder `cyber-asmie`).
+> **Status**: Canonical brand specification (`v0.3.0`, replaces placeholder `cyber-asmie`).
 > **Product**: **Boresight**
 > **CLI / Package**: `boresight`
 > **Tagline**: *"Every disclosed bug, zeroed to bare metal."*
@@ -13,7 +13,7 @@
 |---|---|
 | **Product Name** | **Boresight** |
 | **Display Logotype** | `B O R E S I G H T` (uppercase, tracked `0.28em`–`0.32em`) |
-| **CLI Binary** | `boresight` (`boresight serve`, `boresight ingest`, `boresight ask`, `boresight triage`, `boresight mcp`, `boresight doctor`) |
+| **CLI Binary** | `boresight` (`boresight init`, `boresight models`, `boresight serve`, `boresight hunt`, `boresight enrich`, `boresight search`, `boresight ask`, `boresight triage`, `boresight mcp-stdio`, `boresight pack`, `boresight doctor`) |
 | **Python Package** | `boresight` (`backend/boresight/`) |
 | **Environment Variable Prefix** | `BORESIGHT_` (e.g., `BORESIGHT_DB`, `BORESIGHT_MODEL`, `BORESIGHT_OFFLINE`) |
 | **Canonical Database** | `data/boresight.db` (SQLite WAL + FTS5 + Int8/FP32 vectors + HMAC receipts) |
@@ -61,23 +61,23 @@ All candidate names were vetted via live web search across cybersecurity tooling
 
 Boresight honors the **warm dark-charcoal technical instrument** language pioneered by HexBrainAI (dark mineral slate, warm parchment ink, hot vermilion signals, rotating radial dial, corner registration marks, coordinate crosshair) while forging an unmistakable identity rooted in **optical calibration** and **verifiable bare-metal local compute**.
 
-### 3.1 Color Palette
+### 3.1 Color Palette (Dark Obsidian Primary & Light Archival Vellum `v0.3.0`)
 
-All colors are defined as CSS custom properties in `frontend/src/styles/tokens.css` (dark-first, zero light-mode washout).
+All colors are defined as CSS custom properties in `frontend/src/styles/tokens.css`, defaulting to **Dark Obsidian (`#11110E`)** with a full **`data-theme="light"` Archival Vellum (`#F6F4ED`)** optical theme toggleable via `[T]` or the header button (persisted in `localStorage` and mirrored across all 5 Canvas/SVG lenses via `deck/palette.ts`).
 
-| Token | Hex | RGB | Role |
+| Token | Dark Obsidian (`default`) | Light Archival Vellum (`data-theme="light"`) | Role |
 |---|---|---|---|
-| `--bg` | `#11110e` | `17, 17, 14` | Primary canvas: machined anodized dark charcoal |
-| `--panel` | `#171612` | `23, 22, 18` | Analyst workbench drawer, side inspector, code blocks |
-| `--raise` | `#201e18` | `32, 30, 24` | Elevated controls, segmented nav pills, input wells |
-| `--line` | `#322f25` | `50, 47, 37` | Hairline borders, bezel rings, tick marks, dividers |
-| `--line-hi` | `#4d4839` | `77, 72, 57` | Active ticks, focused borders, subtle radial arcs |
-| `--ink` | `#efe6d0` | `239, 230, 208` | Primary typography: warm phosphor parchment |
-| `--dim` | `#918a77` | `145, 138, 119` | Secondary labels, timestamps, muted metadata |
-| `--signal` | `#ff622e` | `255, 98, 46` | Primary accent: bore-calibration vermilion (active focus, bezier attack-chain pulses, Optical Starburst vectors, focus rings, selection) |
-| `--kev` | `#ff3b30` | `255, 59, 48` | Critical / Exploited-in-the-wild crimson (CISA KEV markers, critical severity pips, high duplicate-risk alert) |
-| `--amber` | `#e6a83a` | `230, 168, 58` | Medium/elevated warning (EPSS >= 10%, informative/N/A risk caution, medium severity) |
-| `--local` | `#5ec98b` | `94, 201, 139` | **Boresight signature state**: 100% local/offline lock, verified `HMAC-SHA256` tool receipts, active ASMIE SIMD backend badge |
+| `--bg` | `#11110e` | `#f6f4ed` | Primary canvas: machined anodized dark charcoal / archival vellum |
+| `--panel` | `#171612` | `#ffffff` | Analyst workbench drawer, side inspector, code blocks |
+| `--raise` | `#201e18` | `#ece8dc` | Elevated controls, segmented nav pills, input wells |
+| `--line` | `#322f25` | `#d8d3c5` | Hairline borders, bezel rings, tick marks, dividers |
+| `--line-hi` | `#4d4839` | `#b8b2a2` | Active ticks, focused borders, subtle radial arcs |
+| `--ink` | `#efe6d0` | `#151411` | Primary typography: warm phosphor parchment / deep charcoal ink |
+| `--dim` | `#918a77` | `#5c574b` | Secondary labels, timestamps, muted metadata |
+| `--signal` | `#ff622e` | `#d94616` | Primary accent: bore-calibration vermilion (active focus, bezier attack-chain pulses, Optical Starburst vectors, focus rings, selection) |
+| `--kev` | `#ff3b30` | `#c92a22` | Critical / Exploited-in-the-wild crimson (CISA KEV markers, critical severity pips, high duplicate-risk alert) |
+| `--amber` | `#e6a83a` | `#b87b14` | Medium/elevated warning (EPSS >= 10%, informative/N/A risk caution, medium severity) |
+| `--local` | `#5ec98b` | `#1b7a4a` | **Boresight signature state**: 100% local/offline lock, verified `HMAC-SHA256` tool receipts, active ASMIE SIMD backend badge |
 
 #### Severity & Risk Dot Scale (Canvas & UI)
 
@@ -123,11 +123,12 @@ A crisp 1px-stroke vector reticle (viewBox `0 0 32 32`, crisp at 20px–64px):
 3. **Live Coordinate & Bare-Metal Telemetry Strip**:
    - Bottom-left subtle mono readout: `x 0000 y 0000` cursor coordinates (on desktop atlas) alongside a live local-attestation pill: `● LOCAL · ASMIE v0.4.0 · AVX2-FMA · 0 CLOUD` (emerald `--local` indicator).
 4. **Cryptographic Receipt Chips**: Every local agent tool invocation and triage response displays a compact expandable receipt pill (`HMAC ✓ 8f3a…c912 · 14ms`) proving deterministic execution against the local SQLite corpus.
-5. **5-Lens Precision Optical Command Deck (`v0.2.0`)**:
-   - **Lens 1 (`Semantic Map`)**: High-DPI `<canvas>` 2D PCA projection of `18,972` vectors (`15,316` H1 + `1,793` lateral + `1,863` KEV) with smooth `tanh` normalization, collision-resolved cluster beacons, and live vermilion/emerald **Optical Starburst** neighbor inspection on click.
+5. **5-Lens Precision Optical Command Deck, `/enrich` & Deep UX (`v0.3.0`)**:
+   - **Lens 1 (`Semantic Map`)**: High-DPI `<canvas>` 2D PCA projection of `18,972` vectors (`15,316` H1 + `1,793` lateral + `1,863` KEV) with smooth `tanh` normalization, collision-resolved cluster beacons, live vermilion/emerald **Optical Starburst** neighbor inspection on click, and bidirectional URL deep-linking (`/?lens=semantic&report=341876`).
    - **Lens 2 (`Optical Polar`)**: Original 72-tick concentric optical reticle echoing `BoresightMark` with 18 class arcs, proportional outer weakness ring, and 360-degree drill-down focus.
    - **Lens 3 (`Attack Chains`)**, **Lens 4 (`Programs` Squarified Treemap)**, and **Lens 5 (`CVE Risk` Year × log-EPSS Matrix)**.
-   - Collapsible **360px Live Intelligence Rail** + slide-over **Local Analyst Drawer** (`440px` right dock) share the stage without breaking camera centering: clicking any node injects structured context (`class`, `program`, `report #id`, or `CVE-*`) with cross-linked **MITRE ATT&CK / OWASP CheatSheets / SigmaHQ** tabs directly into ASMIE.
+   - **Interactive Scanner Enricher (`/enrich`)**: Drag-and-drop / paste Nuclei, Burp, SARIF, Nmap, or SBOM payloads with P0-KEV..P3-INFO KPI strip, sortable findings table, Nuclei CLI + H1 precedents + ATT&CK/OWASP/SigmaHQ drawer, and 1-click `.md`/`.json`/`.sarif` export.
+   - Collapsible **360px Live Intelligence Rail** + slide-over **Local Analyst Drawer** (`440px` right dock) + machined **Keyboard Shortcuts** modal (`?`) + **Dark Obsidian / Light Archival Vellum** toggle (`T`).
 
 ### 3.5 Editorial Voice & Copywriting Rules
 

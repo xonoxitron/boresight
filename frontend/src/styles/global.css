@@ -66,6 +66,15 @@ select {
   font-variant-numeric: tabular-nums;
 }
 
+@keyframes boresightShimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
 /* Subtle machined scrollbars */
 * {
   scrollbar-width: thin;

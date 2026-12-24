@@ -9,12 +9,12 @@
 <br/><br/>
 
 [![CI](https://img.shields.io/github/actions/workflow/status/xonoxitron/boresight/ci.yml?branch=main&style=flat-square&label=CI&labelColor=171612&color=201E18)](https://github.com/xonoxitron/boresight/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/Version-v0.2.0-FF622E?style=flat-square&labelColor=171612)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v0.3.0-FF622E?style=flat-square&labelColor=171612)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-201E18?style=flat-square&labelColor=171612)](LICENSE)
 [![Engine](https://img.shields.io/badge/Engine-ASMIE%20v0.4.0-FF622E?style=flat-square&labelColor=171612)](https://github.com/xonoxitron/asmie)
 [![Corpus](https://img.shields.io/badge/Corpus-15%2C316%20H1%20%2B%2011%20Feeds-201E18?style=flat-square&labelColor=171612)](#corpus--lateral-feeds)
 [![Vectors](https://img.shields.io/badge/Vectors-74%2C840%20Int8%20(ARAG%20v1)-201E18?style=flat-square&labelColor=171612)](#360-embeddability)
-[![Trainset](https://img.shields.io/badge/Trainset-60%2C380%20Records-201E18?style=flat-square&labelColor=171612)](examples/08_trainset_and_lora/README.md)
+[![MCP](https://img.shields.io/badge/MCP-16%20Tools%20%2B%205%20Resources-201E18?style=flat-square&labelColor=171612)](#2-dual-mcp-servers-stdio--streamable-http--agent-skill)
 [![Runtime](https://img.shields.io/badge/Runtime-100%25%20Offline%20%C2%B7%200%20Cloud-5EC98B?style=flat-square&labelColor=171612)](SECURITY.md)
 
 <p>
@@ -24,10 +24,11 @@
 
 <p>
   <a href="#quickstart"><strong>Quickstart</strong></a> ·
+  <a href="#first-class-operator-workflows"><strong>Hunt &amp; Enrich</strong></a> ·
   <a href="#visual-tour"><strong>Visual Tour</strong></a> ·
   <a href="#architecture"><strong>Architecture</strong></a> ·
   <a href="#built-on-asmie-v040-deep-bare-metal-correlation"><strong>ASMIE Correlation</strong></a> ·
-  <a href="#corpus--lateral-feeds"><strong>Corpus &amp; Lateral Feeds</strong></a> ·
+  <a href="#corpus--lateral-feeds"><strong>Corpus &amp; Feeds</strong></a> ·
   <a href="#360-embeddability"><strong>360° Embeddability</strong></a> ·
   <a href="#empirical-benchmarks"><strong>Benchmarks</strong></a> ·
   <a href="#exhaustive-examples-matrix"><strong>Examples</strong></a> ·
@@ -46,28 +47,38 @@
 
 Security research copilots usually force a compromise: send sensitive target findings to cloud LLMs, or rely on static keyword lookup over fragmented feeds.
 
-**Boresight** collapses the full vulnerability intelligence stack into one **100% offline, single-file SQLite + bare-metal ASMIE v0.4.0 runtime** (`295 MiB` database, `0` outbound runtime requests, `0` remote fonts, `0` OAuth walls) that runs identically as a **5-Lens Optical Command Deck**, an IDE **Stdio/HTTP MCP** server, a drop-in **OpenAI `/v1/*` + Ollama `/api/*` + Anthropic `/v1/messages`** local AI endpoint, a zero-server Python SDK, and a `372 MiB` SHA-256-verified portable pack readable directly from **Rust (`2.04 ms`), C99 (`3.43 ms`), Go (`7.98 ms`), and Node.js (`14.47 ms`)**:
+**Boresight** collapses the full vulnerability intelligence stack into one **100% offline, single-file SQLite + bare-metal ASMIE v0.4.0 runtime** (`295 MiB` database, `0` outbound runtime requests, `0` remote fonts, `0` OAuth walls) that runs identically as a **5-Lens Optical Command Deck & Multi-Scanner Enricher** (Dark Obsidian + Light Archival Vellum), an IDE **16-Tool Stdio/HTTP MCP + 5 Resources** server, a drop-in **OpenAI `/v1/*` + Ollama `/api/*` + Anthropic `/v1/messages`** local AI endpoint with **native tool calling**, a zero-server Python SDK, and a `372 MiB` SHA-256-verified portable pack readable directly from **Rust (`2.04 ms`), C99 (`3.43 ms`), Go (`7.98 ms`), and Node.js (`14.47 ms`)**:
 
-| Layer | Static Lookup / Cloud Copilots | **Boresight (`v0.2.0`)** |
+| Layer | Static Lookup / Cloud Copilots | **Boresight (`v0.3.0`)** |
 | :--- | :--- | :--- |
-| **Local AI Reasoning & Protocols** | Cloud APIs or static SQL lookup only | Native [**ASMIE v0.4.0**](https://github.com/xonoxitron/asmie) (`Qwen2.5-Coder-3B-Instruct Q4_0`, `x86_64-avx2-fma`), **`89.8x` `ASPX` prefix restore**, **`1.32 us`** `.asml` LoRA hot-swap, RFC 8259 JSON & 18-class ENUM FSM, hash-chained **`HMAC-SHA256` tool receipts**, plus drop-in **OpenAI `/v1/*`, Ollama `/api/*`, and Anthropic `/v1/messages`** endpoints |
-| **Hybrid Retrieval & Semantic Map** | Keyword-only FTS5 or external vector SaaS | **Int8 Dense Vector + SQLite FTS5 BM25 + tunable RRF (`k=60`, `alpha`)** over **`74,840`** 384d vectors (100% coverage) via offline ONNX INT8 (`all-MiniLM-L6-v2` / `bge-small-en-v1.5`), **`3.87 ms`** FTS5 / **`15.7 ms`** warm 18,972-point semantic map / **`2.04 ms`** pure Rust `ARAG v1` (`7.51M vec/s`) |
+| **1-Command Onboarding & Ops** | Complex manual setup or cloud SaaS walls | **`boresight init --embedder-only`** (~22 MiB MiniLM INT8 instant start) or **`boresight init`** (SHA-256 verified full ASMIE LLM), safe `.tar.gz`/`.zip` pack import, `--readonly` serve, plus 1-command **`boresight hunt`**, **`boresight enrich`** (5 scanner/SBOM formats, `--fail-on kev` exit `2`), and **`boresight triage --draft`** |
+| **Local AI Reasoning & Tool Calling** | Cloud APIs or static SQL lookup only | Native [**ASMIE v0.4.0**](https://github.com/xonoxitron/asmie) (`Qwen2.5-Coder-3B-Instruct Q4_0`, `x86_64-avx2-fma`), **`89.8x` `ASPX` prefix restore**, **`1.32 us`** `.asml` LoRA hot-swap, RFC 8259 JSON & 18-class ENUM FSM, hash-chained **`HMAC-SHA256` receipts**, plus **OpenAI / Ollama / Anthropic native tool calling** (`tools`, `tool_calls`, `tool_use`, `/v1/messages/count_tokens`) & **16 MCP tools + 5 `boresight://*` Resources** |
+| **Retrieval v2 & SQL Performance** | Keyword-only FTS5 or noisy semantic SaaS | **Retrieval v2** (Exact-ID fast-path + 20 security acronyms + BLAS SGEMV + calibrated cross-scope RRF) over **`74,840`** 384d Int8 vectors: **`100%` Exact-ID Hit@1 (`9/9`, `6.0x` faster)**, **`0.8900` `scope='all'` MRR@10** (beating lexical `0.8850` & semantic `0.7237`), **`13.5x`** faster cold graph (`1.52 s` / `0.020 ms` warm), **`1,318x`** faster `data_version()` (`0.016 ms`), **`2.04 ms`** pure Rust `ARAG v1` (`7.51M vec/s`) |
 | **Corpus Fidelity** | Drops summary-only reports; single payload source | **100% of `15,316` HackerOne reports** (`12,589` HTTP 200 disclosures recovering **`2,676` summary-only write-ups**), `43,082` fence-aware passages, CVSS/CWE/duplicate-graph/`raw_json_gz`, `6,354` CVEs (`5,111` sparse Nuclei YAML, `1,863` CISA KEV, `6,351` FIRST EPSS), **plus `10,088` lateral entries across 11 infosec sources** |
-| **360° Portability & Scanners** | Coupled to cloud web stacks and external CDNs | **5 consumption surfaces** over one SQLite file + **`372 MiB` (`23/23` SHA-256)** Portable Knowledge Pack including 64B-aligned zero-copy **`ARAG v1`** (`vectors/asmie_rag_v1.bin`), plus offline **Burp XML / Nuclei JSONL / SARIF 2.1.0** & `xonoxitron` bridges |
-| **ML Trainsets & LoRA** | No fine-tuning or domain-adaptation pipeline | **`60,380`-record 5-track leakage-free trainset** (`sft_chat`, `tool_use_sft`, `embedding_triplets`, `cpt_corpus`, `dpo_pairs`, `0` cross-split leaks) with reproducible **PEFT -> ASMIE `.asml`** LoRA export |
+| **360° Portability, UX & LoRA** | Coupled to cloud web stacks and external CDNs | **5 consumption surfaces** over one SQLite file + **`372 MiB` (`23/23` SHA-256)** Portable Pack (`ARAG v1`), Dark Obsidian & **Light Archival Vellum (`#F6F4ED`)** optical themes, bidirectional URL deep-linking, interactive **`/enrich`** UI, and **`60,380`-record 5-track 0-leak ML trainset** -> PEFT -> **ASMIE `.asml`** LoRA |
 
 ---
 
 ## Visual Tour
 
-All views render from a 100% self-hosted Vite/React/TypeScript SPA (`frontend/dist/`) with local WOFF2 `Recursive` fonts, local program logos, strict Markdown XSS/remote-image neutralization, and **0 external browser requests** (verified across all 5 Command Deck lenses and 12 SPA routes at `1440×900` and `1024×768` via headless Chrome Playwright).
+All views render from a 100% self-hosted Vite/React/TypeScript SPA (`frontend/dist/`) under strict offline `Content-Security-Policy` (`script-src 'self'`), local WOFF2 `Recursive` fonts, local program logos, strict Markdown XSS/remote-image neutralization, **Dark Obsidian (`#11110E`) & Light Archival Vellum (`#F6F4ED`)** optical themes (`[T]`), bidirectional URL deep-linking, global shortcuts (`F`/`/`/`?`/`T`/`Esc`), and **0 external browser requests** (verified across all 5 Command Deck lenses and `/enrich` at `1440×900` and `1024×768` via headless Chrome Playwright).
 
 <div align="center">
   <img src="assets/boresight-atlas-dark.png" alt="Boresight 5-Lens Command Deck: Semantic Map with Optical Starburst and Intelligence Rail" width="100%">
-  <p><sub><strong>5-Lens Command Deck · Lens 1 Semantic Map (<code>/</code>)</strong> · High-DPI 2D PCA canvas plotting all 18,972 vectors (15,316 H1 reports + 1,793 lateral diamonds + 1,863 CISA KEV crimson rings) with live Optical Starburst neighbors and cross-linked MITRE ATT&amp;CK / OWASP / SigmaHQ Intelligence Rail.</sub></p>
+  <p><sub><strong>5-Lens Command Deck · Lens 1 Semantic Map (<code>/</code> · Dark Obsidian)</strong> · High-DPI 2D PCA canvas plotting all 18,972 vectors (15,316 H1 reports + 1,793 lateral diamonds + 1,863 CISA KEV crimson rings) with live Optical Starburst neighbors and cross-linked MITRE ATT&amp;CK / OWASP / SigmaHQ Intelligence Rail.</sub></p>
 </div>
 
 <table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="assets/boresight-enrich-dark.png" alt="Boresight Interactive Multi-Scanner and SBOM Enricher" width="100%"><br/>
+      <sub><strong>Interactive Multi-Scanner Enricher (<code>/enrich</code>)</strong> · Drag-and-drop Nuclei, Burp, SARIF, Nmap &amp; CycloneDX/SPDX SBOM prioritization with P0 KEV KPI strip, Nuclei CLI, H1 precedents, MITRE ATT&amp;CK/CAPEC, OWASP fixes, SigmaHQ rules, and 1-click <code>.md/.json/.sarif</code> export.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="assets/boresight-atlas-light.png" alt="Boresight Light Archival Vellum Optical Theme on Semantic Map with Deep-Linked Starburst" width="100%"><br/>
+      <sub><strong>Light Archival Vellum Optical Theme (<code>/?lens=semantic&amp;report=341876</code>)</strong> · Full <code>#F6F4ED</code> archival paper theme toggled via <code>[T]</code> across all 5 Canvas/SVG lenses with bidirectional URL deep-linking restoring report <code>#341876</code>'s Optical Starburst &amp; Intelligence Rail on load.</sub>
+    </td>
+  </tr>
   <tr>
     <td width="50%" align="center">
       <img src="assets/boresight-polar-dark.png" alt="Boresight Lens 2 Original Optical Polar Reticle" width="100%"><br/>
@@ -81,7 +92,7 @@ All views render from a 100% self-hosted Vite/React/TypeScript SPA (`frontend/di
   <tr>
     <td width="50%" align="center">
       <img src="assets/boresight-workbench-dark.png" alt="Boresight Local Intelligence Workbench" width="100%"><br/>
-      <sub><strong>Local Intelligence Workbench (<code>/analyst</code>)</strong> · Multi-turn ASMIE v0.4.0 ReAct agent with SSE token stream, collapsible tool calls, inline <code>#report_id</code> citations, and verified green <code>HMAC-SHA256</code> receipts.</sub>
+      <sub><strong>Local Intelligence Workbench (<code>/analyst</code>)</strong> · Multi-turn ASMIE v0.4.0 ReAct agent with SSE token stream, collapsible tool calls, inline <code>#report_id</code> citations, 1-click <code>Export .md/.json</code>, and verified green <code>HMAC-SHA256</code> receipts.</sub>
     </td>
     <td width="50%" align="center">
       <img src="assets/boresight-library-dark.png" alt="Boresight 11-Source Knowledge & Payloads Library" width="100%"><br/>
@@ -94,7 +105,7 @@ All views render from a 100% self-hosted Vite/React/TypeScript SPA (`frontend/di
 
 ## Quickstart
 
-Clone with the pinned [`xonoxitron/asmie`](https://github.com/xonoxitron/asmie) `v0.4.0` submodule, build the native assembly engine and offline SPA, and verify health:
+Start from a fresh clone in **3 commands**: choose the lightweight **~22 MiB embedder-only profile** for instant hybrid search, `/enrich`, `/hunt`, and Command Deck UX, or the **full ASMIE v0.4.0 local LLM profile** (`1.86 GiB` verified SHA-256 `Qwen2.5-Coder-3B Q4_0`):
 
 ```bash
 # 1. Clone Boresight with ASMIE v0.4.0 bare-metal submodule
@@ -104,47 +115,60 @@ cd boresight
 # 2. Build Python 3.12 virtualenv, ASMIE v0.4.0 libasmie.so (CMake Release + CTest), and offline SPA
 make setup && make asmie && make frontend
 
-# 3. Verify bare-metal health, ISA dispatch, SQLite/FTS5 integrity, and offline readiness
-make doctor
-# Fast check skipping full 1.86 GiB GGUF SHA-256 hash:
-.venv/bin/boresight doctor --fast
+# 3A. Instant ~22 MiB start (all-MiniLM-L6-v2 INT8 ONNX embedder only, no 1.86 GiB LLM download):
+.venv/bin/boresight init --embedder-only
+#     (Or attach a portable pack archive in the same step:
+#      .venv/bin/boresight init --embedder-only --from-pack boresight-pack.tar.gz)
+
+# 3B. Or pull the full verified SHA-256 local ASMIE v0.4.0 stack (Qwen2.5-Coder-3B Q4_0 + MiniLM INT8):
+.venv/bin/boresight init
+#     Inspect or verify model digests anytime without network I/O:
+.venv/bin/boresight models list && .venv/bin/boresight doctor --fast
 ```
 
-### Launch the 100% Local Atlas, Workbench, MCP & OpenAI Server
+### Launch the 100% Local Command Deck, Enricher, MCP & AI Server
 
 ```bash
-# Starts loopback 127.0.0.1:8787 with BORESIGHT_OFFLINE=1
+# Starts loopback 127.0.0.1:8787 with BORESIGHT_OFFLINE=1 & strict offline CSP
 make serve
+
+# Read-only mode (ideal for shared volumes, Docker bind mounts, or multi-worker setups)
+make serve READONLY=1
 
 # Optional: hot-swap a SHA-256-attested ASMIE v0.4.0 .asml LoRA adapter
 .venv/bin/boresight serve --host 127.0.0.1 --port 8787 \
   --lora data/models/lora/boresight-sec-r16.asml
 ```
 
-Open **`http://127.0.0.1:8787`** for the 5-Lens Command Deck (`/`: Semantic Map, Optical Polar, Attack Chains, Programs, CVE Risk), Local Intelligence Workbench (`/analyst`), Pre-Report Triage (`/triage`), Corpus & Private Notes (`/browse`), Defense Bypasses (`/bypasses`), 11-Source Library (`/payloads`), CVE Explorer (`/cves`), and Bare-Metal System Console (`/system`).
+Open **`http://127.0.0.1:8787`** for the 5-Lens Command Deck (`/`), **Interactive Scanner Enricher (`/enrich`)**, Local Intelligence Workbench (`/analyst`), Pre-Report Triage & Drafts (`/triage`), Corpus & Private Notes (`/browse`), Defense Bypasses (`/bypasses`), 11-Source Library (`/payloads`), CVE Explorer (`/cves`), and Bare-Metal System Console (`/system`). Press `?` for shortcuts, `F`/`/` to search anywhere, or `T` to toggle Dark Obsidian / Light Archival Vellum.
 
-### Everyday CLI Workflows (`table` / `json` / `jsonl` / `md`)
+---
+
+## First-Class Operator Workflows
+
+Boresight `v0.3.0` ships dedicated 1-command workflows across CLI, REST v1, Python SDK, MCP, and the web UI:
 
 ```bash
-# Hybrid dense Int8 + FTS5 BM25 search across reports, passages, 11 lateral feeds & CVEs
-.venv/bin/boresight search "SSRF AWS metadata 169.254 bypass" --mode hybrid --limit 8
-.venv/bin/boresight search "oauth redirect_uri parser" --scope sections --format jsonl
+# 1. Target Attack Dossier (history, payout quartiles, Chaos hosts, stack CVEs/KEV, playbooks, bypasses, ATT&CK/OWASP/SigmaHQ)
+.venv/bin/boresight hunt Shopify --focus "webhook SSRF" --tech "nginx 1.24" --out shopify-dossier.md
 
-# Source-scoped queries across any of the 11 lateral infosec feeds
-.venv/bin/boresight search "credential dumping lsass" --source MITRE-ATTACK --limit 5
-.venv/bin/boresight search "SSRF prevention allowlist" --source OWASP-CheatSheets --limit 5
-.venv/bin/boresight search "sudo python shell escape" --source GTFOBins --limit 5
+# 2. Multi-Scanner & SBOM Offline Enricher (Nuclei JSONL, Burp XML, SARIF 2.1.0, Nmap XML, CycloneDX/SPDX SBOM)
+#    Enriches P0-KEV..P3-INFO, H1 precedents, Nuclei CLI, OWASP fixes & SigmaHQ; exits 2 on CI policy breach!
+.venv/bin/boresight enrich nuclei-scan.jsonl --fail-on kev --md-out triage.md --sarif-out enriched.sarif
 
-# Ask the local ASMIE v0.4.0 security analyst (grounded with inline #report_id citations)
-.venv/bin/boresight ask "How have researchers bypassed Shopify SSRF or webhook filters?" --program Shopify
-
-# Pre-submission bug bounty triage via ASMIE RFC 8259 JSON constrained decoding
+# 3. Pre-Submission Triage + Submission-Ready Disclosure Draft (.md with OWASP CheatSheets fixes)
 .venv/bin/boresight triage \
   --title "SSRF in PDF export allows reading AWS IMDSv1 metadata" \
   --desc "Injecting an iframe targeting http://169.254.169.254/latest/meta-data/ renders IAM credentials in the exported PDF." \
-  --program Shopify --weakness SSRF --severity high
+  --program Shopify --weakness SSRF --severity high --draft --out draft.md
 
-# Index your own private Markdown pentest notes into custom_docs + Int8 vectors
+# 4. Retrieval v2 Exact-ID & Hybrid Search (100% Exact-ID Hit@1 across CVE/CWE/ATT&CK/CAPEC/WSTG/#id)
+.venv/bin/boresight search "CVE-2024-3400" --mode hybrid --format json
+.venv/bin/boresight search "SSRF AWS metadata 169.254 bypass" --mode hybrid --limit 8
+.venv/bin/boresight search "credential dumping lsass" --source MITRE-ATTACK --limit 5
+
+# 5. Grounded ASMIE Q&A & Private Engagement Notes
+.venv/bin/boresight ask "How have researchers bypassed Shopify SSRF or webhook filters?" --program Shopify
 .venv/bin/boresight add-doc ./notes/oauth-state-fixation.md --program acme --class AUTH --severity high --tags oauth,login
 ```
 
@@ -162,10 +186,11 @@ Open **`http://127.0.0.1:8787`** for the 5-Lens Command Deck (`/`: Semantic Map,
 
 ### Security & Offline Invariants
 
-- **Strict Runtime Offline Boundary (`BORESIGHT_OFFLINE=1` default)**: Zero outbound network sockets from `boresight serve`, `boresight mcp-stdio`, `BoresightKB`, or the web UI. External corpus refreshes happen exclusively inside explicit CLI sync commands (`scripts/boresight_ingest.py`, `make sync`).
-- **Prompt-Injection & XSS Hardening**: Third-party write-ups are sanitized of raw ChatML control tokens (`<|im_start|>`, `<|im_end|>`, `<|endoftext|>`) and enclosed inside `<untrusted_report_content>` XML delimiters before entering ASMIE. The SPA renders Markdown with raw HTML disabled, `javascript:` URIs stripped, and remote `<img>` tracking pixels rewritten into safe `rel="noopener noreferrer nofollow"` links.
+- **Strict Runtime Offline Boundary (`BORESIGHT_OFFLINE=1` default)**: Zero outbound network sockets from `boresight serve [--readonly]`, `boresight mcp-stdio`, `BoresightKB`, or the web UI. External corpus refreshes and verified model pulls happen exclusively inside explicit CLI commands (`boresight models pull`, `boresight init`, `scripts/boresight_ingest.py`, `make sync`).
+- **Strict Offline CSP, XXE & Archive Guards**: Pure ASGI `_SecurityHeadersMiddleware` emits `Content-Security-Policy` (`default-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Permissions-Policy`. `/api/v1/enrich` rejects XML `<!DOCTYPE`/`<!ENTITY` XXE (`400`) and bodies `> 10 MiB` (`413`); `pack import` blocks zip-slip, tar-slip, and symlink escapes; SSE disconnect propagation cancels abandoned ASMIE generations cleanly.
+- **Prompt-Injection & XSS Hardening**: Third-party write-ups are sanitized of raw ChatML control tokens (`<|im_start|>`, `<|im_end|>`, `<|endoftext|>`) and enclosed inside `<untrusted_report_content>` XML delimiters before entering ASMIE across all 7 LLM routes. The SPA renders Markdown with raw HTML disabled, `javascript:` URIs stripped, and remote `<img>` tracking pixels rewritten into safe `rel="noopener noreferrer nofollow"` links.
 - **Hardened Loopback & MCP Guards**: Server binds `127.0.0.1:8787` by default (optional `BORESIGHT_API_TOKEN` accepts both `Authorization: Bearer` and `x-api-key`). `POST /api/mcp` enforces `Origin` validation (`403`), `64 KiB` body cap (`413`), max `10` JSON-RPC batch items (`400`), and `POST`-only dispatch (`405`).
-- **Tamper-Evident `HMAC-SHA256` Receipts**: Every agent, MCP, triage, and tool invocation emits a hash-chained `HMAC-SHA256` receipt (`chain_valid=true`, flipping on 1-byte mutation) signed with a local `0600` key (`data/.receipt_key`).
+- **Tamper-Evident `HMAC-SHA256` Receipts**: Every agent, MCP, hunt, enrich, triage, and tool invocation emits a hash-chained `HMAC-SHA256` receipt (`chain_valid=true`, flipping on 1-byte mutation) signed with a local `0600` key (`data/.receipt_key`).
 
 Full specification: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`db/schema.sql`](db/schema.sql) · [`SECURITY.md`](SECURITY.md).
 
@@ -237,6 +262,8 @@ Embed the exact same SQLite + Int8 vector knowledge base across **5 consumption 
 from boresight.sdk import BoresightKB
 
 with BoresightKB("data/boresight.db", readonly=True) as kb:
+    dossier = kb.hunt_target("Shopify", focus="SSRF", technologies=["nginx 1.24"])
+    enriched = kb.enrich_findings(open("nuclei.jsonl").read(), fmt="nuclei", fail_on="kev")
     hits = kb.hybrid_search(
         "bypass SSRF IPv4 allowlist via 302 redirect or DNS rebinding",
         scope="all", mode="hybrid", rrf_k=60, alpha=0.55, limit=8,
@@ -244,12 +271,11 @@ with BoresightKB("data/boresight.db", readonly=True) as kb:
     owasp = kb.hybrid_search("SSRF prevention allowlist", scope="techniques", source="OWASP-CheatSheets", limit=5)
     attack = kb.find_payloads(need="kerberoasting", source="MITRE-ATTACK", limit=5)
     neighbors = kb.similar_reports(341876, limit=5)
-    plan = kb.plan_tests("webhook URL configuration", program="GitLab")
     bypasses = kb.find_bypasses(protection="ssrf", blocked_by="localhost allowlist")
     cves = kb.find_cves(["apache 2.4.49", "grafana 8.3.0"])
 ```
 
-### 2. Dual MCP Servers (Stdio + Streamable HTTP) & Agent Skill
+### 2. Dual MCP Servers (16 Tools + 5 `boresight://*` Resources) & Agent Skill
 
 Install Boresight directly into Claude Code, Codex, Cursor, Antigravity, Windsurf, or Hermes as an Agent Skill:
 
@@ -274,31 +300,31 @@ Or generate validated Stdio/HTTP MCP configs for all 6 IDEs in one command (`mak
 }
 ```
 
-Both Stdio (`boresight mcp-stdio`) and Streamable HTTP (`POST http://127.0.0.1:8787/api/mcp`) expose all **14 read-only `boresight_*` tools** (plus `hexbrain_*` aliases), 2 built-in workflow prompts (`hunt_program`, `check_finding`), and tamper-evident `HMAC-SHA256` receipts.
+Both Stdio (`boresight mcp-stdio`) and Streamable HTTP (`POST http://127.0.0.1:8787/api/mcp`) expose all **16 read-only `boresight_*` tools** (incl. `boresight_hunt_target` and `boresight_enrich_findings`, plus `hexbrain_*` aliases), **5 MCP Resources** (`boresight://stats`, `boresight://classes`, `boresight://report/{id}`, `boresight://cve/{id}`, `boresight://program/{name}` via `resources/list`, `resources/templates/list`, `resources/read`), 2 built-in prompts (`hunt_program`, `check_finding`), and tamper-evident `HMAC-SHA256` receipts.
 
-### 3. Drop-In AI Protocol APIs (OpenAI `/v1/*`, Ollama `/api/*`, Anthropic `/v1/messages`) & REST v1
+### 3. Drop-In AI Protocol APIs (OpenAI, Ollama & Anthropic with Native Tool Calling) & REST v1
 
-Point any OpenAI SDK, Ollama client (Open WebUI, Continue.dev, Aider, Obsidian Copilot, LangChain `ChatOllama`, LlamaIndex), or Anthropic SDK directly at loopback `http://127.0.0.1:8787`:
+Point any OpenAI SDK, Ollama client (Open WebUI, Continue.dev, Aider, Obsidian Copilot, LangChain `ChatOllama`, LlamaIndex), or Anthropic SDK directly at loopback `http://127.0.0.1:8787`, including native **function/tool calling** (`tools`/`tool_choice`/`tool_calls`/`tool_use`), `stop` / `stop_sequences`, and Anthropic `POST /v1/messages/count_tokens`:
 
 ```bash
-# 1. OpenAI-compatible chat & 384d embeddings
+# 1. OpenAI-compatible chat, native tool calling & 384d embeddings
 export OPENAI_BASE_URL="http://127.0.0.1:8787/v1"
 export OPENAI_API_KEY="local-offline"
 curl -s http://127.0.0.1:8787/v1/chat/completions -H "Content-Type: application/json" \
   -d '{"model":"boresight-analyst","messages":[{"role":"user","content":"Top SSRF bypass vectors backed by H1 reports."}],"stream":false}'
 
-# 2. Ollama-compatible catalog, embeddings & RAG chat (/api/tags, /api/show, /api/embed, /api/generate, /api/chat)
+# 2. Ollama-compatible catalog, tool calling, embeddings & RAG chat (/api/tags, /api/show, /api/embed, /api/chat)
 export OLLAMA_BASE_URL="http://127.0.0.1:8787"
 curl -s http://127.0.0.1:8787/api/tags | jq '.models[].name'
 curl -s http://127.0.0.1:8787/api/embed -H "Content-Type: application/json" \
   -d '{"model":"all-minilm-l6-v2:int8","input":"OAuth redirect_uri parser differential"}'
 
-# 3. Anthropic Messages API (/v1/messages, blocking JSON + 6-event SSE)
+# 3. Anthropic Messages API (/v1/messages w/ tool_use + 6-event SSE + /v1/messages/count_tokens)
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8787"
 export ANTHROPIC_API_KEY="local-offline"
-curl -s http://127.0.0.1:8787/v1/messages \
+curl -s http://127.0.0.1:8787/v1/messages/count_tokens \
   -H "Content-Type: application/json" -H "x-api-key: local" -H "anthropic-version: 2023-06-01" \
-  -d '{"model":"boresight-analyst","max_tokens":128,"messages":[{"role":"user","content":"How can a webhook fetcher prevent SSRF to cloud metadata?"}]}'
+  -d '{"model":"boresight-analyst","messages":[{"role":"user","content":"How can a webhook fetcher prevent SSRF to cloud metadata?"}]}'
 ```
 
 ### 4. Composable CLI (`boresight`)
@@ -312,7 +338,7 @@ curl -s http://127.0.0.1:8787/v1/messages \
 ### 5. Portable Knowledge Pack (`372 MiB`) & Zero-Copy Rust / C99 / Go / Node `ARAG v1`
 
 ```bash
-# Export, cryptographically verify (23/23 SHA-256 + SQLite + 6x FTS5 + ARAG v1), and import air-gapped
+# Export, cryptographically verify (23/23 SHA-256 + SQLite + 6x FTS5 + ARAG v1), and import air-gapped (dir, .tar.gz, or .zip)
 .venv/bin/boresight pack export data/portable
 .venv/bin/boresight pack verify data/portable/latest
 .venv/bin/boresight pack import data/portable/latest /airgap/boresight.db --overwrite
@@ -328,7 +354,19 @@ node examples/07_portable_360_embed/node_sqlite_and_vectors.mjs
 
 ## Empirical Benchmarks
 
-Measured 100% locally on an **Intel Core i7-8850H** (6C/12T Coffee Lake, `x86_64-avx2-fma`, 62 GiB RAM, Ubuntu 24.04.5 LTS, `BORESIGHT_OFFLINE=1`). Complete methodology, confidence metrics, and footprint breakdown live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and [`docs/VERIFICATION.md`](docs/VERIFICATION.md).
+Measured 100% locally on an **Intel Core i7-8850H** (6C/12T Coffee Lake, `x86_64-avx2-fma`, 62 GiB RAM, Ubuntu 24.04.5 LTS, `BORESIGHT_OFFLINE=1`). Complete methodology, before-vs-after Retrieval v2 tables, and footprint breakdown live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and [`docs/VERIFICATION.md`](docs/VERIFICATION.md).
+
+### Retrieval v2 & SQL Performance (`v0.2.0` -> `v0.3.0`, `make eval EVAL_FLAGS=--strict`)
+
+| Metric (`scripts/eval_retrieval.py --strict`, `readonly=True`) | `v0.2.0` Baseline | **`v0.3.0` Measured** | Improvement |
+| :--- | ---: | ---: | :--- |
+| **Exact Security ID Hit@1 (`9/9` CVE/CWE/ATT&CK/CAPEC/WSTG/`#id`)** | `1/9 (11.1%)` (`216.4 ms`) | **`9/9 (100.0%)`** (`36.1 ms`) | **`+88.9 pp`** · **`6.0x`** faster |
+| **Held-Out Cross-Scope Triplets (`scope='all'`, `N=100`, `seed=42`)** | `0.7802` MRR@10 (`406.0 ms`) | **`0.8900` MRR@10** (`136.8 ms`) | **`+0.1098`** *(beats lexical `0.8850` & semantic `0.7237`)* · **`3.0x`** faster |
+| **Security Acronyms (`N=12`, `IMDS` P@10)** | `0.40` hybrid / `0.00` sem | **`0.90`** hybrid / **`0.90`** sem | **`0.9917`** P@10 overall · **`4.9x-6.8x`** faster |
+| **`get_graph()` Cold / Warm p50** | `20,487.2 ms` / `23.00 ms` | **`1,522.5 ms`** / **`0.020 ms`** | **`13.5x`** cold · **`1,150x`** warm |
+| **`data_version()` / `semantic_map()` Warm p50** | `21.09 ms` / `13.20 ms` | **`0.016 ms`** / **`0.053 ms`** | **`1,318x`** / **`249x`** faster |
+
+### Bare-Metal ASMIE, `ARAG v1` & Corpus Throughput
 
 | Subsystem / Operation | Verified Measurement | Configuration / Scope |
 | :--- | ---: | :--- |
@@ -338,15 +376,13 @@ Measured 100% locally on an **Intel Core i7-8850H** (6C/12T Coffee Lake, `x86_64
 | **Constrained ENUM / JSON FSM** | **`6/6` (100%)** · **`2/2` (100%)** | 18-class `AsmieGrammar.enum` (`915-1,809 ms`) + strict RFC 8259 JSON extraction |
 | **ONNX INT8 Embedders (80 triplets)** | **`98.8%`** acc · **`3.67 ms/q`** | `all-MiniLM-L6-v2` (`221.4/s` short, `0.00078` Int8 err) vs `bge-small` (`7.55 ms/q`, `98.8%`) |
 | **Zero-Copy `ARAG v1` Vector Search** | **`2.04 ms`** Rust · **`3.43 ms`** C99 · **`7.98 ms`** Go · **`14.47 ms`** Node | `15,316 × 384d` Int8 cosine top-K (**`7.51M vec/s`** Rust, `4.47M vec/s` C99), bit-identical across all 4 runtimes |
-| **Command Deck 2D Semantic Map (`18,972` pts)** | **`15.3 ms`** warm · **`883.0 ms`** cold | Exact 2D PCA + robust `tanh` projection over `15,316` H1 + `1,793` lateral + `1,863` KEV (`674 KiB` gz) |
-| **SQLite FTS5 / Lateral Hybrid / All-74K** | **`3.87 ms`** · **`34.6 ms`** · **`209.9 ms`** | `15,316` reports FTS5 · `MITRE-ATTACK` warm hybrid · all `74,840` vectors + 4 FTS5 |
-| **Verification Suite & Total Footprint** | **`44/44` PASS** · **`~2.8 GiB`** disk | `0` external requests · `0` trainset leaks across `60,380` records · `23/23` pack SHA-256 · `0` em-dashes |
+| **Verification Suite & Total Footprint** | **`59/59` PASS** · **`~2.8 GiB`** disk | `10/10` version parity · `0` external requests · `0` trainset leaks (`60,380` recs) · `23/23` pack SHA-256 · `0` em-dashes |
 
 ---
 
 ## Exhaustive Examples Matrix
 
-Boresight ships **63 runnable examples, IDE MCP configs, protocol clients, scanner & ecosystem bridges, and polyglot consumers across 10 folders** (`examples/01_` through `examples/10_`). Run the entire deterministic offline suite in one command:
+Boresight ships **64 runnable examples, IDE MCP configs, protocol & tool-calling clients, scanner & ecosystem bridges, and polyglot consumers across 10 folders** (`examples/01_` through `examples/10_`). Run the entire deterministic offline suite in one command:
 
 ```bash
 make test-examples
@@ -361,11 +397,11 @@ bash examples/run_all_smoke.sh
 | **`03_cli_workflows`** | `5` | Target hunt dossier, 7-section Red/Blue Markdown brief, 5 `jq`/JSONL pipelines, air-gapped sync & pack template | [`examples/03_cli_workflows/README.md`](examples/03_cli_workflows/README.md) |
 | **`04_mcp_clients`** | `10` | Drop-in JSON configs for Claude Code, Claude Desktop, Cursor, Antigravity, Windsurf, Zed + generator + Stdio/HTTP clients | [`examples/04_mcp_clients/README.md`](examples/04_mcp_clients/README.md) |
 | **`05_openai_and_rest`** | `6` | OpenAI `/v1/chat/completions` & `/v1/embeddings`, SSE `/ask`, ReAct `/agent/run` + HMAC chain, `/triage`, 11-recipe `curl` cheatsheet | [`examples/05_openai_and_rest/README.md`](examples/05_openai_and_rest/README.md) |
-| **`06_agent_frameworks`** | `4` | Self-contained ASMIE ReAct agent, 14-tool adapters (OpenAI / LangChain / CrewAI / AutoGen), Red vs Blue tabletop | [`examples/06_agent_frameworks/README.md`](examples/06_agent_frameworks/README.md) |
+| **`06_agent_frameworks`** | `4` | Self-contained ASMIE ReAct agent, 16-tool adapters (OpenAI / LangChain / CrewAI / AutoGen), Red vs Blue tabletop | [`examples/06_agent_frameworks/README.md`](examples/06_agent_frameworks/README.md) |
 | **`07_portable_360_embed`** | `7` | Zero-dep ISO C99, Go 1.27, and Node.js 25 (`node:sqlite`) `ARAG v1` consumers + offline analytics + single-file air-gap transfer | [`examples/07_portable_360_embed/README.md`](examples/07_portable_360_embed/README.md) |
 | **`08_trainset_and_lora`** | `5` | `60,380`-record SHA-256 & 0-leak audit, Axolotl/Unsloth/TRL/HF config generator, embedder fine-tuning, live `.asml` LoRA hot-swap | [`examples/08_trainset_and_lora/README.md`](examples/08_trainset_and_lora/README.md) |
 | **`09_bare_metal_asmie`** | `4` | Direct `libasmie.so` + `ASPX` prefix cache benchmark, RFC 8259 JSON & 18-class ENUM FSMs, MiniLM vs BGE-small INT8 ONNX benchmark | [`examples/09_bare_metal_asmie/README.md`](examples/09_bare_metal_asmie/README.md) |
-| **`10_broad_compatibility`** | `9` | Ollama `/api/*` & Anthropic `/v1/messages` clients, pure **Rust `ARAG v1`** (`2.04 ms`), Burp/Nuclei/SARIF bridge, `xonoxitron` ecosystem bridge, Docker/systemd audit | [`examples/10_broad_compatibility/README.md`](examples/10_broad_compatibility/README.md) |
+| **`10_broad_compatibility`** | `10` | Ollama `/api/*`, Anthropic `/v1/messages` + `/count_tokens`, OpenAI/Anthropic/Ollama tool calling + MCP Resources + `/hunt`/`/enrich`, pure **Rust `ARAG v1`** (`2.04 ms`), Burp/Nuclei/SARIF & `xonoxitron` bridges, Docker/systemd audit | [`examples/10_broad_compatibility/README.md`](examples/10_broad_compatibility/README.md) |
 
 See the master use-case decision matrix in [`examples/README.md`](examples/README.md).
 
@@ -378,9 +414,9 @@ Boresight sits at the center of an interoperable local-first security and bare-m
 | Repository | Role | License | How It Connects to Boresight |
 | :--- | :--- | :---: | :--- |
 | [**`xonoxitron/asmie`**](https://github.com/xonoxitron/asmie) | Bare-metal pure-assembly LLM inference engine (`v0.4.0`, `2.9 KB` MCU → `671B` MoE) | MIT | **Powers Boresight's local reasoning**: `libasmie.so` (`AVX2/NEON/RVV`), `ASPX` prefix cache, `.asml` LoRA hot-swap, JSON/ENUM FSMs, and `ARAG v1` vector convention |
-| [**`xonoxitron/boresight`**](https://github.com/xonoxitron/boresight) | 100% local offensive-security intelligence engine & 5-lens optical command deck (`v0.2.0`) | MIT | **This repository**: offline HackerOne + 11-feed corpus, hybrid Int8 RAG, dual MCP, OpenAI/Ollama/Anthropic APIs, 60K trainsets, and portable `ARAG v1` packs |
+| [**`xonoxitron/boresight`**](https://github.com/xonoxitron/boresight) | 100% local offensive-security intelligence engine & 5-lens optical command deck (`v0.3.0`) | MIT | **This repository**: offline HackerOne + 11-feed corpus, Retrieval v2 Int8 RAG, 16-tool Dual MCP + 5 Resources, OpenAI/Ollama/Anthropic tool calling, `/hunt` & `/enrich`, 60K trainsets, and portable `ARAG v1` packs |
 | [**`xonoxitron/metamorph`**](https://github.com/xonoxitron/metamorph) | Zero-day metamorphosis Agent Skill & operator CLI (`v2.5.0`) | Apache-2.0 | **Upstream/peer offensive agent**: consumes Boresight via Stdio/HTTP MCP for CVE/KEV mapping, prior-art duplicate sweeps, and defense bypass lookups |
-| [**`xonoxitron/bounty-report-studio`**](https://github.com/xonoxitron/bounty-report-studio) | Zero-dependency offline bug-bounty & vulnerability disclosure workbench | MIT | **Downstream disclosure companion**: turns findings validated by Boresight pre-report triage into submission-ready reports |
+| [**`xonoxitron/bounty-report-studio`**](https://github.com/xonoxitron/bounty-report-studio) | Zero-dependency offline bug-bounty & vulnerability disclosure workbench | MIT | **Downstream disclosure companion**: turns findings validated by Boresight pre-report triage (`--draft`) into submission-ready reports |
 | [**`xonoxitron/ebpf-sentinel`**](https://github.com/xonoxitron/ebpf-sentinel) | Rust eBPF kernel telemetry & MITRE ATT&CK detection-as-code | MIT | **Defensive runtime counterpart**: complements Boresight's `MITRE-ATTACK` and `SigmaHQ` detection corpus on live Linux hosts |
 
 ---
@@ -389,11 +425,11 @@ Boresight sits at the center of an interoperable local-first security and bare-m
 
 | Document | Purpose |
 | :--- | :--- |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Complete system architecture, ASMIE `v0.4.0` calibration, 5 consumption surfaces, ingestion & FTS5 rules |
-| [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | Empirical hardware benchmarks: ASMIE Q4_0, `ASPX`, `.asml` LoRA, ONNX INT8, Rust/C99/Go/Node `ARAG v1`, `/api/semantic-map`, SQLite/RRF, disk/RAM |
-| [`docs/VERIFICATION.md`](docs/VERIFICATION.md) | Independent end-to-end verification, deep QA adversarial fuzzing, zero-leakage audit, offline Playwright browser & XSS report |
-| [`docs/BRANDING.md`](docs/BRANDING.md) · [`docs/BRAND_AND_SEO.md`](docs/BRAND_AND_SEO.md) | Brand identity, optical reticle spec, dark/light color tokens, asset inventory, GitHub SEO & launch kit |
-| [`examples/README.md`](examples/README.md) · [`examples/run_all_smoke.sh`](examples/run_all_smoke.sh) | Interactive decision matrix for all 63 example files across 10 tracks and 1-command offline smoke runner |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Complete system architecture, Retrieval v2, ASMIE `v0.4.0` calibration, 5 consumption surfaces, ingestion & FTS5 rules |
+| [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | Empirical hardware benchmarks: Retrieval v2 before-vs-after tables, `13.5x-1,318x` SQL speedups, ASMIE Q4_0, `ASPX`, `.asml` LoRA, ONNX INT8, Rust/C99/Go/Node `ARAG v1`, disk/RAM |
+| [`docs/VERIFICATION.md`](docs/VERIFICATION.md) | Independent `v0.3.0` end-to-end verification, Retrieval v2 SLAs, deep QA adversarial fuzzing, tool-calling & MCP Resources, offline Playwright/CSP/XSS report |
+| [`docs/BRANDING.md`](docs/BRANDING.md) · [`docs/BRAND_AND_SEO.md`](docs/BRAND_AND_SEO.md) | Brand identity, optical reticle spec, Dark Obsidian & Light Archival Vellum tokens, asset inventory, GitHub SEO & launch kit |
+| [`examples/README.md`](examples/README.md) · [`examples/run_all_smoke.sh`](examples/run_all_smoke.sh) | Interactive decision matrix for all 64 example files across 10 tracks and 1-command offline smoke runner |
 | [`AGENTS.md`](AGENTS.md) · [`llms.txt`](llms.txt) · [`skills/boresight/SKILL.md`](skills/boresight/SKILL.md) | Machine-readable engineering contract, compact LLM index, and `npx skills add` Agent Skill |
 | [`db/schema.sql`](db/schema.sql) | Canonical SQLite WAL schema, 6× FTS5 external-content triggers, Int8 vector tables, and HMAC receipt ledger |
 | [`deploy/Dockerfile`](deploy/Dockerfile) · [`deploy/docker-compose.yml`](deploy/docker-compose.yml) | Hardened multi-stage non-root (`65532:65532`) container & systemd production deployment (`BORESIGHT_OFFLINE=1`) |

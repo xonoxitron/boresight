@@ -207,8 +207,8 @@
 
 .page .acts a.signal,
 .page .acts button.signal {
-  background: rgba(255, 98, 46, 0.14);
-  border-color: rgba(255, 98, 46, 0.55);
+  background: rgba(var(--signal-rgb), 0.12);
+  border-color: rgba(var(--signal-rgb), 0.55);
   color: var(--signal);
 }
 
@@ -339,7 +339,7 @@
   max-width: 18rem;
   height: 12px;
   opacity: 1;
-  background-image: repeating-linear-gradient(90deg, #4a4536 0 1px, transparent 1px 4px);
+  background-image: repeating-linear-gradient(90deg, var(--line-hi) 0 1px, transparent 1px 4px);
 }
 
 .meter::before {
@@ -378,7 +378,7 @@
   width: 5px;
   height: 5px;
   border-radius: 50%;
-  box-shadow: inset 0 0 0 1px #5a5443;
+  box-shadow: inset 0 0 0 1px var(--line-hi);
 }
 
 .sev i[data-on] {
@@ -421,7 +421,7 @@
   order: 1;
   flex: 1;
   min-width: 12px;
-  border-bottom: 1px dotted #4a4536;
+  border-bottom: 1px dotted var(--line-hi);
   transform: translateY(-3px);
 }
 
@@ -636,17 +636,17 @@
 
 .plate[data-hot] {
   border-top-color: var(--kev);
-  background: rgba(255, 59, 48, 0.06);
+  background: rgba(var(--kev-rgb), 0.07);
 }
 
 .plate[data-local] {
   border-top-color: var(--local);
-  background: rgba(94, 201, 139, 0.06);
+  background: rgba(var(--local-rgb), 0.07);
 }
 
 .plate[data-amber] {
   border-top-color: var(--amber);
-  background: rgba(230, 168, 58, 0.06);
+  background: rgba(var(--amber-rgb), 0.07);
 }
 
 .plate p {
@@ -728,26 +728,26 @@
 
 .badge[data-tone="local"] {
   color: var(--local);
-  border-color: rgba(94, 201, 139, 0.38);
-  background: rgba(94, 201, 139, 0.08);
+  border-color: rgba(var(--local-rgb), 0.38);
+  background: rgba(var(--local-rgb), 0.08);
 }
 
 .badge[data-tone="signal"] {
   color: var(--signal);
-  border-color: rgba(255, 98, 46, 0.42);
-  background: rgba(255, 98, 46, 0.08);
+  border-color: rgba(var(--signal-rgb), 0.42);
+  background: rgba(var(--signal-rgb), 0.08);
 }
 
 .badge[data-tone="kev"] {
   color: var(--kev);
-  border-color: rgba(255, 59, 48, 0.45);
-  background: rgba(255, 59, 48, 0.08);
+  border-color: rgba(var(--kev-rgb), 0.45);
+  background: rgba(var(--kev-rgb), 0.08);
 }
 
 .badge[data-tone="amber"] {
   color: var(--amber);
-  border-color: rgba(230, 168, 58, 0.42);
-  background: rgba(230, 168, 58, 0.08);
+  border-color: rgba(var(--amber-rgb), 0.42);
+  background: rgba(var(--amber-rgb), 0.08);
 }
 
 .emptyState {

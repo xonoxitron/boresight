@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import Sheet from "@/components/Sheet";
+import { SkeletonLines } from "@/components/Skeleton";
 import Writeup from "@/components/Writeup";
 import { getPayloadTopic } from "@/lib/api";
 import { classPath } from "@/lib/format";
@@ -99,7 +100,7 @@ export default function PayloadTopicPage() {
       </div>
 
       {loading ? (
-        <p style={{ color: "var(--dim)" }}>Loading passages…</p>
+        <SkeletonLines lines={5} />
       ) : rows.length === 0 ? (
         <div className={p.emptyState}>No passages found for &ldquo;{topicName}&rdquo;.</div>
       ) : (
