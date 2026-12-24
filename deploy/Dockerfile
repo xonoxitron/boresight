@@ -95,7 +95,7 @@ EOF
 # ============================================================================
 # Stage 2: Offline Vite + React + TypeScript 5-Lens Command Deck Builder
 # ============================================================================
-FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS frontend-builder
+FROM --platform=$BUILDPLATFORM node:26-bookworm-slim AS frontend-builder
 
 WORKDIR /src/frontend
 COPY frontend/package.json frontend/package-lock.json ./
