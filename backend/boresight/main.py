@@ -298,11 +298,17 @@ class _AuditSink:
 
         if clean.startswith("file://"):
             raw_path = clean[len("file://") :]
+            if os.name == "nt" and len(raw_path) >= 3 and raw_path[0] == "/" and raw_path[2] == ":":
+                raw_path = raw_path[1:]
             if not raw_path or "\x00" in raw_path:
                 raise ValueError(f"Invalid file:// audit sink path: {uri!r}")
             p = Path(raw_path).expanduser().resolve()
             p.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            fd = os.open(
+                str(p),
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0),
+                0o600,
+            )
             try:
                 try:
                     os.chmod(str(p), 0o600)
@@ -359,7 +365,11 @@ class _AuditSink:
                 except OSError:
                     pass
                 try:
-                    fd = os.open(str(self._file_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                    fd = os.open(
+                        str(self._file_path),
+                        os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0),
+                        0o600,
+                    )
                     try:
                         os.write(fd, line)
                     finally:

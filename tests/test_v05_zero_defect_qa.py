@@ -1089,11 +1089,17 @@ def test_v05_fail_closed_auth_rfc6750_rbac_audit_sink_traceparent_and_proxy_cidr
         assert client.get("/api/v1/receipts/verify", headers={"Authorization": "Bearer tok-read"}).status_code == 403
         assert client.post("/api/v1/receipts/rotate", headers={"Authorization": "Bearer tok-priv"}).status_code == 403
 
-        # Health path redaction for non-admin vs admin
+        # Health path redaction for non-admin vs admin (JSON-encoded check handles Windows backslashes)
         h_read = client.get("/api/v1/system/health", headers={"Authorization": "Bearer tok-read"}).json()
         h_admin = client.get("/api/v1/system/health", headers={"Authorization": "Bearer tok-admin"}).json()
+        encoded_db_path = json.dumps(str(db_path))
+        assert encoded_db_path not in json.dumps(h_read), "Non-admin health leaked absolute DB path!"
         assert str(db_path) not in json.dumps(h_read), "Non-admin health leaked absolute DB path!"
-        assert h_admin.get("db_path") or str(db_path) in json.dumps(h_admin)
+        assert (
+            h_admin.get("sqlite", {}).get("db_path") == str(db_path)
+            or h_admin.get("db_path") == str(db_path)
+            or encoded_db_path in json.dumps(h_admin)
+        )
 
         # W3C traceparent propagation
         in_trace_id = "0af7651916cd43dd8448eb211c80319c"
