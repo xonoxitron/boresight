@@ -192,7 +192,7 @@ jobs:
 
       - name: Install Boresight editable package + dev/build dependencies
         run: |
-          python -m pip install --upgrade pip build
+          python -m pip install --upgrade pip setuptools wheel build
           python -m pip install -e ".[dev]"
 
       - name: Build & verify native C99 SIMD kernel on Linux, macOS & Windows

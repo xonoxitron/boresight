@@ -412,6 +412,35 @@ def _cmd_init(args: argparse.Namespace) -> int:
     ok_all = True
     color = _use_color(args)
 
+    # 0) Fail closed on unsigned custom --pull-pack BEFORE downloading multi-GiB models
+    if getattr(args, "pull_pack", False) and not args.dry_run:
+        clean_tag = (args.pack_tag or "latest").strip()
+        eff_url = (
+            args.pack_url.strip()
+            if args.pack_url and args.pack_url.strip()
+            else (
+                "https://github.com/xonoxitron/boresight/releases/latest/download/boresight-pack-latest.tar.gz"
+                if clean_tag == "latest"
+                else f"https://github.com/xonoxitron/boresight/releases/download/{clean_tag}/boresight-pack-{clean_tag}.tar.gz"
+            )
+        )
+        clean_sha = (getattr(args, "expected_sha256", None) or "").strip().lower()
+        eff_sums_url = (getattr(args, "sha256sums_url", None) or "").strip() or _derive_official_sha256sums_url(
+            eff_url, clean_tag, args.pack_url
+        )
+        if (not clean_sha or not re.fullmatch(r"[0-9a-f]{64}", clean_sha)) and not eff_sums_url:
+            err_msg = (
+                "pull_portable_pack requires a valid 64-character lowercase hex --expected-sha256 digest "
+                "or --sha256sums-url when pulling from a custom non-official pack URL."
+            )
+            steps.append({"step": "pull_pack", "ok": False, "error": err_msg})
+            out = {"ok": False, "profile": profile, "dry_run": False, "steps": steps}
+            if args.json:
+                print(json.dumps(out, indent=2))
+            else:
+                sys.stderr.write(f"Init failed: {err_msg}\n")
+            return 1
+
     # 1) Check ASMIE lib availability (critical only for full profile)
     asmie_exists = settings.asmie_lib_path.exists()
     steps.append({
@@ -2603,7 +2632,8 @@ def _run_doctor_checks(
             t = Tokenizer.from_file(str(settings.llm_tokenizer_path))
             ids = t.encode("<|im_start|>system\nhi<|im_end|>", add_special_tokens=False).ids
             tok_ok = len(ids) >= 3 and ids[0] == 151644 and ids[-1] == 151645
-            tok_detail["vocab_size"] = t.get_vocab_size()
+            get_vs = getattr(t, "get_vocab_size", None)
+            tok_detail["vocab_size"] = int(get_vs()) if callable(get_vs) else int(getattr(t, "vocab_size", 0) or 0)
             tok_detail["chatml_specials_ok"] = tok_ok
         except Exception as exc:
             tok_detail["error"] = str(exc)

@@ -876,6 +876,73 @@ class _FlatTokenBytesView:
             yield buf[s:e] if e > s else None
 
 
+def _extract_hf_vocab_and_specials(
+    tokenizer: Any,
+    vocab_size: int,
+) -> Tuple[Dict[str, int], set[int]]:
+    """Extract `(vocab_dict, special_ids)` across HF `tokenizers` 0.20..0.22 and 1.0+."""
+    vocab: Dict[str, int] = {}
+    special_ids: set[int] = set()
+
+    get_vocab = getattr(tokenizer, "get_vocab", None)
+    if callable(get_vocab):
+        try:
+            raw_vocab = get_vocab(with_added_tokens=True)
+        except TypeError:
+            raw_vocab = get_vocab()
+        if isinstance(raw_vocab, dict):
+            vocab = {str(k): int(v) for k, v in raw_vocab.items()}
+
+    get_added = getattr(tokenizer, "get_added_tokens_decoder", None)
+    if callable(get_added):
+        try:
+            for aid, atok in get_added().items():
+                if getattr(atok, "special", False):
+                    special_ids.add(int(aid))
+        except Exception:
+            pass
+
+    if not vocab:
+        to_str = getattr(tokenizer, "to_str", None)
+        if callable(to_str):
+            try:
+                spec = json.loads(to_str())
+                model_vocab = (spec.get("model") or {}).get("vocab")
+                if isinstance(model_vocab, dict):
+                    for tok_s, tid in model_vocab.items():
+                        vocab[str(tok_s)] = int(tid)
+                elif isinstance(model_vocab, list):
+                    for idx, item in enumerate(model_vocab):
+                        if isinstance(item, (list, tuple)) and item:
+                            vocab[str(item[0])] = idx
+                        elif isinstance(item, str):
+                            vocab[item] = idx
+                for atok in spec.get("added_tokens") or []:
+                    if not isinstance(atok, dict):
+                        continue
+                    tid = atok.get("id")
+                    content = atok.get("content")
+                    if tid is not None and content is not None:
+                        vocab[str(content)] = int(tid)
+                        if atok.get("special"):
+                            special_ids.add(int(tid))
+            except Exception:
+                pass
+
+    if not vocab:
+        id_to_token = getattr(tokenizer, "id_to_token", None)
+        if callable(id_to_token):
+            for tid in range(max(0, int(vocab_size))):
+                try:
+                    tok_s = id_to_token(tid)
+                except Exception:
+                    tok_s = None
+                if isinstance(tok_s, str):
+                    vocab[tok_s] = tid
+
+    return vocab, special_ids
+
+
 class _FastJsonTokenTable:
     """Precomputed packed-bitset vocabulary masks for 100% RFC 8259 JSON decoding with disk `.npz` cache."""
 
@@ -895,16 +962,7 @@ class _FastJsonTokenTable:
         self.tok_bytes: Any = [None] * self.vocab_size
         self.loaded_from_cache: bool = False
 
-        vocab = tokenizer.get_vocab(with_added_tokens=True)
-        special_ids: set[int] = set()
-        get_added = getattr(tokenizer, "get_added_tokens_decoder", None)
-        if callable(get_added):
-            try:
-                for aid, atok in get_added().items():
-                    if getattr(atok, "special", False):
-                        special_ids.add(int(aid))
-            except Exception:
-                pass
+        vocab, special_ids = _extract_hf_vocab_and_specials(tokenizer, self.vocab_size)
 
         # Detect GPT-2 ByteLevel vs SentencePiece vocabulary encoding
         if "\u0120" in vocab or "\u010a" in vocab:
