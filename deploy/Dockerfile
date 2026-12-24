@@ -32,9 +32,12 @@ COPY asmie/include ./include
 COPY asmie/pkg ./pkg
 COPY asmie/src ./src
 
-RUN cmake -S . -B build -G Ninja \
+RUN ASM_FLAGS="" \
+    && if [ "$(uname -m)" = "aarch64" ]; then ASM_FLAGS="-march=armv8.2-a+dotprod+fp16+i8mm"; fi \
+    && cmake -S . -B build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_C_FLAGS="-Wno-error=stringop-overflow" \
+        -DCMAKE_ASM_FLAGS="${ASM_FLAGS}" \
         -DASMIE_BUILD_SHARED=ON \
         -DASMIE_BUILD_EXAMPLES=OFF \
         -DASMIE_BUILD_TESTS=OFF \
