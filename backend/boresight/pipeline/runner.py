@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 from typing import Any, Dict, List, Optional, Sequence
@@ -28,16 +29,32 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
+def _default_data_dir() -> Path:
+    env = (os.environ.get("BORESIGHT_DATA_DIR") or "").strip()
+    if env:
+        return Path(env).expanduser().resolve()
+    return (_repo_root() / "data").resolve()
+
+
 def _default_db() -> str:
-    return str(_repo_root() / "data" / "boresight.db")
+    env = (os.environ.get("BORESIGHT_DB") or os.environ.get("HEXBRAIN_DB") or "").strip()
+    if env:
+        return str(Path(env).expanduser().resolve())
+    return str(_default_data_dir() / "boresight.db")
 
 
 def _default_trainset_dir() -> str:
-    return str(_repo_root() / "data" / "trainset")
+    env = (os.environ.get("BORESIGHT_TRAINSET_DIR") or "").strip()
+    if env:
+        return str(Path(env).expanduser().resolve())
+    return str(_default_data_dir() / "trainset")
 
 
 def _default_portable_dir() -> str:
-    return str(_repo_root() / "data" / "portable")
+    env = (os.environ.get("BORESIGHT_PORTABLE_DIR") or "").strip()
+    if env:
+        return str(Path(env).expanduser().resolve())
+    return str(_default_data_dir() / "portable")
 
 
 def _log(msg: str) -> None:
@@ -108,6 +125,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_all = sub.add_parser("all", help="Run embed -> trainset -> pack -> verify-pack end-to-end")
     p_all.add_argument("--db", default=_default_db())
     p_all.add_argument("--model", default=DEFAULT_MODEL_NAME)
+    p_all.add_argument("--model-dir", default=None)
     p_all.add_argument("--scopes", default=",".join(ALL_SCOPES))
     p_all.add_argument("--workers", type=int, default=6)
     p_all.add_argument("--batch-size", type=int, default=32)
@@ -189,6 +207,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         emb_stats = build_embeddings(
             args.db,
             model_name=args.model,
+            model_dir=args.model_dir,
             scopes=scopes,
             workers=args.workers,
             batch_size=args.batch_size,

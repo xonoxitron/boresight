@@ -7,8 +7,10 @@ Scanner/SBOM/Ecosystem Enrichment (`enrich_findings`), and Deterministic Diff (`
 from __future__ import annotations
 
 import base64
+import csv
 import hashlib
 import inspect
+import io
 import json
 import re
 import time
@@ -105,6 +107,108 @@ def _sanitize_fenced_line(text: Any, max_len: int = 400) -> str:
     s = str(text if text is not None else "")
     s = re.sub(r"[\x00-\x1f\x7f]+", " ", s).strip()[:max_len]
     return s.replace("```", "'''")
+
+
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def escape_csv_formula(value: Any) -> str:
+    """Neutralize spreadsheet formula-injection prefixes (`=`, `+`, `-`, `@`, leading tab/CR) in CSV cells."""
+    s = str(value if value is not None else "")
+    stripped = s.lstrip(" ")
+    if stripped and stripped[0] in _CSV_FORMULA_PREFIXES:
+        return "'" + s
+    return s
+
+
+def render_findings_csv(findings: Sequence[Dict[str, Any]]) -> str:
+    """Render enriched or diff findings to formula-safe CSV."""
+    buf = io.StringIO()
+    cols = [
+        "priority",
+        "diff_status",
+        "effective_severity",
+        "title",
+        "target",
+        "rule_id",
+        "fingerprint",
+        "kev_active",
+        "max_epss_percent",
+        "max_cvss",
+        "cves",
+        "cwes",
+        "reason",
+    ]
+    writer = csv.writer(buf)
+    writer.writerow(cols)
+    for f in findings:
+        row = [
+            escape_csv_formula(f.get("priority") or ""),
+            escape_csv_formula(f.get("diff_status") or ""),
+            escape_csv_formula(f.get("effective_severity") or f.get("severity") or ""),
+            escape_csv_formula(f.get("title") or ""),
+            escape_csv_formula(f.get("target") or ""),
+            escape_csv_formula(f.get("rule_id") or ""),
+            escape_csv_formula(f.get("fingerprint") or ""),
+            "true" if f.get("kev_active") else "false",
+            "" if f.get("max_epss_percent") is None else str(f.get("max_epss_percent")),
+            "" if f.get("max_cvss") is None else str(f.get("max_cvss")),
+            escape_csv_formula(",".join(str(x) for x in (f.get("cves") or []))),
+            escape_csv_formula(",".join(str(x) for x in (f.get("cwes") or []))),
+            escape_csv_formula(f.get("reason") or ""),
+        ]
+        writer.writerow(row)
+    return buf.getvalue()
+
+
+class _YamlSecurityError(ValueError):
+    """Raised when a YAML payload violates alias, depth, or node-count DoS caps."""
+
+
+class _NoAliasSafeLoader(yaml.SafeLoader):
+    """Hardened PyYAML SafeLoader forbidding alias/anchor expansion (Billion Laughs defense)."""
+
+    _MAX_DEPTH = 16
+    _MAX_NODES = 25_000
+
+    def __init__(self, stream: Any) -> None:
+        super().__init__(stream)
+        self._node_count = 0
+        self._depth = 0
+
+    def compose_alias_node(self, anchor: Any) -> Any:
+        raise _YamlSecurityError("Rejected YAML payload containing alias reference (Billion Laughs protection).")
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        if self.check_event(yaml.AliasEvent):
+            raise _YamlSecurityError("Rejected YAML payload containing alias reference (Billion Laughs protection).")
+        self._node_count += 1
+        if self._node_count > self._MAX_NODES:
+            raise _YamlSecurityError(
+                f"Rejected YAML payload exceeding maximum node count ({self._MAX_NODES:,})."
+            )
+        self._depth += 1
+        if self._depth > self._MAX_DEPTH:
+            raise _YamlSecurityError(
+                f"Rejected YAML payload exceeding maximum nesting depth ({self._MAX_DEPTH})."
+            )
+        try:
+            return super().compose_node(parent, index)
+        finally:
+            self._depth -= 1
+
+
+def safe_load_yaml_no_aliases(text: str) -> Any:
+    """Strictly parse YAML without aliases/anchors, enforcing max depth <= 16 and max nodes <= 25,000."""
+    loader = _NoAliasSafeLoader(text)
+    try:
+        return loader.get_single_data()
+    except _YamlSecurityError:
+        raise
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid YAML payload: {exc}") from exc
+    finally:
+        loader.dispose()
 
 
 def _quartiles(values: Sequence[float]) -> Dict[str, int]:
@@ -221,29 +325,69 @@ def _lookup_osv_advisories(
         if version:
             affected_raw = d.get("affected_ranges") or ""
             try:
-                ranges = json.loads(affected_raw) if isinstance(affected_raw, str) else affected_raw
+                parsed_aff = json.loads(affected_raw) if isinstance(affected_raw, str) else affected_raw
             except Exception:
-                ranges = []
-            if isinstance(ranges, list) and ranges:
-                matched_range = False
-                for rng in ranges:
-                    if not isinstance(rng, dict):
-                        continue
-                    intro = str(rng.get("introduced") or "0")
-                    fixed = rng.get("fixed")
-                    last_aff = rng.get("last_affected")
-                    ge_intro = (intro == "0") or (cve_mod.compare_versions(version, intro) >= 0)
-                    if fixed:
-                        if ge_intro and cve_mod.compare_versions(version, str(fixed)) < 0:
+                parsed_aff = []
+
+            exact_versions: List[str] = []
+            range_list: List[Any] = []
+            if isinstance(parsed_aff, dict):
+                raw_vers = parsed_aff.get("versions") or []
+                if isinstance(raw_vers, list):
+                    exact_versions = [str(v).strip() for v in raw_vers if str(v).strip()]
+                raw_rngs = parsed_aff.get("ranges") or []
+                if isinstance(raw_rngs, list):
+                    range_list = raw_rngs
+            elif isinstance(parsed_aff, list):
+                range_list = parsed_aff
+
+            if exact_versions or range_list:
+                matched_range = str(version).strip() in exact_versions
+                if not matched_range:
+                    for rng in range_list:
+                        if not isinstance(rng, dict):
+                            continue
+                        # Support both canonical OSV `{"type":"SEMVER","events":[...]}` and flat dicts
+                        if isinstance(rng.get("events"), list):
+                            cur_intro: Optional[str] = None
+                            for ev in rng["events"]:
+                                if not isinstance(ev, dict):
+                                    continue
+                                if "introduced" in ev:
+                                    cur_intro = str(ev["introduced"] or "0")
+                                elif "fixed" in ev and cur_intro is not None:
+                                    ge_i = (cur_intro == "0") or (cve_mod.compare_versions(version, cur_intro) >= 0)
+                                    if ge_i and cve_mod.compare_versions(version, str(ev["fixed"])) < 0:
+                                        matched_range = True
+                                        break
+                                    cur_intro = None
+                                elif "last_affected" in ev and cur_intro is not None:
+                                    ge_i = (cur_intro == "0") or (cve_mod.compare_versions(version, cur_intro) >= 0)
+                                    if ge_i and cve_mod.compare_versions(version, str(ev["last_affected"])) <= 0:
+                                        matched_range = True
+                                        break
+                                    cur_intro = None
+                            if not matched_range and cur_intro is not None:
+                                if cur_intro == "0" or cve_mod.compare_versions(version, cur_intro) >= 0:
+                                    matched_range = True
+                            if matched_range:
+                                break
+                            continue
+                        intro = str(rng.get("introduced") or "0")
+                        fixed = rng.get("fixed")
+                        last_aff = rng.get("last_affected")
+                        ge_intro = (intro == "0") or (cve_mod.compare_versions(version, intro) >= 0)
+                        if fixed:
+                            if ge_intro and cve_mod.compare_versions(version, str(fixed)) < 0:
+                                matched_range = True
+                                break
+                        elif last_aff:
+                            if ge_intro and cve_mod.compare_versions(version, str(last_aff)) <= 0:
+                                matched_range = True
+                                break
+                        elif ge_intro:
                             matched_range = True
                             break
-                    elif last_aff:
-                        if ge_intro and cve_mod.compare_versions(version, str(last_aff)) <= 0:
-                            matched_range = True
-                            break
-                    elif ge_intro:
-                        matched_range = True
-                        break
                 if not matched_range:
                     continue
         try:
@@ -1292,6 +1436,7 @@ def _detect_and_parse(raw_bytes: bytes, fmt: str) -> Tuple[str, List[Dict[str, A
         raise ValueError(f"JSON array payload is not valid for format={req_fmt!r}.")
 
     # Try YAML for `ebpf-sentinel` (e.g. `xonoxitron.ebpf-sentinel.detection-bundle.v1`)
+    # Strictly forbid YAML aliases/anchors (Billion Laughs DoS protection)
     if req_fmt == "ebpf-sentinel" or (
         req_fmt == "auto"
         and (
@@ -1301,7 +1446,9 @@ def _detect_and_parse(raw_bytes: bytes, fmt: str) -> Tuple[str, List[Dict[str, A
         )
     ):
         try:
-            yobj = yaml.safe_load(text)
+            yobj = safe_load_yaml_no_aliases(text)
+        except _YamlSecurityError:
+            raise
         except Exception as exc:
             if req_fmt == "ebpf-sentinel":
                 raise ValueError(f"Invalid eBPF-Sentinel YAML payload: {exc}") from exc
@@ -1371,8 +1518,20 @@ def diff_findings(
     current: Dict[str, Any] | Sequence[Dict[str, Any]],
     *,
     fail_on_new: bool = False,
+    fail_on: str = "none",
+    epss_threshold_pct: float = 50.0,
 ) -> Dict[str, Any]:
-    """Compare baseline vs current enriched findings into `NEW`, `FIXED`, `ESCALATED`, and `PERSISTING`."""
+    """Compare baseline vs current enriched findings into `NEW`, `FIXED`, `ESCALATED`, and `PERSISTING`.
+
+    Evaluates BOTH `fail_on` (across all active current findings, including persisting KEV/Critical findings!)
+    and `fail_on_new` (failing on any NEW or ESCALATED findings), returning normalized escalation deltas
+    and structured `policy_violations`.
+    """
+    policy = (fail_on or "none").strip().lower()
+    if policy not in _VALID_FAIL_ON:
+        raise ValueError(f"fail_on must be one of {', '.join(_VALID_FAIL_ON)} (got {fail_on!r}).")
+    epss_thresh = max(0.0, min(100.0, float(epss_threshold_pct)))
+
     base_list = _extract_findings_list(baseline)
     cur_list = _extract_findings_list(current)
 
@@ -1394,7 +1553,14 @@ def diff_findings(
     for fp, cur in cur_map.items():
         prev = base_map.get(fp)
         if prev is None:
-            new_items.append({**cur, "diff_status": "NEW"})
+            new_items.append(
+                {
+                    **cur,
+                    "diff_status": "NEW",
+                    "reason": "New finding not present in baseline",
+                    "epss_delta": None,
+                }
+            )
             continue
 
         prev_prio = str(prev.get("priority") or "P3-INFO")
@@ -1403,26 +1569,59 @@ def diff_findings(
         cur_sev = _norm_severity(str(cur.get("effective_severity") or cur.get("severity") or "info"))
         prev_kev = bool(prev.get("kev_active"))
         cur_kev = bool(cur.get("kev_active"))
+        prev_epss = float(prev.get("max_epss_percent") or 0.0)
+        cur_epss = float(cur.get("max_epss_percent") or 0.0)
+        epss_delta = round(cur_epss - prev_epss, 1)
 
-        escalated = (
-            _PRIORITY_ORDER.get(cur_prio, 9) < _PRIORITY_ORDER.get(prev_prio, 9)
-            or (cur_kev and not prev_kev)
-            or _SEV_RANK.get(cur_sev, 0) > _SEV_RANK.get(prev_sev, 0)
-        )
-        if escalated:
-            escalated_items.append({
-                **cur,
-                "diff_status": "ESCALATED",
-                "previous_priority": prev_prio,
-                "previous_severity": prev_sev,
-                "previous_kev_active": prev_kev,
-            })
+        reasons: List[str] = []
+        if _PRIORITY_ORDER.get(cur_prio, 9) < _PRIORITY_ORDER.get(prev_prio, 9):
+            reasons.append(f"Priority escalated {prev_prio} -> {cur_prio}")
+        if cur_kev and not prev_kev:
+            reasons.append("CISA KEV newly active")
+        if _SEV_RANK.get(cur_sev, 0) > _SEV_RANK.get(prev_sev, 0):
+            reasons.append(f"Severity escalated {prev_sev} -> {cur_sev}")
+        if epss_delta >= 10.0 and cur_epss >= epss_thresh:
+            reasons.append(f"EPSS spiked +{epss_delta:.1f}% ({prev_epss:.1f}% -> {cur_epss:.1f}%)")
+
+        if reasons:
+            if epss_delta >= 0.1 and not any("EPSS" in r for r in reasons):
+                reasons.append(f"EPSS +{epss_delta:.1f}%")
+            escalated_items.append(
+                {
+                    **cur,
+                    "diff_status": "ESCALATED",
+                    "previous_priority": prev_prio,
+                    "prev_priority": prev_prio,
+                    "previous_severity": prev_sev,
+                    "previous_kev_active": prev_kev,
+                    "epss_delta": epss_delta,
+                    "reason": "; ".join(reasons),
+                }
+            )
         else:
-            persisting_items.append({**cur, "diff_status": "PERSISTING"})
+            persisting_items.append(
+                {
+                    **cur,
+                    "diff_status": "PERSISTING",
+                    "previous_priority": prev_prio,
+                    "prev_priority": prev_prio,
+                    "previous_severity": prev_sev,
+                    "previous_kev_active": prev_kev,
+                    "epss_delta": epss_delta,
+                    "reason": f"Persisting ({cur_prio})",
+                }
+            )
 
     for fp, prev in base_map.items():
         if fp not in cur_map:
-            fixed_items.append({**prev, "diff_status": "FIXED"})
+            fixed_items.append(
+                {
+                    **prev,
+                    "diff_status": "FIXED",
+                    "reason": "Resolved since baseline",
+                    "epss_delta": None,
+                }
+            )
 
     def _sort_key(x: Dict[str, Any]) -> Tuple[int, int, str]:
         return (
@@ -1436,7 +1635,46 @@ def diff_findings(
     persisting_items.sort(key=_sort_key)
     fixed_items.sort(key=_sort_key)
 
-    policy_passed = not (fail_on_new and (len(new_items) > 0 or len(escalated_items) > 0))
+    # Evaluate CI policy across ALL active findings (NEW + ESCALATED + PERSISTING) plus fail_on_new
+    policy_violations: List[Dict[str, Any]] = []
+    seen_viol_fp: set[str] = set()
+
+    for item in (*new_items, *escalated_items, *persisting_items):
+        fp = str(item.get("fingerprint") or "")
+        eff_sev = _norm_severity(str(item.get("effective_severity") or item.get("severity") or "info"))
+        kev_active = bool(item.get("kev_active"))
+        max_epss = float(item.get("max_epss_percent") or 0.0)
+        diff_st = str(item.get("diff_status") or "PERSISTING")
+
+        viol_reasons: List[str] = []
+        if policy == "kev" and (kev_active or max_epss >= epss_thresh):
+            viol_reasons.append(f"{diff_st}: CISA KEV active or EPSS {max_epss:.1f}% >= {epss_thresh:.1f}%")
+        elif policy in ("critical", "high", "medium", "low"):
+            if _SEV_RANK.get(eff_sev, 0) >= _SEV_RANK[policy] or kev_active:
+                viol_reasons.append(f"{diff_st}: severity={eff_sev} meets/exceeds fail_on={policy}")
+
+        if fail_on_new and diff_st in ("NEW", "ESCALATED"):
+            if diff_st == "NEW":
+                viol_reasons.append("New finding introduced (fail_on_new=true)")
+            else:
+                viol_reasons.append(f"Escalated finding ({item.get('reason') or 'escalated'})")
+
+        if viol_reasons and fp not in seen_viol_fp:
+            seen_viol_fp.add(fp)
+            policy_violations.append(
+                {
+                    "fingerprint": fp,
+                    "diff_status": diff_st,
+                    "rule_id": item.get("rule_id") or "",
+                    "title": item.get("title") or "",
+                    "priority": item.get("priority") or "P3-INFO",
+                    "severity": eff_sev,
+                    "target": item.get("target") or "",
+                    "reason": "; ".join(viol_reasons),
+                }
+            )
+
+    policy_passed = len(policy_violations) == 0
     summary = {
         "baseline_count": len(base_map),
         "current_count": len(cur_map),
@@ -1444,8 +1682,11 @@ def diff_findings(
         "fixed_count": len(fixed_items),
         "escalated_count": len(escalated_items),
         "persisting_count": len(persisting_items),
+        "fail_on": policy,
         "fail_on_new": bool(fail_on_new),
+        "epss_threshold_pct": epss_thresh,
         "policy_passed": policy_passed,
+        "policy_violation_count": len(policy_violations),
     }
 
     md_lines = [
@@ -1454,8 +1695,15 @@ def diff_findings(
         f"- **Baseline**: {summary['baseline_count']} | **Current**: {summary['current_count']}",
         f"- **NEW**: {summary['new_count']} | **ESCALATED**: {summary['escalated_count']} | "
         f"**PERSISTING**: {summary['persisting_count']} | **FIXED**: {summary['fixed_count']}",
-        f"- **Regression Gate (`fail_on_new={summary['fail_on_new']}`)**: {'PASS' if policy_passed else 'FAIL'}",
+        f"- **Policy Gate (`fail_on={policy}`, `fail_on_new={summary['fail_on_new']}`)**: "
+        f"{'PASS' if policy_passed else f'FAIL ({len(policy_violations)} violations)'}",
     ]
+    if policy_violations:
+        md_lines.append("\n## Policy Violations")
+        for v in policy_violations[:30]:
+            md_lines.append(
+                f"- **[{v['priority']}]** {_escape_md_inline(v['title'], 160)}: {_escape_md_inline(v['reason'], 200)}"
+            )
     for label, bucket in (
         ("New Findings", new_items),
         ("Escalated Findings", escalated_items),
@@ -1466,7 +1714,7 @@ def diff_findings(
         md_lines.append(f"\n## {label} ({len(bucket)})")
         for f in bucket[:30]:
             esc_note = (
-                f" (was {f['previous_priority']}/{f['previous_severity']})"
+                f" ({_escape_md_inline(f.get('reason') or '', 160)})"
                 if f.get("diff_status") == "ESCALATED"
                 else ""
             )
@@ -1481,6 +1729,7 @@ def diff_findings(
         "fixed": fixed_items,
         "escalated": escalated_items,
         "persisting": persisting_items,
+        "policy_violations": policy_violations,
         "markdown": "\n".join(md_lines).strip() + "\n",
     }
 

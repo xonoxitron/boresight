@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { EMPTY_GRAPH, getGraph } from "@/lib/api";
@@ -6,10 +6,11 @@ import { useSystemHealth } from "@/lib/SystemContext";
 import { useTheme } from "@/lib/ThemeContext";
 import type { Graph } from "@/lib/types";
 import BoresightMark from "./BoresightMark";
-import FindModal from "./FindModal";
 import type { FindPickTarget } from "./FindModal";
-import ShortcutsModal from "./ShortcutsModal";
 import s from "./Sheet.module.css";
+
+const FindModal = lazy(() => import("./FindModal"));
+const ShortcutsModal = lazy(() => import("./ShortcutsModal"));
 
 export type NavSection =
   | "atlas"
@@ -65,7 +66,7 @@ export default function Sheet({
 
   const isa = health?.asmie?.isa?.replace(/^x86_64-/, "").toUpperCase() || "AVX2-FMA";
   const asmieVer = health?.asmie?.version || "v0.4.0";
-  const version = health?.version || "0.4.0";
+  const version = health?.version || "0.5.0";
   const embedderOnly = Boolean(health && health.asmie && !health.asmie.available);
 
   const openFind = useCallback(() => {
@@ -189,9 +190,8 @@ export default function Sheet({
             className={s.iconBtn}
             onClick={openFind}
             title="Global Hybrid Search (Cmd+K, Ctrl+K, F, or /)"
-            aria-label="Open Search"
           >
-            Find <kbd>/</kbd>
+            Find <kbd aria-hidden="true">/</kbd>
           </button>
           <button
             type="button"
@@ -252,14 +252,20 @@ export default function Sheet({
       </footer>
 
       {findOpen && (
-        <FindModal
-          graph={graph}
-          onPick={handleFindPick}
-          onClose={() => setFindOpen(false)}
-        />
+        <Suspense fallback={null}>
+          <FindModal
+            graph={graph}
+            onPick={handleFindPick}
+            onClose={() => setFindOpen(false)}
+          />
+        </Suspense>
       )}
 
-      {shortcutsOpen && <ShortcutsModal onClose={() => setShortcutsOpen(false)} />}
+      {shortcutsOpen && (
+        <Suspense fallback={null}>
+          <ShortcutsModal onClose={() => setShortcutsOpen(false)} />
+        </Suspense>
+      )}
     </div>
   );
 }

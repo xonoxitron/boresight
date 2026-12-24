@@ -79,7 +79,7 @@
     <rect x="1130" y="45" width="114" height="24" rx="4" fill="#F1EEE6" stroke="#B8B1A0" stroke-width="1"/>
     <text x="1187" y="61" text-anchor="middle"
           font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
-          font-size="11" font-weight="600" fill="#151411">v0.4.0 · MIT</text>
+          font-size="11" font-weight="600" fill="#151411">v0.5.0 · MIT</text>
 
     <!-- Tabular telemetry rows with crisp 1px hairlines -->
     <line x1="896" y1="84"  x2="1244" y2="84"  stroke="#DCD7C9" stroke-width="1"/>

@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import math
 import os
 import re
+import shutil
 import socket
 import sqlite3
 import subprocess
 import sys
 import time
+import zipfile
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
@@ -364,6 +367,7 @@ def _build_synthetic_db(db_path: Path) -> Path:
             )
 
         # Seeded private note so /browse shows `Custom Notes (1)` on initial page load
+        # Includes CWE-* and MITRE T#### citations (plus code-block literals to verify non-linkification)
         conn.execute(
             """
             INSERT INTO custom_docs(slug, title, content, program, vuln_class, severity, tags, content_sha256)
@@ -372,7 +376,15 @@ def _build_synthetic_db(db_path: Path) -> Path:
             (
                 "seed-note-01",
                 "Initial Seeded Research Note",
-                "## Observation\nVerified 302 redirect bypass against webhook allowlist.",
+                (
+                    "## Observation\n"
+                    "Verified 302 redirect bypass (CWE-918) matching ATT&CK T1552.005, "
+                    "precedent #999001, and CVE-2024-3400.\n\n"
+                    "Inline code `CWE-79` and fenced block must remain literal:\n\n"
+                    "```text\n"
+                    "T1059\n"
+                    "```\n"
+                ),
                 "Shopify",
                 "SSRF",
                 "high",
@@ -443,6 +455,102 @@ def _build_synthetic_db(db_path: Path) -> Path:
     return db_path
 
 
+def _seed_saved_react_session(
+    db_path: Path,
+    work_dir: Path,
+    *,
+    state_db_path: Optional[Path] = None,
+) -> str:
+    """Seed a persisted multi-tool ReAct session (`user -> tool -> tool -> assistant`)
+    with cryptographically valid HMAC-SHA256-v3 receipts for `/analyst` hydration QA."""
+    from boresight.config import get_settings
+    from boresight.core.db import Database
+    from boresight.engine.receipts import record_receipt
+
+    session_id = "sess-qa-react-01"
+    settings = dataclasses.replace(
+        get_settings(),
+        db_path=db_path,
+        data_dir=work_dir,
+        receipt_key_path=work_dir / ".receipt_key",
+        state_db_path=state_db_path,
+    )
+    db = Database(db_path, state_db_path=state_db_path, settings=settings)
+    try:
+        with db.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_sessions(
+                    id, title, mode, program, model_id, status, total_tokens_in, total_tokens_out
+                ) VALUES (?, ?, 'agent', ?, 'qwen2.5-coder-3b-instruct-q4_0', 'completed', 142, 268)
+                """,
+                (session_id, "Saved ReAct SSRF Investigation", "Shopify"),
+            )
+            conn.execute(
+                """
+                INSERT INTO agent_messages(session_id, turn_index, role, content)
+                VALUES (?, 0, 'user', ?)
+                """,
+                (session_id, "Find Shopify SSRF precedents and check CVE-2024-3400."),
+            )
+            cur1 = conn.execute(
+                """
+                INSERT INTO agent_messages(session_id, turn_index, role, content, tool_name, tool_call_id)
+                VALUES (?, 1, 'tool', ?, 'boresight_search_reports', 'call_react_1')
+                """,
+                (session_id, "Matched report #999001 (Shopify SSRF webhook redirect to IMDS, $5,000)."),
+            )
+            msg1_id = int(cur1.lastrowid)
+            cur2 = conn.execute(
+                """
+                INSERT INTO agent_messages(session_id, turn_index, role, content, tool_name, tool_call_id)
+                VALUES (?, 2, 'tool', ?, 'boresight_lookup_cve', 'call_react_2')
+                """,
+                (session_id, "CVE-2024-3400: CISA KEV critical (CVSS 10.0, EPSS 97.0%)."),
+            )
+            msg2_id = int(cur2.lastrowid)
+            conn.execute(
+                """
+                INSERT INTO agent_messages(session_id, turn_index, role, content, tokens, latency_ms, tok_per_sec)
+                VALUES (?, 3, 'assistant', ?, 268, 940, 18.4)
+                """,
+                (
+                    session_id,
+                    (
+                        "### Grounded Assessment\n\n"
+                        "Report #999001 confirms CWE-918 webhook redirect SSRF mapped to ATT&CK T1552.005, "
+                        "while CVE-2024-3400 remains an active CISA KEV target."
+                    ),
+                ),
+            )
+
+        record_receipt(
+            db,
+            caller="agent",
+            tool_name="boresight_search_reports",
+            args={"program": "Shopify", "query": "SSRF IMDS redirect"},
+            result={"hits": [{"id": 999001, "bounty": 5000}]},
+            session_id=session_id,
+            message_id=msg1_id,
+            duration_ms=14,
+            summary="1 Shopify SSRF precedent (#999001)",
+        )
+        record_receipt(
+            db,
+            caller="agent",
+            tool_name="boresight_lookup_cve",
+            args={"cve_id": "CVE-2024-3400"},
+            result={"id": "CVE-2024-3400", "kev": True, "cvss": 10.0},
+            session_id=session_id,
+            message_id=msg2_id,
+            duration_ms=6,
+            summary="CVE-2024-3400 CISA KEV critical",
+        )
+    finally:
+        db.close()
+    return session_id
+
+
 @contextlib.contextmanager
 def _run_boresight_server(
     db_path: Path,
@@ -506,12 +614,14 @@ def _run_boresight_server(
     if state_db_path is not None:
         cmd.extend(["--state-db", str(state_db_path)])
 
+    log_path = work_dir / f"boresight_server_{port}.log"
+    log_fh = log_path.open("w+", encoding="utf-8")
     proc = subprocess.Popen(
         cmd,
         cwd=str(REPO_ROOT),
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdout=log_fh,
+        stderr=subprocess.STDOUT,
         text=True,
     )
     try:
@@ -519,8 +629,10 @@ def _run_boresight_server(
         ready = False
         while time.time() < deadline:
             if proc.poll() is not None:
-                out, err = proc.communicate(timeout=5)
-                raise RuntimeError(f"boresight serve exited early ({proc.returncode}):\n{out}\n{err}")
+                log_fh.flush()
+                log_fh.seek(0)
+                srv_out = log_fh.read()
+                raise RuntimeError(f"boresight serve exited early ({proc.returncode}):\n{srv_out}")
             try:
                 r = httpx.get(f"{url}/healthz", timeout=2.0)
                 if r.status_code == 200:
@@ -537,6 +649,7 @@ def _run_boresight_server(
             proc.wait(timeout=8)
         except subprocess.TimeoutExpired:
             proc.kill()
+        log_fh.close()
 
 
 def _attach_strict_monitors(
@@ -661,11 +774,32 @@ def _contrast_ratio(fg_str: str, bg_str: str) -> float:
     return (hi + 0.05) / (lo + 0.05)
 
 
-def _find_vendored_axe() -> Optional[Path]:
+def _require_vendored_axe() -> Path:
+    """Hard-fail if vendored axe-core is missing (zero silent skips!)."""
     for cand in AXE_CORE_CANDIDATES:
         if cand.is_file():
             return cand
-    return None
+    pytest.fail(
+        "Vendored axe-core bundle missing at frontend/node_modules/axe-core/axe.min.js "
+        "(run `cd frontend && npm ci` before running WCAG Playwright tests)."
+    )
+
+
+def _run_vendored_axe(page: Any, label: str, *, axe_source: Optional[str] = None) -> None:
+    """Inject vendored axe-core via CDP `page.evaluate(...)` (clean under strict `script-src 'self'` CSP)
+    and assert 0 critical & 0 serious WCAG 2.1 AA violations."""
+    src = axe_source if axe_source is not None else _require_vendored_axe().read_text(encoding="utf-8")
+    if not page.evaluate("() => Boolean(window.axe)"):
+        page.evaluate(src)
+    res = page.evaluate(
+        """async () => {
+            return await window.axe.run(document, {
+                runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'] }
+            });
+        }"""
+    )
+    bad = [v for v in res.get("violations", []) if v.get("impact") in ("critical", "serious")]
+    assert not bad, f"axe-core WCAG 2.1 AA violations on {label}: {json.dumps(bad, indent=2)}"
 
 
 # ===========================================================================
@@ -869,16 +1003,17 @@ def test_synthetic_five_lenses_url_deeplinks_back_forward_and_table_views(
 def test_synthetic_wcag_aa_dark_light_contrast_focus_trap_inert_polar_and_aria_sort(
     synthetic_server_url: str,
 ) -> None:
-    """Automated WCAG 2.1 AA checks across Dark Obsidian & Light Archival Vellum themes:
+    """Automated WCAG 2.1 AA checks across Dark Obsidian, Light Archival Vellum, 390x844 mobile & open modals/drawers:
+    - Mandatory offline vendored axe-core via CDP page.evaluate() under strict script-src 'self' CSP (0 critical/serious)
     - Computed token & text contrast ratios >= 4.5:1 + <meta name="color-scheme"> sync
     - Global Cmd/Ctrl+K opens FindModal, Tab focus trap stays inside, Escape restores focus
     - AnalystDrawer has inert when closed and removes inert when open
     - OpticalPolarLens SVG role="group", tabIndex=0, Enter keyboard activation
     - EnrichPage sortable column aria-sort transitions
-    - Optional offline vendored axe-core WCAG 2.1 AA scan (0 critical/serious violations)
     """
     pw_mod = _require_playwright_and_dist()
-    axe_path = _find_vendored_axe()
+    axe_path = _require_vendored_axe()
+    axe_source = axe_path.read_text(encoding="utf-8")
 
     def _audit_theme_tokens_and_meta(page: Any, expected_theme: str, route: str) -> None:
         info = page.evaluate(
@@ -936,27 +1071,13 @@ def test_synthetic_wcag_aa_dark_light_contrast_focus_trap_inert_polar_and_aria_s
             f"CTA --local-ink on --local failed WCAG AA ({expected_theme})"
         )
 
-    def _run_vendored_axe_if_present(page: Any, label: str) -> None:
-        if axe_path is None:
-            return
-        page.add_script_tag(path=str(axe_path))
-        res = page.evaluate(
-            """async () => {
-                return await window.axe.run(document, {
-                    runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'] }
-                });
-            }"""
-        )
-        bad = [v for v in res.get("violations", []) if v.get("impact") in ("critical", "serious")]
-        assert not bad, f"axe-core WCAG 2.1 AA violations on {label}: {json.dumps(bad, indent=2)}"
-
     with pw_mod.sync_playwright() as p:
         browser = _launch_chromium(p)
         page = browser.new_page(viewport={"width": 1440, "height": 900})
         log = _attach_strict_monitors(page, synthetic_server_url)
 
-        # 1) Dark Obsidian & Light Archival Vellum contrast + <meta name="color-scheme"> across key pages
-        for route in ("/", "/enrich", "/triage", "/workspace", "/browse"):
+        # 1) Dark Obsidian & Light Archival Vellum contrast + <meta name="color-scheme"> + mandatory axe-core
+        for route in ("/", "/enrich", "/triage", "/workspace", "/browse", "/analyst", "/system", "/report/999001"):
             resp = page.goto(f"{synthetic_server_url}{route}", wait_until="networkidle", timeout=30_000)
             _assert_strict_security_headers(resp, route)
             page.wait_for_timeout(150)
@@ -966,19 +1087,19 @@ def test_synthetic_wcag_aa_dark_light_contrast_focus_trap_inert_polar_and_aria_s
                 page.get_by_role("button", name="Switch to dark theme").click()
                 page.wait_for_timeout(100)
             _audit_theme_tokens_and_meta(page, "dark", route)
-            _run_vendored_axe_if_present(page, f"{route} (dark)")
+            _run_vendored_axe(page, f"{route} (dark)", axe_source=axe_source)
 
             # Toggle to light and re-audit
             page.get_by_role("button", name="Switch to light theme").click()
             page.wait_for_timeout(100)
             _audit_theme_tokens_and_meta(page, "light", route)
-            _run_vendored_axe_if_present(page, f"{route} (light)")
+            _run_vendored_axe(page, f"{route} (light)", axe_source=axe_source)
 
             # Restore dark theme cleanly
             page.get_by_role("button", name="Switch to dark theme").click()
             page.wait_for_timeout(80)
 
-        # 2) AnalystDrawer `inert` when closed vs open, and FindModal Ctrl+K + focus trap + focus restore
+        # 2) AnalystDrawer `inert` when closed vs open, and FindModal Ctrl+K + focus trap + focus restore + axe on open modals/drawers
         page.goto(f"{synthetic_server_url}/", wait_until="networkidle", timeout=30_000)
         page.wait_for_selector("canvas[aria-label*='Semantic Vector Atlas']", timeout=15_000)
 
@@ -1009,10 +1130,11 @@ def test_synthetic_wcag_aa_dark_light_contrast_focus_trap_inert_polar_and_aria_s
             )
             assert inside_drawer is False, "Keyboard Tab entered closed inert AnalystDrawer!"
 
-        # Open AnalystDrawer -> inert must be removed!
+        # Open AnalystDrawer -> lazy chunk mounts, inert must be removed & pass axe-core!
         analyst_btn = page.get_by_role("button", name="Analyst A")
         analyst_btn.click()
-        page.wait_for_timeout(150)
+        open_drawer = page.locator("aside[aria-label='Local ASMIE Analyst Drawer']:not([inert])")
+        open_drawer.wait_for(state="visible", timeout=10_000)
         drawer_state_open = page.evaluate(
             """() => {
                 const el = document.querySelector("aside[aria-label='Local ASMIE Analyst Drawer']");
@@ -1026,19 +1148,21 @@ def test_synthetic_wcag_aa_dark_light_contrast_focus_trap_inert_polar_and_aria_s
         assert drawer_state_open["inertProp"] is False and drawer_state_open["ariaHidden"] == "false", (
             f"Open AnalystDrawer must remove inert: {drawer_state_open}"
         )
+        _run_vendored_axe(page, "AnalystDrawer (open)", axe_source=axe_source)
         page.keyboard.press("Escape")
         page.wait_for_timeout(150)
         assert page.evaluate(
             "() => Boolean(document.querySelector(\"aside[aria-label='Local ASMIE Analyst Drawer']\")?.inert)"
         ) is True
 
-        # Focus Find button as trigger, press Ctrl+K to open FindModal, verify focus trap & Escape focus restore
+        # Focus Find button as trigger, press Ctrl+K to open FindModal, verify focus trap, axe-core & Escape focus restore
         find_trigger = page.get_by_role("button", name="Find F")
         find_trigger.focus()
         page.keyboard.press("Control+k")
         find_dialog = page.locator("div[role='dialog'][aria-label='Global Boresight Search']")
         find_dialog.wait_for(state="visible", timeout=10_000)
         assert find_dialog.get_attribute("aria-modal") == "true"
+        _run_vendored_axe(page, "FindModal (open)", axe_source=axe_source)
 
         for _ in range(18):
             page.keyboard.press("Tab")
@@ -1066,6 +1190,15 @@ def test_synthetic_wcag_aa_dark_light_contrast_focus_trap_inert_polar_and_aria_s
         restored_label = page.evaluate("() => (document.activeElement?.textContent || '').trim()")
         assert "Find" in restored_label, f"Focus was not restored to Find trigger after Escape: {restored_label!r}"
 
+        # ShortcutsModal open -> axe-core WCAG 2.1 AA
+        page.keyboard.press("?")
+        shortcuts_dlg = page.locator("div[role='dialog'][aria-label='Keyboard Shortcuts']")
+        shortcuts_dlg.wait_for(state="visible", timeout=10_000)
+        _run_vendored_axe(page, "ShortcutsModal (open)", axe_source=axe_source)
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(150)
+        assert shortcuts_dlg.count() == 0
+
         # Also verify Cmd/Ctrl+K works even while focused inside a text input on /browse
         page.goto(f"{synthetic_server_url}/browse", wait_until="networkidle", timeout=30_000)
         search_inp = page.locator("input[aria-label='Search reports']")
@@ -1077,7 +1210,7 @@ def test_synthetic_wcag_aa_dark_light_contrast_focus_trap_inert_polar_and_aria_s
         assert find_dialog.count() == 0
         assert page.evaluate("() => document.activeElement?.getAttribute('aria-label')") == "Search reports"
 
-        # 3) OpticalPolarLens keyboard-focusable SVG (role="group", tabIndex=0, Enter activation)
+        # 3) OpticalPolarLens keyboard-focusable SVG (role="group", tabIndex=0, Enter activation) + open IntelligenceRail axe
         page.goto(f"{synthetic_server_url}/?lens=polar", wait_until="networkidle", timeout=30_000)
         polar_svg = page.locator("svg[aria-label*='Optical Polar']")
         polar_svg.wait_for(state="visible", timeout=15_000)
@@ -1088,8 +1221,9 @@ def test_synthetic_wcag_aa_dark_light_contrast_focus_trap_inert_polar_and_aria_s
         page.keyboard.press("Enter")
         page.locator("aside[aria-label='Live Intelligence Rail']").wait_for(state="visible", timeout=10_000)
         page.get_by_text("ALL 18 CLASSES").first.wait_for(state="visible", timeout=10_000)
+        _run_vendored_axe(page, "IntelligenceRail (open)", axe_source=axe_source)
 
-        # 4) EnrichPage sortable headers with `aria-sort`
+        # 4) EnrichPage sortable headers with `aria-sort` + open PinToEngagementBtn dialog axe
         page.goto(f"{synthetic_server_url}/enrich", wait_until="networkidle", timeout=30_000)
         page.get_by_role("button", name="Load Sample Multi-Scanner Payload").click()
         page.get_by_text("CVE-2024-3400").first.wait_for(state="visible", timeout=20_000)
@@ -1105,6 +1239,21 @@ def test_synthetic_wcag_aa_dark_light_contrast_focus_trap_inert_polar_and_aria_s
 
         epss_th.get_by_role("button").click()
         assert epss_th.get_attribute("aria-sort") == "ascending"
+
+        page.get_by_role("button", name="Pin to Engagement").click()
+        pin_dlg = page.locator("div[role='dialog'][aria-label='Pin to Engagement']")
+        pin_dlg.wait_for(state="visible", timeout=10_000)
+        _run_vendored_axe(page, "PinToEngagementBtn dialog (open)", axe_source=axe_source)
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(150)
+
+        # 5) 390x844 mobile viewport mandatory axe-core WCAG 2.1 AA sweep
+        page.set_viewport_size({"width": 390, "height": 844})
+        for m_route in ("/", "/enrich", "/triage", "/workspace", "/browse"):
+            resp = page.goto(f"{synthetic_server_url}{m_route}", wait_until="networkidle", timeout=30_000)
+            _assert_strict_security_headers(resp, f"mobile-390x844 {m_route}")
+            page.wait_for_timeout(200)
+            _run_vendored_axe(page, f"mobile-390x844 {m_route}", axe_source=axe_source)
 
         _collect_csp_violations(page, log)
         browser.close()
@@ -1274,12 +1423,15 @@ def test_synthetic_degraded_embedder_only_deterministic_triage(synthetic_server_
 
 @pytest.mark.synthetic
 def test_synthetic_api_token_auth_modal_unlock_and_healthz(tmp_path: Path) -> None:
-    """Verify BORESIGHT_API_TOKEN:
+    """Verify BORESIGHT_API_TOKEN (UX-P0-03 & UX-P0-06):
     - /healthz works without token (200 OK) while /api/v1/system/health returns 401
-    - SPA triggers TokenModal on 401
-    - Entering the token unlocks /api/v1/system/health AND Command Deck cleanly
+    - SPA triggers TokenModal on 401 and TokenModal passes real vendored axe-core WCAG 2.1 AA
+    - Pre-validation rejects invalid tokens with an inline role=alert error without closing or losing page state
+    - Valid token unlock is non-destructive (preserves typed form input without remounting route)
+    - Valid token unlocks /api/v1/system/health AND Command Deck cleanly
     """
     pw_mod = _require_playwright_and_dist()
+    axe_source = _require_vendored_axe().read_text(encoding="utf-8")
     db_path = _build_synthetic_db(tmp_path / "boresight.db")
     secret_tok = "bs-wave2-qa-token-98765"
 
@@ -1295,8 +1447,75 @@ def test_synthetic_api_token_auth_modal_unlock_and_healthz(tmp_path: Path) -> No
 
         with pw_mod.sync_playwright() as p:
             browser = _launch_chromium(p)
-            page = browser.new_page(viewport={"width": 1440, "height": 900})
-            log = _attach_strict_monitors(page, url, allow_api_statuses=(401,))
+
+            # Part A: Pre-validation & non-destructive unlock preserving typed /triage draft state
+            ctx_a = browser.new_context(viewport={"width": 1440, "height": 900})
+            page = ctx_a.new_page()
+            log_a = _attach_strict_monitors(page, url, allow_api_statuses=(401,))
+
+            resp_t = page.goto(f"{url}/triage", wait_until="networkidle", timeout=30_000)
+            _assert_strict_security_headers(resp_t, "/triage (token auth)")
+
+            token_dlg = page.locator("div[role='dialog'][aria-labelledby='token-modal-title']")
+            token_dlg.wait_for(state="visible", timeout=10_000)
+            _run_vendored_axe(page, "TokenModal (open)", axe_source=axe_source)
+
+            # Dismiss TokenModal temporarily and type an unsaved draft on /triage
+            token_dlg.get_by_role("button", name="Cancel").click()
+            token_dlg.wait_for(state="hidden", timeout=10_000)
+
+            sentinel_title = "Unsaved SSRF Draft Preserved Across Token Unlock"
+            sentinel_desc = "Webhook 302 redirect reaches 169.254.169.254 metadata endpoint."
+            page.locator("#t-title").fill(sentinel_title)
+            page.locator("#t-desc").fill(sentinel_desc)
+
+            # Trigger 401 via protected POST /api/v1/triage -> opens TokenModal
+            page.get_by_role("button", name="Run Pre-Report Triage →").click()
+            token_dlg.wait_for(state="visible", timeout=10_000)
+
+            # Invalid token pre-validation shows inline error without closing modal or losing draft
+            page.locator("#bs-api-token-input").fill("invalid-token-should-fail-401")
+            page.get_by_role("button", name="Unlock Local Session").click()
+            err_alerts = token_dlg.locator("[role='alert']")
+            page.wait_for_timeout(300)
+            assert token_dlg.is_visible(), "TokenModal closed despite invalid token!"
+            assert err_alerts.count() >= 1
+            assert any(
+                "401" in txt or "invalid" in txt.lower() or "unauthorized" in txt.lower()
+                for txt in err_alerts.all_inner_texts()
+            ), f"Expected inline invalid-token error alert, got: {err_alerts.all_inner_texts()}"
+            assert page.locator("#t-title").input_value() == sentinel_title
+            assert page.locator("#t-desc").input_value() == sentinel_desc
+
+            # Valid token unlock is non-destructive: closes modal and preserves typed form state
+            page.locator("#bs-api-token-input").fill(secret_tok)
+            with page.expect_response(
+                lambda r: r.url.endswith("/api/v1/system/health") and r.status == 200, timeout=15_000
+            ):
+                page.get_by_role("button", name="Unlock Local Session").click()
+            token_dlg.wait_for(state="hidden", timeout=10_000)
+
+            assert page.locator("#t-title").input_value() == sentinel_title, (
+                "Non-destructive TokenModal unlock failed: #t-title was cleared/remounted!"
+            )
+            assert page.locator("#t-desc").input_value() == sentinel_desc, (
+                "Non-destructive TokenModal unlock failed: #t-desc was cleared/remounted!"
+            )
+
+            # Re-submitting preserved draft now succeeds 200 OK
+            with page.expect_response(
+                lambda r: r.url.endswith("/api/v1/triage") and r.status == 200, timeout=20_000
+            ):
+                page.get_by_role("button", name="Run Pre-Report Triage →").click()
+            page.get_by_text("mode: deterministic").first.wait_for(state="visible", timeout=15_000)
+
+            _collect_csp_violations(page, log_a)
+            ctx_a.close()
+
+            # Part B: Fresh context unlocking directly on Command Deck (`/`)
+            ctx_b = browser.new_context(viewport={"width": 1440, "height": 900})
+            page_b = ctx_b.new_page()
+            log_b = _attach_strict_monitors(page_b, url, allow_api_statuses=(401,))
 
             def _track_unlock(resp) -> None:
                 if resp.url.endswith("/api/v1/system/health"):
@@ -1304,52 +1523,60 @@ def test_synthetic_api_token_auth_modal_unlock_and_healthz(tmp_path: Path) -> No
                 elif "/api/semantic-map" in resp.url:
                     sem_statuses.append(resp.status)
 
-            page.on("response", _track_unlock)
+            page_b.on("response", _track_unlock)
 
-            resp = page.goto(f"{url}/", wait_until="networkidle", timeout=30_000)
+            resp = page_b.goto(f"{url}/", wait_until="networkidle", timeout=30_000)
             _assert_strict_security_headers(resp, "/ (token auth)")
 
-            # TokenModal opens automatically on 401
-            token_dlg = page.locator("div[role='dialog'][aria-labelledby='token-modal-title']")
-            token_dlg.wait_for(state="visible", timeout=10_000)
+            token_dlg_b = page_b.locator("div[role='dialog'][aria-labelledby='token-modal-title']")
+            token_dlg_b.wait_for(state="visible", timeout=10_000)
             assert 401 in health_statuses
 
-            # Enter bearer token and unlock, waiting cleanly for Command Deck /api/semantic-map 200
-            page.locator("#bs-api-token-input").fill(secret_tok)
-            with page.expect_response(
+            page_b.locator("#bs-api-token-input").fill(secret_tok)
+            with page_b.expect_response(
                 lambda r: "/api/semantic-map" in r.url and r.status == 200, timeout=15_000
             ):
-                page.get_by_role("button", name="Unlock Local Session").click()
-            token_dlg.wait_for(state="hidden", timeout=10_000)
+                page_b.get_by_role("button", name="Unlock Local Session").click()
+            token_dlg_b.wait_for(state="hidden", timeout=10_000)
 
-            # Both /api/v1/system/health AND Command Deck Semantic Map must unlock cleanly to 200!
-            page.wait_for_selector("canvas[aria-label*='Semantic Vector Atlas']", timeout=15_000)
-            page.wait_for_timeout(300)
+            page_b.wait_for_selector("canvas[aria-label*='Semantic Vector Atlas']", timeout=15_000)
+            page_b.wait_for_timeout(300)
             assert 200 in health_statuses, f"/api/v1/system/health did not succeed after token unlock: {health_statuses}"
             assert 200 in sem_statuses, (
                 f"Command Deck /api/semantic-map did not auto-unlock after TokenModal submit: {sem_statuses}"
             )
-            assert page.get_by_text("Local Boresight Backend Offline").count() == 0
+            assert page_b.get_by_text("Local Boresight Backend Offline").count() == 0
 
-            _collect_csp_violations(page, log)
+            _collect_csp_violations(page_b, log_b)
+            ctx_b.close()
             browser.close()
 
-        _assert_clean_monitors(log, allow_console_substrings=("401", "Unauthorized"))
+        _assert_clean_monitors(log_a, allow_console_substrings=("401", "Unauthorized"))
+        _assert_clean_monitors(log_b, allow_console_substrings=("401", "Unauthorized"))
 
 
 @pytest.mark.synthetic
 def test_synthetic_operator_workflows_e2e_enrich_triage_workspace_system_browse(tmp_path: Path) -> None:
-    """End-to-end verification of all new Wave 1 operator workflows on isolated corpus + state DB:
-    - /enrich: Policy Gate (fail_on, epss_threshold_pct), limit=3, CSV download, Pin to Engagement, Baseline Diff (NEW/FIXED/ESCALATED)
-    - /triage: 5-platform template switcher + interactive CVSS 3.1 calculator updating severity
-    - /workspace: Create engagement, view pinned artifacts, delete cleanly
-    - /system: Safe Local Ops cards (Run Doctor, Verify Pack, Inspect Models, Verify Chain)
-    - /browse: Custom Notes initial count on load, Create -> Edit -> Confirm Delete
+    """End-to-end verification of all Pass-2 operator workflows on isolated corpus + state DB:
+    - UX-P0-01: Zero `[object Object]` on `/system` (Run Doctor) and `/enrich` (Policy Gate FAIL)
+    - UX-P0-02: `/enrich` Baseline Diff with persisting KEV + `fail_on=kev` (`fail_on_new=False`) -> FAIL,
+      visible escalation Delta/Reason (not `-`), Diff CSV download, and Pin button
+    - UX-P0-05: `/triage` CVSS 3.1 vector/score in rendered & exported draft, post-run template preservation
+      with `Re-render as ...`, and Jira clean Markdown preview + `Copy Jira Wiki`
+    - UX-P1-03, UX-P2-04, UX-P2-05: `/workspace` PATCH edit, artifact DELETE unpin, SVG scan trend chart,
+      and signed `.zip` bundle download (`POST /api/v1/engagements/{slug}/bundle`)
+    - `/browse`: Custom Notes initial count on load, Create -> Edit -> Confirm Delete
     """
     pw_mod = _require_playwright_and_dist()
+    axe_source = _require_vendored_axe().read_text(encoding="utf-8")
     db_path = _build_synthetic_db(tmp_path / "boresight.db")
     state_db_path = tmp_path / "boresight_state.db"
 
+    # Baseline vs Current designed to exercise ALL 4 buckets with persisting KEV and ZERO net-new KEVs:
+    # - CVE-2021-41773 (KEV): PERSISTING (proves fail_on=kev with fail_on_new=False fails on persisting KEV!)
+    # - CVE-2023-22515 (KEV): FIXED
+    # - webhook-ssrf-redirect (medium -> critical): ESCALATED (must show non-dash Delta / Reason)
+    # - CVE-2025-11111 (medium, non-KEV): NEW
     baseline_scan = "\n".join(
         [
             json.dumps(
@@ -1362,6 +1589,18 @@ def test_synthetic_operator_workflows_e2e_enrich_triage_workspace_system_browse(
                     },
                     "host": "https://static.edge.example",
                     "matched-at": "https://static.edge.example/cgi-bin/.%2e/etc/passwd",
+                }
+            ),
+            json.dumps(
+                {
+                    "template-id": "CVE-2023-22515",
+                    "info": {
+                        "name": "Atlassian Confluence Broken Access Control Privilege Escalation",
+                        "severity": "critical",
+                        "classification": {"cve-id": ["CVE-2023-22515"], "cwe-id": ["CWE-284"]},
+                    },
+                    "host": "https://wiki.internal.example",
+                    "matched-at": "https://wiki.internal.example/server-info.action",
                 }
             ),
             json.dumps(
@@ -1382,14 +1621,26 @@ def test_synthetic_operator_workflows_e2e_enrich_triage_workspace_system_browse(
         [
             json.dumps(
                 {
-                    "template-id": "CVE-2024-3400",
+                    "template-id": "CVE-2021-41773",
                     "info": {
-                        "name": "PAN-OS GlobalProtect Arbitrary File Creation & Command Injection",
-                        "severity": "critical",
-                        "classification": {"cve-id": ["CVE-2024-3400"], "cwe-id": ["CWE-77"]},
+                        "name": "Apache HTTP Server 2.4.49 Path Traversal and File Disclosure",
+                        "severity": "high",
+                        "classification": {"cve-id": ["CVE-2021-41773"], "cwe-id": ["CWE-22"]},
                     },
-                    "host": "https://vpn.edge.example",
-                    "matched-at": "https://vpn.edge.example/ssl-vpn/hipreport.esp",
+                    "host": "https://static.edge.example",
+                    "matched-at": "https://static.edge.example/cgi-bin/.%2e/etc/passwd",
+                }
+            ),
+            json.dumps(
+                {
+                    "template-id": "CVE-2025-11111",
+                    "info": {
+                        "name": "Acme Widget Medium Exposure",
+                        "severity": "medium",
+                        "classification": {"cve-id": ["CVE-2025-11111"], "cwe-id": ["CWE-200"]},
+                    },
+                    "host": "https://admin.acme.example",
+                    "matched-at": "https://admin.acme.example/diag",
                 }
             ),
             json.dumps(
@@ -1408,6 +1659,7 @@ def test_synthetic_operator_workflows_e2e_enrich_triage_workspace_system_browse(
     )
 
     enrich_req_bodies: List[Dict[str, Any]] = []
+    enrich_diff_req_bodies: List[Dict[str, Any]] = []
     triage_req_bodies: List[Dict[str, Any]] = []
 
     with _run_boresight_server(
@@ -1425,6 +1677,11 @@ def test_synthetic_operator_workflows_e2e_enrich_triage_workspace_system_browse(
                         enrich_req_bodies.append(json.loads(req.post_data or "{}"))
                     except Exception:
                         pass
+                elif req.method == "POST" and req.url.endswith("/api/v1/enrich/diff"):
+                    try:
+                        enrich_diff_req_bodies.append(json.loads(req.post_data or "{}"))
+                    except Exception:
+                        pass
                 elif req.method == "POST" and req.url.endswith("/api/v1/triage"):
                     try:
                         triage_req_bodies.append(json.loads(req.post_data or "{}"))
@@ -1433,11 +1690,10 @@ def test_synthetic_operator_workflows_e2e_enrich_triage_workspace_system_browse(
 
             page.on("request", _capture_req)
 
-            # ---- 1) /enrich: Policy Gate, limit=3, CSV download, Pin to Engagement, Baseline Diff ----
+            # ---- 1) /enrich: Policy Gate (UX-P0-01), CSV download, Pin, Baseline Diff (UX-P0-02) ----
             resp = page.goto(f"{url}/enrich", wait_until="networkidle", timeout=30_000)
             _assert_strict_security_headers(resp, "/enrich")
 
-            # Assert default Precedents / finding == 3, configure fail_on=kev & epss=70
             assert page.locator("select[aria-label='Precedents per finding']").input_value() == "3"
             page.locator("select[aria-label='CI Policy Gate threshold']").select_option("kev")
             page.locator("input[aria-label='EPSS threshold percentage']").fill("70")
@@ -1447,6 +1703,13 @@ def test_synthetic_operator_workflows_e2e_enrich_triage_workspace_system_browse(
             assert enrich_req_bodies and enrich_req_bodies[-1].get("limit") == 3
             assert enrich_req_bodies[-1].get("fail_on") == "kev"
             assert enrich_req_bodies[-1].get("epss_threshold_pct") == 70
+
+            # UX-P0-01: Zero [object Object] on /enrich when Policy Gate returns FAIL
+            enrich_body_txt = page.inner_text("body")
+            assert "[object Object]" not in enrich_body_txt, (
+                f"UX-P0-01 regression: '[object Object]' rendered on /enrich Policy Gate FAIL!\n{enrich_body_txt[:1500]}"
+            )
+            assert "CVE-2024-3400" in enrich_body_txt
 
             # CSV export triggers valid downloadable .csv
             with page.expect_download(timeout=10_000) as dl_info:
@@ -1458,7 +1721,7 @@ def test_synthetic_operator_workflows_e2e_enrich_triage_workspace_system_browse(
             csv_text = csv_path.read_text(encoding="utf-8")
             assert "CVE-2024-3400" in csv_text and "Priority" in csv_text
 
-            # Pin to Engagement from /enrich
+            # Pin 1st enrichment run to Engagement from /enrich
             page.get_by_role("button", name="Pin to Engagement").click()
             pin_dlg = page.locator("div[role='dialog'][aria-label='Pin to Engagement']")
             pin_dlg.wait_for(state="visible", timeout=10_000)
@@ -1466,22 +1729,62 @@ def test_synthetic_operator_workflows_e2e_enrich_triage_workspace_system_browse(
             pin_dlg.get_by_role("button", name="Save Pin").click()
             page.get_by_text("Pinned to wave2-qa-enrich-pin").first.wait_for(state="visible", timeout=10_000)
 
-            # Compare vs Baseline (Diff) tab: NEW + FIXED + ESCALATED
+            # UX-P0-02: Compare vs Baseline (Diff) with persisting KEV + fail_on=kev (fail_on_new=False)
             page.get_by_role("tab", name="Compare vs Baseline (Diff)").click()
+            fail_new_cb = page.locator("input[type='checkbox']")
+            assert not fail_new_cb.is_checked(), "Expected fail_on_new checkbox unchecked by default"
+            page.locator("select[aria-label='CI Policy Gate threshold']").select_option("kev")
             page.locator("textarea[aria-label='Baseline scan payload']").fill(baseline_scan)
             page.locator("textarea[aria-label='Scanner payload content']").fill(current_scan)
             page.get_by_role("button", name="Compare vs Baseline →").click()
+
             diff_sec = page.locator("section[aria-label='Scan Baseline Diff Results']")
             diff_sec.wait_for(state="visible", timeout=20_000)
-            diff_txt = diff_sec.inner_text()
-            assert "1 New" in diff_txt and "1 Escalated" in diff_txt and "1 Fixed" in diff_txt, (
-                f"Expected 1 New, 1 Escalated, 1 Fixed in diff results:\n{diff_txt}"
-            )
-            assert diff_sec.locator("tbody").get_by_text("NEW", exact=True).count() >= 1
-            assert diff_sec.locator("tbody").get_by_text("ESCALATED", exact=True).count() >= 1
-            assert diff_sec.locator("tbody").get_by_text("FIXED", exact=True).count() >= 1
+            assert enrich_diff_req_bodies and enrich_diff_req_bodies[-1].get("fail_on") == "kev"
+            assert enrich_diff_req_bodies[-1].get("fail_on_new") is False
 
-            # ---- 2) /triage: 5-platform template switcher + interactive CVSS 3.1 calculator ----
+            diff_txt = diff_sec.inner_text()
+            assert "[object Object]" not in diff_txt, (
+                f"UX-P0-01 regression: '[object Object]' rendered on /enrich Diff banner!\n{diff_txt}"
+            )
+            assert "POLICY GATE: FAIL" in diff_txt, (
+                f"UX-P0-02 failure: Persisting KEV with fail_on=kev (fail_on_new=False) did not FAIL!\n{diff_txt}"
+            )
+            assert (
+                "1 New" in diff_txt
+                and "1 Escalated" in diff_txt
+                and "1 Fixed" in diff_txt
+                and "1 Persisting" in diff_txt
+            ), f"Expected 1 New, 1 Escalated, 1 Fixed, 1 Persisting in diff results:\n{diff_txt}"
+
+            # Assert ESCALATED row displays real Delta / Reason (NOT "-")
+            esc_row = diff_sec.locator("tbody tr").filter(
+                has=page.get_by_text("ESCALATED", exact=True)
+            ).first
+            esc_row.wait_for(state="visible", timeout=10_000)
+            esc_delta_txt = esc_row.locator("td").nth(5).inner_text().strip()
+            assert esc_delta_txt and esc_delta_txt != "-", (
+                f"UX-P0-02 failure: ESCALATED row Delta/Reason was empty or '-': {esc_delta_txt!r}"
+            )
+
+            # Assert Diff CSV download works and contains diff rows
+            with page.expect_download(timeout=10_000) as diff_dl_info:
+                diff_sec.get_by_role("button", name="Download Diff .csv").click()
+            diff_dl = diff_dl_info.value
+            assert diff_dl.suggested_filename.endswith(".csv")
+            diff_csv_path = tmp_path / diff_dl.suggested_filename
+            diff_dl.save_as(str(diff_csv_path))
+            diff_csv_txt = diff_csv_path.read_text(encoding="utf-8")
+            assert "ESCALATED" in diff_csv_txt and "CVE-2021-41773" in diff_csv_txt
+
+            # Assert Diff Pin button pins 2nd enrich run to existing engagement (enabling SVG trend chart!)
+            diff_sec.get_by_role("button", name="Pin to Engagement").click()
+            pin_dlg_diff = page.locator("div[role='dialog'][aria-label='Pin to Engagement']")
+            pin_dlg_diff.wait_for(state="visible", timeout=10_000)
+            pin_dlg_diff.get_by_role("button", name="Save Pin").click()
+            diff_sec.get_by_text("Pinned to wave2-qa-enrich-pin").first.wait_for(state="visible", timeout=10_000)
+
+            # ---- 2) /triage: CVSS 3.1 in draft, post-run template preservation + Re-render, Jira Markdown + Copy Jira Wiki (UX-P0-05) ----
             page.goto(f"{url}/triage", wait_until="networkidle", timeout=30_000)
             tpl_sel = page.locator("#t-tpl")
             tpl_values = tpl_sel.locator("option").evaluate_all("els => els.map(e => e.value)")
@@ -1489,7 +1792,7 @@ def test_synthetic_operator_workflows_e2e_enrich_triage_workspace_system_browse(
                 f"Expected all 5 triage templates, got {tpl_values}"
             )
 
-            # Interactive CVSS 3.1 calculator updates severity_claim dynamically
+            page.get_by_role("button", name="Load Example SSRF Finding").click()
             page.get_by_role("button", name="CVSS 3.1 Calculator").click()
             cvss_box = page.locator("section[aria-label='Offline CVSS 3.1 Base Score Calculator']")
             cvss_box.wait_for(state="visible", timeout=10_000)
@@ -1501,8 +1804,62 @@ def test_synthetic_operator_workflows_e2e_enrich_triage_workspace_system_browse(
             cvss_box.locator("div[role='group'][aria-label='Availability (A)']").get_by_role("button", name="High", exact=True).click()
             assert "10.0 (CRITICAL)" in cvss_box.inner_text()
             assert page.locator("#t-sev").input_value() == "critical"
+            expected_cvss_vec = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H"
+            assert expected_cvss_vec in cvss_box.inner_text()
 
-            # Lower to AV=Physical, Scope=Unchanged, C=Low, I=None, A=None -> LOW
+            # Run triage with template=h1 and active CVSS calculator
+            tpl_sel.select_option("h1")
+            page.get_by_role("button", name="Run Pre-Report Triage →").click()
+            h1_draft_tab = page.get_by_role("tab", name="Submission-Ready Draft (H1)")
+            h1_draft_tab.wait_for(state="visible", timeout=15_000)
+            assert triage_req_bodies[-1].get("template") == "h1"
+            assert triage_req_bodies[-1].get("cvss_vector") == expected_cvss_vec
+            assert triage_req_bodies[-1].get("cvss_score") == 10.0
+
+            # Switch to Draft tab -> verify CVSS vector & score in rendered draft AND downloaded .md export
+            h1_draft_tab.click()
+            page.get_by_text("SUBMISSION-READY H1 FINDING DRAFT").first.wait_for(state="visible", timeout=10_000)
+            draft_txt = page.inner_text("main")
+            assert expected_cvss_vec in draft_txt and "10.0" in draft_txt, (
+                f"UX-P0-05 failure: CVSS 3.1 vector/score missing in rendered draft:\n{draft_txt[:1500]}"
+            )
+            with page.expect_download(timeout=10_000) as md_dl_info:
+                page.get_by_role("button", name="Download .md").click()
+            md_dl = md_dl_info.value
+            md_path = tmp_path / md_dl.suggested_filename
+            md_dl.save_as(str(md_path))
+            exported_md_txt = md_path.read_text(encoding="utf-8")
+            assert expected_cvss_vec in exported_md_txt and "10.0" in exported_md_txt, (
+                f"UX-P0-05 failure: CVSS 3.1 vector/score missing in exported draft .md:\n{exported_md_txt[:1500]}"
+            )
+
+            # Switch template selector post-run to jira WITHOUT re-running yet -> preserves H1 label & offers Re-render
+            tpl_sel.select_option("jira")
+            page.wait_for_timeout(150)
+            assert page.get_by_role("tab", name="Submission-Ready Draft (H1)").is_visible(), (
+                "UX-P0-05 failure: Switching template post-run mutated Draft tab label before re-render!"
+            )
+            assert page.get_by_text("SUBMISSION-READY H1 FINDING DRAFT").first.is_visible()
+            rerender_btn = page.get_by_role("button", name="Re-render as JIRA")
+            rerender_btn.wait_for(state="visible", timeout=10_000)
+
+            # Click Re-render as JIRA -> updates to Jira draft with clean Markdown preview + Copy Jira Wiki button
+            rerender_btn.click()
+            page.get_by_role("tab", name="Submission-Ready Draft (JIRA)").wait_for(state="visible", timeout=15_000)
+            page.get_by_text("SUBMISSION-READY JIRA FINDING DRAFT").first.wait_for(state="visible", timeout=10_000)
+            assert triage_req_bodies[-1].get("template") == "jira"
+            assert page.get_by_role("button", name="Copy Jira Wiki").first.is_visible()
+
+            jira_preview_txt = page.locator("section").filter(
+                has=page.get_by_text("SUBMISSION-READY JIRA FINDING DRAFT")
+            ).inner_text()
+            assert "h2." not in jira_preview_txt and "{code" not in jira_preview_txt, (
+                f"UX-P0-05 failure: Raw Jira wiki syntax leaked into Markdown preview:\n{jira_preview_txt[:1200]}"
+            )
+            assert expected_cvss_vec in jira_preview_txt
+            _run_vendored_axe(page, "/triage populated draft (Jira + CVSS)", axe_source=axe_source)
+
+            # Lower CVSS to AV=Physical, Scope=Unchanged, C=Low, I=None, A=None -> LOW
             cvss_box.locator("div[role='group'][aria-label='Attack Vector (AV)']").get_by_role("button", name="Physical", exact=True).click()
             cvss_box.locator("div[role='group'][aria-label='Scope (S)']").get_by_role("button", name="Unchanged", exact=True).click()
             cvss_box.locator("div[role='group'][aria-label='Confidentiality (C)']").get_by_role("button", name="Low", exact=True).click()
@@ -1510,25 +1867,84 @@ def test_synthetic_operator_workflows_e2e_enrich_triage_workspace_system_browse(
             cvss_box.locator("div[role='group'][aria-label='Availability (A)']").get_by_role("button", name="None", exact=True).click()
             assert page.locator("#t-sev").input_value() == "low"
 
-            # Exercise template switching (bugcrowd & jira) in deterministic triage
-            page.get_by_role("button", name="Load Example SSRF Finding").click()
-            for tpl_id in ("bugcrowd", "jira"):
-                tpl_sel.select_option(tpl_id)
-                page.get_by_role("button", name="Run Pre-Report Triage →").click()
-                page.get_by_role("tab", name=f"Submission-Ready Draft ({tpl_id.upper()})").wait_for(
-                    state="visible", timeout=15_000
-                )
-                assert triage_req_bodies[-1].get("template") == tpl_id
-                page.get_by_role("tab", name=f"Submission-Ready Draft ({tpl_id.upper()})").click()
-                page.get_by_text(f"SUBMISSION-READY {tpl_id.upper()} FINDING DRAFT").first.wait_for(
-                    state="visible", timeout=10_000
-                )
-
-            # ---- 3) /workspace: verify pinned enrich artifact, create engagement, pin note, delete cleanly ----
-            page.goto(f"{url}/workspace", wait_until="networkidle", timeout=30_000)
+            # ---- 3) /workspace: SVG trend chart (UX-P2-04), PATCH edit (UX-P1-03), signed .zip bundle (UX-P2-05), artifact unpin DELETE ----
+            page.goto(f"{url}/workspace/wave2-qa-enrich-pin", wait_until="networkidle", timeout=30_000)
             page.get_by_text("Wave2 QA Enrich Pin").first.wait_for(state="visible", timeout=10_000)
+            page.get_by_text("Pinned Artifacts (2)").first.wait_for(state="visible", timeout=10_000)
+
+            # UX-P2-04: SVG Scan & Remediation History trend chart rendered for the 2 pinned enrichment runs
+            trend_sec = page.locator("section[aria-label='Engagement Scan History Trend']")
+            trend_sec.wait_for(state="visible", timeout=10_000)
+            trend_svg = trend_sec.locator("svg[role='img'][aria-label*='Scan trend across 2 pinned enrichment runs']")
+            trend_svg.wait_for(state="visible", timeout=10_000)
+            assert trend_svg.locator("polyline").count() >= 1
+            assert trend_svg.locator("circle").count() >= 6
+            _run_vendored_axe(page, "/workspace populated (pinned artifacts + trend chart)", axe_source=axe_source)
+
+            # UX-P1-03: Edit Engagement Metadata via PATCH /api/v1/engagements/{slug}
+            page.get_by_role("button", name="Edit Details").click()
+            page.locator("#edit-eng-name").fill("Wave2 QA Enrich Pin Updated")
+            page.locator("#edit-eng-status").select_option("completed")
+            page.locator("#edit-eng-prog").fill("Shopify")
+            page.locator("#edit-eng-scope").fill("vpn.edge.example, api.app.example")
+            page.locator("#edit-eng-notes").fill("Updated metadata via PATCH E2E verification.")
+            with page.expect_response(
+                lambda r: r.request.method == "PATCH"
+                and r.url.endswith("/api/v1/engagements/wave2-qa-enrich-pin")
+                and r.status == 200,
+                timeout=15_000,
+            ):
+                page.get_by_role("button", name="Save Changes").click()
+            page.get_by_text('Updated engagement "Wave2 QA Enrich Pin Updated".').first.wait_for(
+                state="visible", timeout=10_000
+            )
+            page.reload(wait_until="networkidle", timeout=30_000)
+            page.get_by_text("Wave2 QA Enrich Pin Updated").first.wait_for(state="visible", timeout=10_000)
+            assert "completed" in page.inner_text("main").lower()
+            assert "Updated metadata via PATCH E2E verification." in page.inner_text("main")
+
+            # UX-P2-05: Signed Offline Bundle Download via POST /api/v1/engagements/{slug}/bundle
+            with page.expect_response(
+                lambda r: r.request.method == "POST"
+                and r.url.endswith("/api/v1/engagements/wave2-qa-enrich-pin/bundle")
+                and r.status == 200,
+                timeout=20_000,
+            ), page.expect_download(timeout=20_000) as bundle_dl_info:
+                page.get_by_role("button", name="Download Signed Bundle (.zip)").click()
+            bundle_dl = bundle_dl_info.value
+            assert bundle_dl.suggested_filename.endswith(".zip")
+            bundle_path = tmp_path / bundle_dl.suggested_filename
+            bundle_dl.save_as(str(bundle_path))
+            with zipfile.ZipFile(bundle_path, "r") as zf:
+                names = set(zf.namelist())
+                for req_member in (
+                    "executive_report.md",
+                    "executive_report.html",
+                    "engagement.json",
+                    "findings.sarif.json",
+                    "receipts_ledger.json",
+                    "bundle_manifest.json",
+                    "SHA256SUMS",
+                    "verify_bundle.py",
+                ):
+                    assert req_member in names, f"Signed bundle missing {req_member}; got {sorted(names)}"
+                html_report = zf.read("executive_report.html").decode("utf-8")
+                assert EXTERNAL_CDN_RE.search(html_report) is None, "External CDN found in bundle executive_report.html"
+                assert "Wave2 QA Enrich Pin Updated" in html_report
+
+            # UX-P1-03: Artifact Unpin via DELETE /api/v1/engagements/{slug}/artifacts/{id}
+            page.get_by_role("button", name="Unpin", exact=True).first.click()
+            with page.expect_response(
+                lambda r: r.request.method == "DELETE"
+                and "/api/v1/engagements/wave2-qa-enrich-pin/artifacts/" in r.url
+                and r.status == 200,
+                timeout=15_000,
+            ):
+                page.get_by_role("button", name="Remove", exact=True).click()
+            page.get_by_text("Removed artifact from engagement.").first.wait_for(state="visible", timeout=10_000)
             page.get_by_text("Pinned Artifacts (1)").first.wait_for(state="visible", timeout=10_000)
 
+            # Create a second engagement, pin an artifact, and delete both engagements cleanly
             page.locator("#eng-name").fill("Wave2 Smoke Workspace")
             page.locator("#eng-prog").fill("Shopify")
             page.locator("#eng-scope").fill("api.shopify.test, checkout.shopify.test")
@@ -1542,19 +1958,22 @@ def test_synthetic_operator_workflows_e2e_enrich_triage_workspace_system_browse(
             page.get_by_role("button", name="Pin Artifact to Workspace").click()
             page.get_by_text("Pinned SSRF Proof").first.wait_for(state="visible", timeout=10_000)
 
-            # Delete both test engagements cleanly
-            for eng_name in ("Wave2 Smoke Workspace", "Wave2 QA Enrich Pin"):
+            for eng_name in ("Wave2 Smoke Workspace", "Wave2 QA Enrich Pin Updated"):
                 page.locator(f"button[aria-label='Delete engagement {eng_name}']").click()
                 page.get_by_role("button", name="Confirm", exact=True).click()
                 page.wait_for_timeout(300)
             page.get_by_text("Engagements (0)").first.wait_for(state="visible", timeout=10_000)
 
-            # ---- 4) /system: Safe Local Ops cards (Run Doctor, Verify Pack, Inspect Models, Verify Chain) ----
+            # ---- 4) /system: Safe Local Ops cards + UX-P0-01 zero [object Object] ----
             page.goto(f"{url}/system", wait_until="networkidle", timeout=30_000)
             page.get_by_text("Safe Offline Local Operations").first.wait_for(state="visible", timeout=10_000)
 
             page.get_by_role("button", name="Run Doctor").click()
             page.locator("text=/ALL CHECKS PASSED|ISSUES DETECTED/").first.wait_for(state="visible", timeout=15_000)
+            sys_body_txt = page.inner_text("body")
+            assert "[object Object]" not in sys_body_txt, (
+                f"UX-P0-01 regression: '[object Object]' rendered on /system after Run Doctor!\n{sys_body_txt[:2000]}"
+            )
 
             page.get_by_role("button", name="Verify Pack").click()
             page.locator("text=/PACK SHA-256 VERIFIED|PACK CHECK FAILED/").first.wait_for(
@@ -1566,6 +1985,7 @@ def test_synthetic_operator_workflows_e2e_enrich_triage_workspace_system_browse(
 
             page.get_by_role("button", name="Verify Chain").click()
             page.get_by_text(re.compile(r"CHAIN VERIFIED")).first.wait_for(state="visible", timeout=15_000)
+            _run_vendored_axe(page, "/system populated (Doctor + Models + Chain)", axe_source=axe_source)
 
             # ---- 5) /browse: Custom Notes count on load, Create -> Edit -> Confirm Delete ----
             page.goto(f"{url}/browse", wait_until="networkidle", timeout=30_000)
@@ -1606,6 +2026,109 @@ def test_synthetic_operator_workflows_e2e_enrich_triage_workspace_system_browse(
 
             _collect_csp_violations(page, log)
             context.close()
+            browser.close()
+
+    _assert_clean_monitors(log)
+
+
+@pytest.mark.synthetic
+def test_synthetic_analyst_saved_react_session_and_writeup_citations(tmp_path: Path) -> None:
+    """Verify UX-P0-04 (saved ReAct session hydration on /analyst with zero phantom empty bubbles)
+    and UX-P2-03 (Writeup CWE-* & MITRE T#### citation linkification & keyboard/hover preview popovers)."""
+    pw_mod = _require_playwright_and_dist()
+    axe_source = _require_vendored_axe().read_text(encoding="utf-8")
+    db_path = _build_synthetic_db(tmp_path / "boresight.db")
+    session_id = _seed_saved_react_session(db_path, tmp_path)
+
+    with _run_boresight_server(db_path, tmp_path, disable_llm=True) as url:
+        with pw_mod.sync_playwright() as p:
+            browser = _launch_chromium(p)
+            page = browser.new_page(viewport={"width": 1440, "height": 900})
+            log = _attach_strict_monitors(page, url)
+
+            # ---- UX-P0-04: Reload saved ReAct session on /analyst ----
+            resp = page.goto(f"{url}/analyst?session={session_id}", wait_until="networkidle", timeout=30_000)
+            _assert_strict_security_headers(resp, "/analyst?session=...")
+
+            page.get_by_text("HMAC Chain Verified ✓").first.wait_for(state="visible", timeout=15_000)
+            page.get_by_text("Grounded Assessment").first.wait_for(state="visible", timeout=15_000)
+
+            # Must render exactly 1 user bubble ("Researcher") and 1 grouped assistant bubble (0 phantom empty bubbles!)
+            turn_headers = page.locator("[data-role='user'], [data-role='assistant']")
+            assert turn_headers.count() == 2, (
+                f"UX-P0-04 failure: Expected exactly 2 bubbles (1 user + 1 grouped assistant), "
+                f"got {turn_headers.count()}: {turn_headers.all_inner_texts()}"
+            )
+            assert page.locator("[data-role='user']").count() == 1
+            assert page.locator("[data-role='assistant']").count() == 1
+
+            # Both persisted tool steps must be grouped inside the single assistant bubble with hydrated args
+            tool_cards = page.locator("main details")
+            assert tool_cards.count() == 2, f"Expected 2 hydrated tool trace cards, got {tool_cards.count()}"
+            tool_cards.nth(0).locator("summary").click()
+            tool_cards.nth(1).locator("summary").click()
+            trace_txt = page.locator("main").inner_text()
+            assert "boresight_search_reports" in trace_txt and "boresight_lookup_cve" in trace_txt
+            assert '"program": "Shopify"' in trace_txt and '"cve_id": "CVE-2024-3400"' in trace_txt
+            assert "Matched report #999001" in trace_txt
+
+            # Clicking sidebar session entry also reloads cleanly without phantom bubbles
+            page.get_by_role("button", name="+ New").click()
+            page.wait_for_timeout(150)
+            assert page.locator("[data-role='assistant']").count() == 0
+            page.locator("aside").get_by_role("button", name=re.compile(r"^Saved ReAct SSRF Investigation")).click()
+            page.get_by_text("Grounded Assessment").first.wait_for(state="visible", timeout=15_000)
+            assert page.locator("[data-role='assistant']").count() == 1
+            assert page.locator("main details").count() == 2
+
+            _run_vendored_axe(page, "/analyst (saved ReAct session)", axe_source=axe_source)
+
+            # ---- UX-P2-03: Writeup CWE-* & MITRE T#### citation linkification & preview popovers ----
+            # 1) Verify on /analyst synthesized prose
+            cwe_link = page.locator("main a[href='/browse?q=CWE-918']").first
+            att_link = page.locator("main a[href='/payloads?source=MITRE-ATTACK&q=T1552.005']").first
+            cwe_link.wait_for(state="visible", timeout=10_000)
+            att_link.wait_for(state="visible", timeout=10_000)
+            assert cwe_link.inner_text().strip() == "CWE-918"
+            assert att_link.inner_text().strip() == "T1552.005"
+
+            # Keyboard focus triggers CWE-918 preview popover cleanly
+            cwe_link.focus()
+            cwe_tip = page.locator("span[role='tooltip']").first
+            cwe_tip.wait_for(state="visible", timeout=10_000)
+            cwe_tip.get_by_text("Open Record").wait_for(state="visible", timeout=10_000)
+            cwe_tip_txt = cwe_tip.inner_text()
+            assert "CWE-918" in cwe_tip_txt and "MITRE-CWE" in cwe_tip_txt and "Open Record" in cwe_tip_txt, (
+                f"UX-P2-03 failure: Unexpected CWE-918 citation popover text:\n{cwe_tip_txt}"
+            )
+            page.keyboard.press("Escape")
+            cwe_tip.wait_for(state="hidden", timeout=5_000)
+
+            # Hover triggers MITRE ATT&CK T1552.005 preview popover cleanly
+            att_link.hover()
+            att_tip = page.locator("span[role='tooltip']").first
+            att_tip.wait_for(state="visible", timeout=10_000)
+            att_tip.get_by_text("Open Record").wait_for(state="visible", timeout=10_000)
+            att_tip_txt = att_tip.inner_text()
+            assert "T1552.005" in att_tip_txt and "MITRE-ATTACK" in att_tip_txt and "Open Record" in att_tip_txt, (
+                f"UX-P2-03 failure: Unexpected T1552.005 citation popover text:\n{att_tip_txt}"
+            )
+            page.mouse.move(10, 10)
+            att_tip.wait_for(state="hidden", timeout=5_000)
+
+            # 2) Verify on /browse?tab=notes&note=seed-note-01 (deep-link + citation linkification vs literal code spans)
+            page.goto(f"{url}/browse?tab=notes&note=seed-note-01", wait_until="networkidle", timeout=30_000)
+            page.get_by_text("Initial Seeded Research Note").first.wait_for(state="visible", timeout=10_000)
+            page.locator("main a[href='/browse?q=CWE-918']").first.wait_for(state="visible", timeout=10_000)
+            assert page.locator("main a[href='/browse?q=CWE-918']").count() >= 1
+            assert page.locator("main a[href='/payloads?source=MITRE-ATTACK&q=T1552.005']").count() >= 1
+            assert page.locator("main a[href='/report/999001']").count() >= 1
+            assert page.locator("main a[href='/cve/CVE-2024-3400']").count() >= 1
+            # Inline code `CWE-79` and fenced block `T1059` must remain unlinked
+            assert page.locator("main a[href*='CWE-79']").count() == 0
+            assert page.locator("main a[href*='T1059']").count() == 0
+
+            _collect_csp_violations(page, log)
             browser.close()
 
     _assert_clean_monitors(log)
@@ -1659,11 +2182,15 @@ def live_server_url(snapshot_db_path: Path, tmp_path_factory: pytest.TempPathFac
         conn.close()
 
     state_dir = tmp_path_factory.mktemp("boresight_live_ui_state")
-    snap_key = snapshot_db_path.parent / ".receipt_key"
-    # Keep live portable pack dir visible read-only for /system Verify Pack while using isolated snapshot DB + copied key
+    # Copy both legacy .receipt_key and rotated .receipt_keys.json into isolated state_dir
+    for key_name in (".receipt_key", ".receipt_keys.json"):
+        src_k = REPO_ROOT / "data" / key_name
+        if src_k.exists():
+            shutil.copy2(src_k, state_dir / key_name)
+    # Keep live portable pack dir visible read-only for /system Verify Pack while using isolated snapshot DB + copied keyring
     extra_env = {
         "BORESIGHT_DATA_DIR": str(REPO_ROOT / "data"),
-        "BORESIGHT_RECEIPT_KEY": str(snap_key if snap_key.exists() else (state_dir / ".receipt_key")),
+        "BORESIGHT_RECEIPT_KEY": str(state_dir / ".receipt_key"),
         "BORESIGHT_ASPX_CACHE_DIR": str(state_dir / ".aspx_cache"),
         "BORESIGHT_ASPX_DISK_CACHE": "0",
     }
@@ -1855,6 +2382,9 @@ def test_playwright_lateral_payloads_wildcard_and_system_100pct(live_server_url:
         # Run Safe Local Ops against live rebuilt portable pack and runtime
         page.get_by_role("button", name="Run Doctor").click()
         page.get_by_text("ALL CHECKS PASSED").first.wait_for(state="visible", timeout=20_000)
+        assert "[object Object]" not in page.inner_text("body"), (
+            "UX-P0-01 regression: '[object Object]' rendered on live /system after Run Doctor!"
+        )
 
         page.get_by_role("button", name="Verify Pack").click()
         page.get_by_text("PACK SHA-256 VERIFIED").first.wait_for(state="visible", timeout=30_000)
@@ -2098,13 +2628,15 @@ def test_playwright_v02_five_lenses_shortcuts_and_responsive_viewports(live_serv
         assert page.locator("nav[aria-label='Command Deck Lenses'] button").nth(0).get_attribute("aria-pressed") == "true"
 
         page.keyboard.press("f")
-        page.wait_for_timeout(200)
-        assert page.locator("input[placeholder*='Search'], [role='dialog']").count() >= 1
+        find_dlg = page.locator("div[role='dialog'][aria-label='Global Boresight Search']")
+        find_dlg.wait_for(state="visible", timeout=10_000)
         page.keyboard.press("Escape")
-        page.wait_for_timeout(150)
+        find_dlg.wait_for(state="hidden", timeout=5_000)
 
         page.keyboard.press("a")
-        page.wait_for_timeout(200)
+        page.locator("aside[aria-label='Local ASMIE Analyst Drawer']:not([inert])").wait_for(
+            state="visible", timeout=10_000
+        )
         assert page.get_by_role("button", name="Analyst A").get_attribute("aria-pressed") == "true"
         page.keyboard.press("Escape")
         page.wait_for_timeout(150)
@@ -2182,7 +2714,7 @@ def test_playwright_v03_deep_linking_enrich_theme_shortcuts_copy_and_hunt(live_s
         # 2) /enrich Interactive Scanner Enricher
         page.goto(f"{live_server_url}/enrich", wait_until="networkidle", timeout=30_000)
         page.get_by_role("button", name="Load Sample Multi-Scanner Payload").click()
-        page.get_by_text("P0 KEV").first.wait_for(state="visible", timeout=20_000)
+        page.get_by_text("P0 KEV").first.wait_for(state="visible", timeout=45_000)
         page.get_by_text("CVE-2024-3400").first.wait_for(state="visible", timeout=15_000)
         page.get_by_text("CVE-2021-41773").first.wait_for(state="visible", timeout=15_000)
         assert any(code == 200 for code in seen_enrich_calls)

@@ -238,7 +238,22 @@
   .backdrop {
     padding: 12px;
   }
+  .bar {
+    flex-wrap: wrap;
+    padding: 6px 12px;
+    gap: 8px;
+  }
+  .bar input {
+    padding: 10px 0;
+    font-size: 0.95rem;
+  }
   .modes {
-    display: none;
+    order: 3;
+    width: 100%;
+    justify-content: stretch;
+  }
+  .modes button {
+    flex: 1;
+    padding: 4px 6px;
   }
 }

@@ -41,7 +41,9 @@ from ._db import (
     connect_db,
     ensure_ingest_schema,
     is_git_repo_unchanged,
+    read_zip_member_bounded,
     resilient_http_get,
+    run_safe_git,
     save_git_head,
     save_http_cache_headers,
     set_meta,
@@ -53,9 +55,10 @@ from ._db import (
     verify_db_integrity,
 )
 from .feeds import ingest_nuclei_checks
-from .indexer import CLASSES, materialize_entity_links
+from .indexer import CLASSES, class_for_cwe, classify_technique, materialize_entity_links
 
 MAX_CHUNK_CHARS = 2500
+MAX_CWE_XML_BYTES = 128 * 1024 * 1024  # 128 MiB bounded ZIP cap for MITRE CWE XML
 _WSTG_ID_RE = re.compile(r"\bWSTG-[A-Z]{4}-\d{2}\b")
 _SIGMA_ATTACK_RE = re.compile(r"\battack\.(t\d{4}(?:\.\d{3})?)\b", re.I)
 
@@ -228,17 +231,21 @@ _SKIP_LEAF_RE = re.compile(
 _CVE_RE = re.compile(r"CVE-\d{4}-\d{4,}", re.I)
 
 
-def infer_class_id(*texts: str | None) -> str | None:
-    """Map freeform title/topic/tags to one of the 17 canonical Boresight class IDs."""
-    hay = " ".join(t for t in texts if t)
-    if not hay.strip():
+def infer_class_id(*texts: str | None, source: str | None = None) -> str | None:
+    """Map freeform topic/path/body/CWE texts to one of the 17 canonical Boresight class IDs."""
+    non_empty = [t for t in texts if t and str(t).strip()]
+    if not non_empty:
         return None
-    for cid, _name, pat in CLASSES:
+    topic = non_empty[0]
+    path = non_empty[1] if len(non_empty) >= 2 else ""
+    body = " ".join(non_empty[2:]) if len(non_empty) >= 3 else ""
+    cid = classify_technique(topic, path, body[:400], source=source)
+    if cid:
+        return cid
+    hay = " ".join(non_empty)
+    for pat, hint_cid in _LATERAL_CLASS_HINTS:
         if pat.search(hay):
-            return cid
-    for pat, cid in _LATERAL_CLASS_HINTS:
-        if pat.search(hay):
-            return cid
+            return hint_cid
     return None
 
 
@@ -363,13 +370,13 @@ def _git_sparse_clone(repo_url: str, target_dir: Path, sparse_paths: tuple[str, 
     if target_dir.exists():
         shutil.rmtree(target_dir, ignore_errors=True)
     target_dir.parent.mkdir(parents=True, exist_ok=True)
-    cmd = ["git", "clone", "--depth", "1", "--quiet"]
+    args = ["clone", "--depth", "1", "--quiet"]
     if sparse_paths:
-        cmd.extend(["--filter=blob:none", "--sparse"])
-    cmd.extend([repo_url + ".git", str(target_dir)])
-    subprocess.run(cmd, check=True)
+        args.extend(["--filter=blob:none", "--sparse"])
+    args.extend([repo_url + ".git", str(target_dir)])
+    run_safe_git(args, timeout=300.0, check=True)
     if sparse_paths:
-        subprocess.run(["git", "-C", str(target_dir), "sparse-checkout", "set", *sparse_paths], check=True)
+        run_safe_git(["-C", str(target_dir), "sparse-checkout", "set", *sparse_paths], timeout=300.0, check=True)
 
 
 def _replace_source_rows(
@@ -466,7 +473,7 @@ def _fetch_mitre_attack(client: httpx.Client) -> list[tuple[str, str, str | None
             body = _truncate_clean("\n\n".join(sections), MAX_CHUNK_CHARS)
             if len(body) < 80:
                 continue
-            cls = infer_class_id(name, primary_tactic, desc[:400])
+            cls = classify_technique(topic, f"{ext_id}: {name}", body[:400], source=source)
             rows.append((source, topic, cls, f"{ext_id}: {name}", body, ext_url))
 
     return rows
@@ -546,7 +553,9 @@ def _parse_mitre_cwe_xml(raw_xml: bytes) -> list[tuple[str, str, str | None, str
         body = _truncate_clean("\n\n".join(parts), MAX_CHUNK_CHARS)
         if len(body) < 80:
             continue
-        cls = infer_class_id(name, desc[:400])
+        cls = class_for_cwe(f"CWE-{wid}") or classify_technique(
+            "MITRE-CWE", f"CWE-{wid}: {name}", body[:400], source=source
+        )
         topic = f"CWE / {class_names[cls]}" if cls and cls in class_names else "CWE / General Weaknesses"
         url = f"https://cwe.mitre.org/data/definitions/{wid}.html"
         rows.append((source, topic, cls, f"CWE-{wid}: {name}", body, url))
@@ -567,10 +576,12 @@ def _fetch_mitre_cwe(
         return [], None, True
 
     with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
-        xml_names = [n for n in zf.namelist() if n.endswith(".xml")]
-        if not xml_names:
+        xml_infos = [i for i in zf.infolist() if not i.is_dir() and i.filename.endswith(".xml")]
+        if not xml_infos:
             return [], resp, False
-        raw_xml = zf.read(xml_names[0])
+        raw_xml = read_zip_member_bounded(
+            zf, xml_infos[0], max_entry_bytes=MAX_CWE_XML_BYTES, remaining_total=MAX_CWE_XML_BYTES
+        )
 
     return _parse_mitre_cwe_xml(raw_xml), resp, False
 
@@ -647,7 +658,9 @@ def _parse_mitre_capec_xml(raw_xml: bytes) -> list[tuple[str, str, str | None, s
         body = _truncate_clean("\n\n".join(parts), MAX_CHUNK_CHARS)
         if len(body) < 80:
             continue
-        cls = infer_class_id(name, desc[:400])
+        cls = next((class_for_cwe(cw) for cw in cwes if class_for_cwe(cw)), None) or classify_technique(
+            "MITRE-CAPEC", f"CAPEC-{aid}: {name}", body[:400], source=source
+        )
         topic = f"CAPEC / {class_names[cls]}" if cls and cls in class_names else "CAPEC / Attack Patterns"
         url = f"https://capec.mitre.org/data/attack_patterns/{aid}.html"
         rows.append((source, topic, cls, f"CAPEC-{aid}: {name}", body, url))
@@ -685,12 +698,13 @@ def _fetch_owasp_cheatsheets(tmp_root: Path) -> list[tuple[str, str, str | None,
         chunks = chunk_markdown_fence_aware(raw, fallback_path=stem, max_chars=MAX_CHUNK_CHARS, min_chars=120, max_chunks=7)
         if not chunks:
             continue
-        cls = infer_class_id(stem, chunks[0][2][:400])
+        cls = classify_technique(f"OWASP CheatSheet / {stem}", stem, chunks[0][2][:400], source=source)
         topic = f"OWASP CheatSheet / {stem}"
         base_url = f"{OWASP_CS_REPO}/blob/master/cheatsheets/{urllib.parse.quote(md.name)}"
         for sec_path, anchor, body in chunks:
             url = f"{base_url}#{anchor}" if anchor else base_url
-            rows.append((source, topic, cls, sec_path, body, url))
+            row_cls = cls or classify_technique(topic, sec_path, body[:400], source=source)
+            rows.append((source, topic, row_cls, sec_path, body, url))
     return rows
 
 
@@ -726,7 +740,7 @@ def _fetch_owasp_wstg(tmp_root: Path) -> list[tuple[str, str, str | None, str, s
             )
             if not chunks:
                 continue
-            cls = infer_class_id(cat_label, title_stem, chunks[0][2][:400])
+            cls = classify_technique(topic, title_stem, chunks[0][2][:400], source=source)
             base_url = f"{OWASP_WSTG_REPO}/blob/master/" + "/".join(urllib.parse.quote(s, safe="") for s in rel.split("/"))
             for sec_path, anchor, body in chunks:
                 url = f"{base_url}#{anchor}" if anchor else base_url
@@ -735,7 +749,8 @@ def _fetch_owasp_wstg(tmp_root: Path) -> list[tuple[str, str, str | None, str, s
                     path_label = f"{wstg_id}: {path_label}"
                 if wstg_id and wstg_id not in body:
                     body = f"ID: {wstg_id}\n\n{body}"
-                rows.append((source, topic, cls, path_label, body, url))
+                row_cls = cls or classify_technique(topic, path_label, body[:400], source=source)
+                rows.append((source, topic, row_cls, path_label, body, url))
     return rows
 
 
@@ -904,14 +919,15 @@ def _fetch_hacktricks(tmp_root: Path, max_total_rows: int = 2000) -> list[tuple[
             )
             if not chunks:
                 continue
-            cls = infer_class_id(guide_name, topic, chunks[0][2][:450])
+            cls = classify_technique(topic, guide_name, chunks[0][2][:400], source=source)
             base_url = f"{HACKTRICKS_REPO}/blob/master/" + "/".join(urllib.parse.quote(s, safe="") for s in rel.split("/"))
             for sec_path, anchor, body in chunks:
                 if dir_rows >= cap or len(rows) >= max_total_rows:
                     break
                 url = f"{base_url}#{anchor}" if anchor else base_url
                 full_path = guide_name if sec_path == guide_name else f"{guide_name} > {sec_path}"
-                rows.append((source, topic, cls, full_path, body, url))
+                row_cls = cls or classify_technique(topic, full_path, body[:400], source=source)
+                rows.append((source, topic, row_cls, full_path, body, url))
                 dir_rows += 1
     return rows
 
@@ -966,7 +982,7 @@ def _fetch_sigmahq(tmp_root: Path, max_total_rows: int = 1200) -> list[tuple[str
                 lines.append("False Positives: " + "; ".join(fps))
 
             body = _truncate_clean("\n\n".join(lines), MAX_CHUNK_CHARS)
-            cls = infer_class_id(title, desc, " ".join(tags), domain)
+            cls = classify_technique(f"Sigma / {domain}", f"{title} {' '.join(tags)}", body[:400], source=source)
             rel = yf.relative_to(work).as_posix()
             url = f"{SIGMA_REPO}/blob/master/" + "/".join(urllib.parse.quote(s, safe="") for s in rel.split("/"))
             candidates.append((level_rank.get(level, 0), f"Sigma / {domain}", cls, f"[{level}] {title}", body, url))
@@ -1039,7 +1055,7 @@ def _fetch_exploitdb(
             continue
 
         topic = type_topic.get(etype, "Exploit-DB / Exploits")
-        cls = infer_class_id(desc, etype, platform)
+        cls = classify_technique(topic, f"{desc} {platform}", rec.get("tags") or "", source=source)
         lines = [
             f"# EDB-{edb_id}: {desc}",
             f"Type: {etype or 'unknown'} | Platform: {platform or 'unknown'} | Verified: {'Yes' if verified else 'No'} | Published: {pub or 'n/a'}",

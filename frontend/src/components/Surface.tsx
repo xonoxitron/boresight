@@ -1,5 +1,5 @@
 import type { CSSProperties } from "react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { authFetch } from "@/lib/api";
 import { copyText, downloadText, safeSlug } from "@/lib/export";
 import { num } from "@/lib/format";
@@ -25,14 +25,18 @@ export default function SurfaceDial({
   rootCount: number;
   branches: SurfaceBranch[];
 }) {
+  const clipId = useId();
   const [sel, setSel] = useState(-1);
   const [hover, setHover] = useState(-1);
   const [q, setQ] = useState("");
   const [typed, setTyped] = useState("");
   const [list, setList] = useState<{ key: string; total: number; rows: string[] } | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [rot, setRot] = useState(0);
   const [copiedHosts, setCopiedHosts] = useState(false);
   const [downloading, setDownloading] = useState<string | null>(null);
+  const moreAbortRef = useRef<AbortController | null>(null);
 
   const spokes = useMemo(() => {
     if (!branches.length) return [];
@@ -60,9 +64,14 @@ export default function SurfaceDial({
   const key = `program=${encodeURIComponent(program)}&suffix=${encodeURIComponent(suffix)}&q=${encodeURIComponent(q)}`;
 
   useEffect(() => {
+    moreAbortRef.current?.abort();
+    moreAbortRef.current = null;
+    setLoadingMore(false);
+    setActionError(null);
+
     const ctrl = new AbortController();
     authFetch(`/api/subdomains?${key}`, { signal: ctrl.signal })
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`${r.status}`))))
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((j) => {
         if (!ctrl.signal.aborted) {
           setList({ key, total: Number(j.total ?? 0), rows: Array.isArray(j.rows) ? j.rows : [] });
@@ -70,9 +79,15 @@ export default function SurfaceDial({
       })
       .catch((err) => {
         if ((err as Error)?.name === "AbortError") return;
-        if (!ctrl.signal.aborted) setList({ key, total: 0, rows: [] });
+        if (!ctrl.signal.aborted) {
+          setList({ key, total: 0, rows: [] });
+          setActionError(err instanceof Error ? `Could not load subdomains (${err.message}).` : "Could not load subdomains.");
+        }
       });
-    return () => ctrl.abort();
+    return () => {
+      ctrl.abort();
+      moreAbortRef.current?.abort();
+    };
   }, [key]);
 
   useEffect(() => {
@@ -81,29 +96,57 @@ export default function SurfaceDial({
   }, [typed]);
 
   const more = () => {
-    if (!list) return;
-    authFetch(`/api/subdomains?${key}&offset=${list.rows.length}`)
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`${r.status}`))))
-      .then((j) =>
-        setList((p) =>
-          p && p.key === key && Array.isArray(j.rows) ? { ...p, rows: [...p.rows, ...j.rows] } : p,
-        ),
-      )
-      .catch(() => {});
+    if (!list || loadingMore || list.key !== key) return;
+    moreAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    moreAbortRef.current = ctrl;
+    setLoadingMore(true);
+    setActionError(null);
+    authFetch(`/api/subdomains?${key}&offset=${list.rows.length}`, { signal: ctrl.signal })
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then((j) => {
+        if (ctrl.signal.aborted) return;
+        setList((prev) => {
+          if (!prev || prev.key !== key || !Array.isArray(j.rows)) return prev;
+          const seen = new Set(prev.rows);
+          const nextRows = [...prev.rows];
+          for (const h of j.rows) {
+            const sHost = String(h);
+            if (!seen.has(sHost)) {
+              seen.add(sHost);
+              nextRows.push(sHost);
+            }
+          }
+          return { ...prev, rows: nextRows };
+        });
+      })
+      .catch((err) => {
+        if ((err as Error)?.name === "AbortError") return;
+        setActionError(err instanceof Error ? `Load more failed (${err.message}).` : "Load more failed.");
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setLoadingMore(false);
+      });
   };
 
   const handleAuthDownload = async (sfx: string) => {
     const url = `/api/subdomains/download?program=${encodeURIComponent(program)}${sfx ? `&suffix=${encodeURIComponent(sfx)}` : ""}`;
     setDownloading(sfx || "all");
+    setActionError(null);
     try {
       const res = await authFetch(url);
-      if (!res.ok) return;
+      if (!res.ok) {
+        setActionError(`Download failed (${res.status} ${res.statusText}).`);
+        return;
+      }
       const txt = await res.text();
       downloadText(
         `boresight-subdomains-${safeSlug(program)}${sfx ? `-${safeSlug(sfx)}` : ""}.txt`,
         txt,
         "text/plain;charset=utf-8",
       );
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Subdomain download failed.");
     } finally {
       setDownloading(null);
     }
@@ -212,7 +255,7 @@ export default function SurfaceDial({
             <circle r="50" className={s.hubRing} />
             {logo ? (
               <>
-                <clipPath id="surface-hub-clip">
+                <clipPath id={clipId}>
                   <circle r="30" />
                 </clipPath>
                 <circle r="30" className={s.hubBack} />
@@ -222,7 +265,7 @@ export default function SurfaceDial({
                   y="-30"
                   width="60"
                   height="60"
-                  clipPath="url(#surface-hub-clip)"
+                  clipPath={`url(#${clipId})`}
                   preserveAspectRatio="xMidYMid slice"
                 />
               </>
@@ -269,13 +312,18 @@ export default function SurfaceDial({
           maxLength={80}
           spellCheck={false}
         />
-        <ol className={s.hosts}>
+        {actionError && (
+          <p role="alert" style={{ color: "var(--kev)", fontSize: "0.75rem", margin: "6px 0" }}>
+            {actionError}
+          </p>
+        )}
+        <ol className={s.hosts} tabIndex={0} aria-label="Matching subdomains">
           {ready && list.rows.map((h) => <li key={h}>{h}</li>)}
           {ready && list.rows.length === 0 && <li className={s.none}>Nothing matches.</li>}
         </ol>
         {ready && list.rows.length < list.total && (
-          <button type="button" className={s.more} onClick={more}>
-            Show more ({num(list.total - list.rows.length)} left)
+          <button type="button" className={s.more} onClick={more} disabled={loadingMore}>
+            {loadingMore ? "Loading more..." : `Show more (${num(list.total - list.rows.length)} left)`}
           </button>
         )}
         <div className={s.get}>

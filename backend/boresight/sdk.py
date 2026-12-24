@@ -10,18 +10,23 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import html
 import inspect
+import io
 import json
 import os
 import re
 import secrets
 import sqlite3
+import tempfile
 import threading
 import time
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypedDict
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Sequence, Tuple, TypedDict
 
+from . import __version__
 from .config import BoresightSettings
 from .core.custom_docs import (
     delete_custom_doc,
@@ -30,6 +35,7 @@ from .core.custom_docs import (
     normalize_slug,
     upsert_custom_doc,
 )
+from .core.cves import compute_cvss_base_score
 from .core.db import Database
 from .core.subdomains import SubdomainStore
 from .core.taxonomy import class_of, guess_weakness
@@ -37,6 +43,9 @@ from .core.tools import ToolError, ToolRuntime
 from .engine.embeddings import HybridSearchEngine
 
 VALID_TRIAGE_TEMPLATES: Tuple[str, ...] = ("h1", "bugcrowd", "intigriti", "jira", "ghsa")
+VALID_ECOSYSTEM_TARGETS: Tuple[str, ...] = ("metamorph", "bounty-report-studio", "ebpf-sentinel")
+_ATTACK_TID_RE = re.compile(r"\bT\d{4}(?:\.\d{3})?\b")
+_CWE_ID_RE = re.compile(r"\bCWE-\d+\b", re.I)
 _SEV_RANK: Dict[str, int] = {
     "critical": 4,
     "high": 3,
@@ -239,6 +248,7 @@ __all__ = [
     "BoresightKB",
     "AsyncBoresightKB",
     "VALID_TRIAGE_TEMPLATES",
+    "VALID_ECOSYSTEM_TARGETS",
     "SearchResultItem",
     "HybridSearchResult",
     "HuntTargetResult",
@@ -400,401 +410,374 @@ def _shape_artifact(row: Any) -> EngagementArtifactRecord:
 
 
 # ---------------------------------------------------------------------------
-# Triage Template Renderer & Deterministic Fallback
+# Ecosystem Schema Validator & Offline Evidence Bundle Helpers
 # ---------------------------------------------------------------------------
 
 
-def _render_triage_template(
+def _cvss_severity_band(score: Optional[float]) -> str:
+    if score is None:
+        return "unscored"
+    if score >= 9.0:
+        return "critical"
+    if score >= 7.0:
+        return "high"
+    if score >= 4.0:
+        return "medium"
+    if score > 0.0:
+        return "low"
+    return "none"
+
+
+def _clip_line(text: str, n: int = 180) -> str:
+    clean = " ".join((text or "").split())
+    return (clean[:n] + "...") if len(clean) > n else clean
+
+
+def _schema_check_type(val: Any, expected: Any) -> bool:
+    if isinstance(expected, list):
+        return any(_schema_check_type(val, t) for t in expected)
+    if expected == "object":
+        return isinstance(val, dict)
+    if expected == "array":
+        return isinstance(val, list)
+    if expected == "string":
+        return isinstance(val, str)
+    if expected == "boolean":
+        return isinstance(val, bool)
+    if expected == "integer":
+        return isinstance(val, int) and not isinstance(val, bool)
+    if expected == "number":
+        return isinstance(val, (int, float)) and not isinstance(val, bool)
+    if expected == "null":
+        return val is None
+    return True
+
+
+def _validate_json_schema_basic(payload: Any, schema: Dict[str, Any], path: str = "$") -> None:
+    """Zero-extra-dep Draft 2020-12 validator for Boresight ecosystem contract schemas."""
+    if "const" in schema and payload != schema["const"]:
+        raise ValueError(f"{path}: expected const {schema['const']!r}, got {payload!r}")
+    if "type" in schema and not _schema_check_type(payload, schema["type"]):
+        raise ValueError(f"{path}: expected type {schema['type']}, got {type(payload).__name__}")
+    if isinstance(payload, str):
+        if "minLength" in schema and len(payload) < int(schema["minLength"]):
+            raise ValueError(f"{path}: string shorter than minLength {schema['minLength']}")
+        if "pattern" in schema and not re.search(schema["pattern"], payload):
+            raise ValueError(f"{path}: {payload!r} does not match pattern {schema['pattern']!r}")
+    if isinstance(payload, (int, float)) and not isinstance(payload, bool):
+        if "minimum" in schema and payload < schema["minimum"]:
+            raise ValueError(f"{path}: {payload} < minimum {schema['minimum']}")
+        if "maximum" in schema and payload > schema["maximum"]:
+            raise ValueError(f"{path}: {payload} > maximum {schema['maximum']}")
+    if isinstance(payload, dict):
+        props = schema.get("properties") or {}
+        for req in schema.get("required") or []:
+            if req not in payload:
+                raise ValueError(f"{path}: missing required key {req!r}")
+        addl = schema.get("additionalProperties", True)
+        for k, v in payload.items():
+            if k in props:
+                _validate_json_schema_basic(v, props[k], f"{path}.{k}")
+            elif addl is False:
+                raise ValueError(f"{path}: unexpected additional property {k!r}")
+            elif isinstance(addl, dict):
+                _validate_json_schema_basic(v, addl, f"{path}.{k}")
+    if isinstance(payload, list):
+        if "minItems" in schema and len(payload) < int(schema["minItems"]):
+            raise ValueError(f"{path}: array shorter than minItems {schema['minItems']}")
+        item_schema = schema.get("items")
+        if isinstance(item_schema, dict):
+            for idx, item in enumerate(payload):
+                _validate_json_schema_basic(item, item_schema, f"{path}[{idx}]")
+
+
+def _render_bundle_verify_script() -> str:
+    return '''#!/usr/bin/env python3
+"""Standalone zero-dependency verifier for Boresight offline engagement evidence bundles."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def main() -> int:
+    root = Path(__file__).resolve().parent
+    sums_path = root / "SHA256SUMS"
+    sig_path = root / "bundle_signature.json"
+    if not sums_path.is_file():
+        print("FAIL: SHA256SUMS missing", file=sys.stderr)
+        return 1
+
+    checked = 0
+    errors = []
+    for raw_line in sums_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            errors.append(f"malformed SHA256SUMS line: {line}")
+            continue
+        expected_hex, rel_name = parts[0].lower(), parts[1].lstrip("*").strip()
+        target = (root / rel_name).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError:
+            errors.append(f"path escape: {rel_name}")
+            continue
+        if not target.is_file():
+            errors.append(f"missing file: {rel_name}")
+            continue
+        actual_hex = sha256_file(target)
+        if actual_hex != expected_hex:
+            errors.append(f"sha256 mismatch for {rel_name}: expected {expected_hex}, got {actual_hex}")
+        checked += 1
+
+    if sig_path.is_file():
+        try:
+            sig = json.loads(sig_path.read_text(encoding="utf-8"))
+            actual_sums_sha = sha256_file(sums_path)
+            if sig.get("bundle_sha256") != actual_sums_sha:
+                errors.append(
+                    f"bundle_sha256 mismatch: expected {sig.get('bundle_sha256')}, got {actual_sums_sha}"
+                )
+        except Exception as exc:
+            errors.append(f"invalid bundle_signature.json: {exc}")
+
+    if errors:
+        for e in errors:
+            print(f"FAIL: {e}", file=sys.stderr)
+        return 1
+    print(f"PASS: verified {checked} files in Boresight evidence bundle.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+def _render_engagement_bundle_html(
+    eng: Dict[str, Any],
     *,
-    template: str,
-    title: str,
-    description: str,
-    program: Optional[str],
-    verdict: Dict[str, Any],
-    neighbors: Sequence[Dict[str, Any]],
-    owasp_fixes: Sequence[Dict[str, Any]],
-    prog_profile: Optional[Dict[str, Any]],
+    receipt_check: Dict[str, Any],
+    artifact_counts: Dict[str, int],
 ) -> str:
-    """Render submission-ready Markdown disclosure draft in the selected platform template."""
-    tpl = (template or "h1").strip().lower()
-    b = verdict.get("estimated_bounty_usd") or {"min": 0, "median": 0, "max": 0}
-    cwe = verdict.get("predicted_cwe") or "CWE-TBD"
-    sev = str(verdict.get("predicted_severity") or "medium").upper()
-    cls_id = str(verdict.get("predicted_class") or "OTHER")
-    cls_name = str(verdict.get("predicted_class_name") or cls_id)
-    prog_lbl = program or (prog_profile["program"] if prog_profile else "Target Program")
-    steps_txt = (
-        description.strip()
-        if description and description.strip()
-        else (
-            "1. Identify the affected endpoint or input parameter.\n"
-            "2. Submit the proof-of-concept request demonstrating the security boundary bypass.\n"
-            "3. Observe the unauthorized response or state change."
+    esc = html.escape
+    title = esc(str(eng.get("name") or eng.get("slug") or "Engagement"))
+    slug = esc(str(eng.get("slug") or ""))
+    status = esc(str(eng.get("status") or "active"))
+    target = esc(str(eng.get("target") or "-"))
+    program = esc(str(eng.get("program") or "-"))
+    created = esc(str(eng.get("created_at") or "-"))
+    updated = esc(str(eng.get("updated_at") or "-"))
+    notes = esc(str(eng.get("notes") or ""))
+
+    scope_val = eng.get("scope")
+    if isinstance(scope_val, list):
+        scope_str = ", ".join(esc(str(x)) for x in scope_val) or "-"
+    elif scope_val:
+        scope_str = esc(json.dumps(scope_val, ensure_ascii=False))
+    else:
+        scope_str = "-"
+
+    # Build inline zero-CDN SVG bar chart for artifact breakdown
+    kinds = sorted(artifact_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    max_cnt = max((v for _, v in kinds), default=1)
+    bar_rows: List[str] = []
+    svg_h = max(48, 24 + len(kinds) * 28)
+    for idx, (k, cnt) in enumerate(kinds):
+        y = 14 + idx * 28
+        w = max(8, int(round(280.0 * cnt / max(1, max_cnt))))
+        bar_rows.append(
+            f'<text x="4" y="{y + 13}" font-family="monospace" font-size="12" fill="#1f2937">{esc(k.upper())}</text>'
+            f'<rect x="110" y="{y}" width="{w}" height="18" rx="3" fill="#0f766e" />'
+            f'<text x="{118 + w}" y="{y + 13}" font-family="monospace" font-size="12" fill="#111827">{cnt}</text>'
         )
+    if not bar_rows:
+        bar_rows.append(
+            '<text x="8" y="28" font-family="monospace" font-size="12" fill="#6b7280">No pinned artifacts yet</text>'
+        )
+    svg_chart = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="460" height="{svg_h}" '
+        f'viewBox="0 0 460 {svg_h}" role="img" aria-label="Pinned artifact breakdown">'
+        + "".join(bar_rows)
+        + "</svg>"
     )
-    summary = str(verdict.get("verdict_summary") or f"Security vulnerability affecting {prog_lbl}.")
-    checklist = [str(s) for s in (verdict.get("impact_strengthening_steps") or [])]
 
-    def _remediation_lines() -> List[str]:
-        if owasp_fixes:
-            out: List[str] = []
-            for fix in owasp_fixes[:3]:
-                snip = (fix.get("snippet") or "").replace("\n", " ").strip()[:240]
-                out.append(f"- **{fix.get('title') or fix.get('topic')}**: {snip}")
-            return out
-        return [
-            "- Enforce server-side authorization and strict allowlist validation on untrusted inputs.",
-            "- Add automated regression tests covering the exact exploit vector.",
-        ]
+    art_sections: List[str] = []
+    for art in eng.get("artifacts") or []:
+        a_kind = esc(str(art.get("kind") or "other").upper())
+        a_title = esc(str(art.get("title") or ""))
+        a_id = esc(str(art.get("id") or ""))
+        a_ts = esc(str(art.get("created_at") or ""))
+        a_sha = esc(str(art.get("content_sha256") or "")[:16])
+        body_raw = art.get("content_md") or (
+            json.dumps(art.get("payload"), indent=2, ensure_ascii=False)
+            if art.get("payload") is not None
+            else ""
+        )
+        body_esc = esc(str(body_raw)[:12000])
+        art_sections.append(
+            f"<section class='artifact'>"
+            f"<h3><span class='badge'>{a_kind}</span> {a_title}</h3>"
+            f"<div class='meta'>Artifact #{a_id} | {a_ts}"
+            + (f" | sha256:{a_sha}..." if a_sha else "")
+            + "</div>"
+            + (f"<pre>{body_esc}</pre>" if body_esc else "")
+            + "</section>"
+        )
+    if not art_sections:
+        art_sections.append("<p class='muted'>No pinned artifacts recorded.</p>")
 
-    def _precedent_lines() -> List[str]:
-        out: List[str] = []
-        for n in neighbors[:4]:
-            b_str = f", ${int(n['bounty_usd']):,}" if n.get("bounty_usd") else ""
-            out.append(
-                f"- **#{n['id']}** {n['title']} ({n.get('program') or 'unknown'}, {n.get('severity') or 'n/a'}{b_str})"
-            )
-        return out
+    chain_ok = bool(receipt_check.get("ok"))
+    chain_lbl = "VERIFIED" if chain_ok else "BROKEN"
+    chain_cls = "ok" if chain_ok else "fail"
+    checked_n = int(receipt_check.get("checked") or 0)
 
-    if tpl == "bugcrowd":
-        priority_map = {"CRITICAL": "P1", "HIGH": "P2", "MEDIUM": "P3", "LOW": "P4", "NONE": "P5"}
-        prio = priority_map.get(sev, "P3")
-        lines = [
-            f"# [Bugcrowd Submission] {title.strip()}",
-            "",
-            f"- **Target**: {prog_lbl}",
-            f"- **VRT Category**: {cls_name} (`{cls_id}` / `{cwe}`)",
-            f"- **Suggested Priority**: {prio} ({sev})",
-            f"- **Empirical Payout Benchmark**: ${b['min']:,} - ${b['max']:,} (median ${b['median']:,})",
-            f"- **Pre-Flight Signal**: Duplicate Risk {verdict.get('duplicate_risk', 0)}% | Informative Risk {verdict.get('informative_risk', 0)}%",
-            "",
-            "## Vulnerability Description",
-            summary,
-            "",
-            "## Steps to Reproduce",
-            steps_txt,
-            "",
-            "## Business & Security Impact",
-            f"Exploitation of this {cls_name} (`{cwe}`) issue on **{prog_lbl}** yields **{prio} / {sev}** impact.",
-            "",
-            "## Pre-Submission Checklist",
-            *[f"- [ ] {s}" for s in checklist],
-            "",
-            "## Remediation Guidance",
-            *_remediation_lines(),
-        ]
-        if neighbors:
-            lines.extend(["", "## Supporting Precedents", *_precedent_lines()])
-        return "\n".join(lines).strip() + "\n"
+    return (
+        "<!DOCTYPE html>\n<html lang='en'>\n<head>\n<meta charset='utf-8'>\n"
+        "<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:;\">\n"
+        f"<title>Boresight Evidence Bundle - {title}</title>\n"
+        "<style>\n"
+        "body{font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;max-width:960px;margin:2rem auto;padding:0 1.25rem;color:#111827;background:#ffffff;line-height:1.5;}\n"
+        "h1,h2,h3{color:#0f172a;}\n"
+        "table{width:100%;border-collapse:collapse;margin:1rem 0;}\n"
+        "th,td{border:1px solid #d1d5db;padding:0.45rem 0.65rem;text-align:left;font-size:0.92rem;}\n"
+        "th{background:#f8fafc;width:22%;}\n"
+        ".badge{display:inline-block;padding:0.12rem 0.45rem;border-radius:4px;background:#0f766e;color:#ffffff;font-family:monospace;font-size:0.78rem;}\n"
+        ".ok{color:#15803d;font-weight:700;} .fail{color:#b91c1c;font-weight:700;}\n"
+        ".artifact{border:1px solid #e5e7eb;border-radius:6px;padding:0.85rem 1rem;margin:0.85rem 0;page-break-inside:avoid;}\n"
+        ".meta{color:#4b5563;font-size:0.82rem;font-family:monospace;margin-bottom:0.5rem;}\n"
+        "pre{background:#f8fafc;border:1px solid #e2e8f0;padding:0.75rem;border-radius:4px;overflow-x:auto;white-space:pre-wrap;font-size:0.84rem;}\n"
+        ".muted{color:#6b7280;font-style:italic;}\n"
+        "@media print{body{margin:0.5rem;max-width:none;}}\n"
+        "</style>\n</head>\n<body>\n"
+        f"<h1>Boresight Offline Engagement Evidence Bundle: {title}</h1>\n"
+        "<table>\n"
+        f"<tr><th>Slug</th><td><code>{slug}</code></td><th>Status</th><td>{status}</td></tr>\n"
+        f"<tr><th>Target</th><td>{target}</td><th>Program</th><td>{program}</td></tr>\n"
+        f"<tr><th>Scope</th><td colspan='3'>{scope_str}</td></tr>\n"
+        f"<tr><th>Created</th><td>{created}</td><th>Updated</th><td>{updated}</td></tr>\n"
+        f"<tr><th>Receipt Chain</th><td colspan='3'><span class='{chain_cls}'>{chain_lbl}</span> ({checked_n} receipts verified)</td></tr>\n"
+        "</table>\n"
+        + (f"<h2>Operator Notes</h2><pre>{notes}</pre>\n" if notes else "")
+        + f"<h2>Artifact Breakdown</h2>\n<div>{svg_chart}</div>\n"
+        + f"<h2>Pinned Artifacts ({len(eng.get('artifacts') or [])})</h2>\n"
+        + "\n".join(art_sections)
+        + f"\n<footer><p class='meta'>Generated 100% offline by Boresight v{esc(__version__)}.</p></footer>\n"
+        + "</body>\n</html>\n"
+    )
 
-    if tpl == "intigriti":
-        lines = [
-            f"# [Intigriti Report] {title.strip()}",
-            "",
-            f"**Domain / Program**: {prog_lbl}  ",
-            f"**Vulnerability Type**: {cls_name} (`{cwe}`)  ",
-            f"**Severity**: {sev}  ",
-            f"**Estimated Reward Range**: ${b['min']:,} - ${b['max']:,} (median ${b['median']:,})",
-            "",
-            "## Description",
-            summary,
-            "",
-            "## Proof of Concept",
-            steps_txt,
-            "",
-            "## Impact",
-            f"An attacker can leverage this {cls_name} (`{cwe}`) weakness against **{prog_lbl}** with **{sev}** impact.",
-            "",
-            "## Evidence Hardening Checklist",
-            *[f"- [ ] {s}" for s in checklist],
-            "",
-            "## Recommended Fix",
-            *_remediation_lines(),
-        ]
-        if neighbors:
-            lines.extend(["", "## Local Disclosed Precedents", *_precedent_lines()])
-        return "\n".join(lines).strip() + "\n"
 
-    if tpl == "jira":
-        lines = [
-            f"# [SECURITY] {title.strip()}",
-            "",
-            "| Field | Value |",
-            "| :--- | :--- |",
-            f"| **Component / Target** | {prog_lbl} |",
-            f"| **Issue Type** | Security Vulnerability |",
-            f"| **Priority / Severity** | {sev} |",
-            f"| **Classification** | {cls_name} (`{cls_id}` / `{cwe}`) |",
-            f"| **Triage Signal** | Duplicate {verdict.get('duplicate_risk', 0)}% / Informative {verdict.get('informative_risk', 0)}% |",
-            "",
-            "## Problem Statement",
-            summary,
-            "",
-            "## Reproduction Steps",
-            steps_txt,
-            "",
-            "## Security Impact",
-            f"Confirmed {cls_name} (`{cwe}`) exposure in **{prog_lbl}** rated **{sev}**.",
-            "",
-            "## Acceptance Criteria & Remediation",
-            *_remediation_lines(),
-            *[f"- [ ] {s}" for s in checklist],
-        ]
-        if neighbors:
-            lines.extend(["", "## Reference Precedents", *_precedent_lines()])
-        return "\n".join(lines).strip() + "\n"
-
-    if tpl == "ghsa":
-        lines = [
-            f"# GitHub Security Advisory Draft: {title.strip()}",
-            "",
-            "### Summary",
-            summary,
-            "",
-            "### Affected Component & Classification",
-            f"- **Package / Target**: {prog_lbl}",
-            f"- **Weakness**: `{cwe}` ({cls_name})",
-            f"- **Severity**: **{sev}**",
-            "",
-            "### Technical Details & Proof of Concept",
-            steps_txt,
-            "",
-            "### Impact",
-            f"This {cls_name} (`{cwe}`) vulnerability enables **{sev}** security impact against **{prog_lbl}**.",
-            "",
-            "### Patches & Workarounds",
-            *_remediation_lines(),
-            "",
-            "### Verification & Hardening Steps",
-            *[f"- [ ] {s}" for s in checklist],
-        ]
-        if neighbors:
-            lines.extend(["", "### References", *_precedent_lines()])
-        return "\n".join(lines).strip() + "\n"
-
-    # Default: HackerOne (`h1`)
+def _render_engagement_bundle_md(
+    eng: Dict[str, Any],
+    *,
+    receipt_check: Dict[str, Any],
+    artifact_counts: Dict[str, int],
+) -> str:
     lines = [
-        f"# {title.strip()}",
+        f"# Executive Engagement Evidence Report: {eng.get('name') or eng['slug']}",
         "",
-        "| Field | Value |",
-        "| :--- | :--- |",
-        f"| **Program** | {prog_lbl} |",
-        f"| **Vulnerability Class** | {cls_name} (`{cls_id}`) |",
-        f"| **Weakness (CWE)** | `{cwe}` |",
-        f"| **Proposed Severity** | **{sev}** |",
-        f"| **Estimated Bounty Range** | ${b['min']:,} - ${b['max']:,} (median ${b['median']:,}) |",
-        f"| **Pre-Flight Signal** | Duplicate Risk {verdict.get('duplicate_risk', 0)}% / Informative Risk {verdict.get('informative_risk', 0)}% |",
-        "",
-        "## Summary",
-        summary,
-        "",
-        "## Technical Details & Steps to Reproduce",
-        steps_txt,
-        "",
-        "## Security Impact",
-        f"An attacker can exploit this {cls_name} (`{cwe}`) on **{prog_lbl}** with **{sev}** impact.",
-        "",
-        "## Impact-Strengthening Checklist (Before Submitting)",
-        *[f"- [ ] {s}" for s in checklist],
-        "",
-        "## Recommended Remediation (OWASP CheatSheets)",
-        *_remediation_lines(),
+        f"- **Slug**: `{eng['slug']}`",
+        f"- **Status**: {eng.get('status') or 'active'} | **Target**: {eng.get('target') or '-'} | **Program**: {eng.get('program') or '-'}",
+        f"- **Created**: {eng.get('created_at') or '-'} | **Updated**: {eng.get('updated_at') or '-'}",
+        f"- **Receipt Chain**: {'VERIFIED' if receipt_check.get('ok') else 'BROKEN'} ({receipt_check.get('checked', 0)} checked)",
     ]
-    if neighbors:
-        lines.extend(["", "## Grounded Precedents (Local Corpus)", *_precedent_lines()])
-    if prog_profile and prog_profile.get("often_rejected"):
-        rej = ", ".join(
-            f"{x['vuln_class']} ({x['informative_or_na']}/{x['of']})"
-            for x in prog_profile["often_rejected"][:3]
-        )
-        lines.append(
-            f"\n> **Program Rejection Watch**: {prog_profile['program']} frequently closes {rej} as Informative/N/A; emphasize concrete impact."
-        )
+    scope = eng.get("scope")
+    if scope:
+        if isinstance(scope, list):
+            lines.append(f"- **Scope**: {', '.join(str(x) for x in scope)}")
+        else:
+            lines.append(f"- **Scope**: `{json.dumps(scope, ensure_ascii=False)}`")
+    if artifact_counts:
+        summary_parts = ", ".join(f"{k}={v}" for k, v in sorted(artifact_counts.items()))
+        lines.append(f"- **Artifacts by Kind**: {summary_parts}")
+    if eng.get("notes"):
+        lines.extend(["", "## Operator Notes", str(eng["notes"])])
+    arts = eng.get("artifacts") or []
+    lines.append(f"\n## Pinned Artifacts ({len(arts)})")
+    if not arts:
+        lines.append("_No pinned artifacts yet._")
+    for a in arts:
+        lines.append(f"\n### [{str(a.get('kind') or 'other').upper()}] {a.get('title') or ''} (id={a.get('id')}, {a.get('created_at') or ''})")
+        if a.get("ref_id"):
+            lines.append(f"- Reference: `{a['ref_id']}`")
+        if a.get("content_sha256"):
+            lines.append(f"- SHA-256: `{a['content_sha256']}`")
+        if a.get("content_md"):
+            lines.append("\n" + str(a["content_md"]).strip())
+        elif a.get("payload") is not None:
+            lines.append("\n```json\n" + json.dumps(a["payload"], indent=2, ensure_ascii=False) + "\n```")
     return "\n".join(lines).strip() + "\n"
 
 
-def _run_deterministic_triage(
-    rt: ToolRuntime,
-    *,
-    title: str,
-    description: str,
-    program: Optional[str] = None,
-    weakness: Optional[str] = None,
-    severity_claim: Optional[str] = None,
-    template: str = "h1",
-) -> TriageResult:
-    """Offline heuristic pre-report triage requiring zero LLM weights."""
-    from .engine.receipts import record_receipt
-
-    t0 = time.perf_counter()
-    query_text = f"{title} {description[:500]}".strip()
-
-    prog_hits = (
-        rt.search_engine.hybrid_search(
-            query_text, scope="reports", mode="hybrid", program=program, limit=6
-        ).get("results", [])
-        if program
-        else []
-    )
-    global_hits = rt.search_engine.hybrid_search(
-        query_text, scope="reports", mode="hybrid", limit=8
-    ).get("results", [])
-    seen_ids = {h.get("id") for h in prog_hits}
-    neighbors = (prog_hits + [h for h in global_hits if h.get("id") not in seen_ids])[:8]
-
-    rejected_precedents: List[Dict[str, Any]] = []
-    for st in ("duplicate", "informative", "na"):
-        try:
-            r = rt._search_reports(
-                query=title[:120], program=program, status=st, in_writeups=True, limit=3
-            )
-            for item in (r.get("reports", []) + r.get("close", []))[:2]:
-                rejected_precedents.append(item)
-        except Exception:
-            pass
-
-    eff_weak = weakness or guess_weakness(title) or None
-    cdef = class_of(eff_weak or title)
-    bounties = sorted(float(h["bounty_usd"]) for h in neighbors if h.get("bounty_usd"))
-    n_b = len(bounties)
-    b_min = int(bounties[0]) if n_b else 0
-    b_p25 = int(bounties[min(n_b - 1, int(round((n_b - 1) * 0.25)))]) if n_b else 0
-    b_med = int(bounties[n_b // 2]) if n_b else 0
-    b_p75 = int(bounties[min(n_b - 1, int(round((n_b - 1) * 0.75)))]) if n_b else 0
-    b_max = int(bounties[-1]) if n_b else 0
-
-    prog_profile: Optional[Dict[str, Any]] = None
-    if program:
-        try:
-            prog_profile = rt.execute(
-                "boresight_get_program_history",
-                {"program": program, "limit": 5},
-                caller="triage",
-                record_audit=False,
-            )["data"]
-        except ToolError:
-            prog_profile = None
-
-    top_sim = float(neighbors[0].get("semantic_score") or 0.0) if neighbors else 0.0
-    heur_dup = (
-        min(95, int(round(top_sim * 100)))
-        if top_sim > 0
-        else (45 if any(x.get("status") == "Duplicate" for x in rejected_precedents) else 25)
-    )
-    heur_inf = (
-        55 if any(x.get("status") in ("Informative", "N/A") for x in rejected_precedents) else 25
-    )
-
-    pred_sev = (severity_claim or "").lower().strip()
-    if pred_sev not in ("none", "low", "medium", "high", "critical"):
-        sev_votes = [
-            str(n.get("severity") or "").lower().strip()
-            for n in neighbors[:5]
-            if str(n.get("severity") or "").lower().strip()
-            in ("none", "low", "medium", "high", "critical")
-        ]
-        pred_sev = sev_votes[0] if sev_votes else "medium"
-
-    pred_cwe = ""
-    cwe_m = re.search(r"\b(CWE-\d{1,5})\b", f"{weakness or ''} {title} {description[:400]}", re.I)
-    if cwe_m:
-        pred_cwe = cwe_m.group(1).upper()
-    else:
-        try:
-            from .core import taxonomy as tax_mod
-
-            fn_cwe = getattr(tax_mod, "cwe_for_weakness", None)
-            if callable(fn_cwe) and eff_weak:
-                pred_cwe = str(fn_cwe(eff_weak) or "")
-        except Exception:
-            pred_cwe = ""
-
-    steps = [
-        "Include a minimal, deterministic reproduction script or raw HTTP request/response pair.",
-        "Demonstrate concrete security impact against real user data or privilege boundaries.",
-        "Differentiate root cause and affected endpoint from nearest disclosed reports.",
-    ]
-    verdict: Dict[str, Any] = {
-        "mode": "deterministic",
-        "template": template,
-        "duplicate_risk": max(0, min(100, int(heur_dup))),
-        "informative_risk": max(0, min(100, int(heur_inf))),
-        "predicted_class": cdef.id,
-        "predicted_class_name": cdef.name,
-        "predicted_cwe": pred_cwe,
-        "predicted_severity": pred_sev,
-        "estimated_bounty_usd": {
-            "min": b_min,
-            "p25": b_p25,
-            "median": b_med or ((b_min + b_max) // 2),
-            "p75": b_p75 or b_max,
-            "max": b_max,
-        },
-        "verdict_summary": (
-            f"Deterministic heuristic triage classified this finding as {cdef.name} ({cdef.id}) "
-            f"using {len(neighbors)} local corpus precedents (no local LLM required)."
-        ),
-        "impact_strengthening_steps": steps,
+def _build_engagement_sarif(eng: Dict[str, Any]) -> Dict[str, Any]:
+    rules: Dict[str, Dict[str, Any]] = {}
+    results: List[Dict[str, Any]] = []
+    sev_to_level = {
+        "critical": "error",
+        "high": "error",
+        "medium": "warning",
+        "low": "note",
+        "info": "note",
+        "none": "note",
     }
-
-    owasp_fixes: List[Dict[str, Any]] = []
-    try:
-        owasp_res = rt.search_engine.hybrid_search(
-            f"{verdict['predicted_class_name']} {verdict['predicted_cwe']} {title[:120]}".strip(),
-            scope="techniques",
-            source="OWASP-CheatSheets",
-            mode="hybrid",
-            limit=3,
+    for art in eng.get("artifacts") or []:
+        kind = str(art.get("kind") or "other").lower()
+        payload = art.get("payload") if isinstance(art.get("payload"), dict) else {}
+        sev = str(payload.get("predicted_severity") or payload.get("severity") or "medium").lower()
+        rule_id = str(payload.get("predicted_class") or f"boresight-{kind}")
+        if rule_id not in rules:
+            rules[rule_id] = {
+                "id": rule_id,
+                "name": rule_id,
+                "shortDescription": {"text": f"Boresight engagement artifact ({kind})"},
+            }
+        results.append(
+            {
+                "ruleId": rule_id,
+                "level": sev_to_level.get(sev, "warning"),
+                "message": {"text": str(art.get("title") or rule_id)},
+                "properties": {
+                    "artifact_id": art.get("id"),
+                    "kind": kind,
+                    "ref_id": art.get("ref_id"),
+                    "content_sha256": art.get("content_sha256"),
+                    "created_at": art.get("created_at"),
+                },
+            }
         )
-        owasp_fixes = owasp_res.get("results", [])
-    except Exception:
-        owasp_fixes = []
-
-    finding_draft_md = _render_triage_template(
-        template=template,
-        title=title,
-        description=description,
-        program=program,
-        verdict=verdict,
-        neighbors=neighbors,
-        owasp_fixes=owasp_fixes,
-        prog_profile=prog_profile,
-    )
-
-    dur_ms = int((time.perf_counter() - t0) * 1000)
-    receipt = record_receipt(
-        rt.db,
-        caller="triage",
-        tool_name="boresight_triage",
-        args={
-            "title": title,
-            "program": program,
-            "weakness": weakness,
-            "severity_claim": severity_claim,
-            "template": template,
-            "mode": "deterministic",
-        },
-        result=verdict,
-        duration_ms=dur_ms,
-        summary=verdict["verdict_summary"][:512],
-    )
-
     return {
-        **verdict,
-        "finding_draft_md": finding_draft_md,
-        "nearest_neighbors": neighbors,
-        "rejected_precedents": rejected_precedents[:6],
-        "program_profile": prog_profile,
-        "receipt": receipt,
-        "telemetry": {
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "latency_ms": dur_ms,
-            "decode_tok_per_sec": 0.0,
-            "model": "deterministic-heuristic",
-            "mode": "deterministic",
-        },
-    }  # type: ignore[return-value]
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "Boresight",
+                        "version": __version__,
+                        "rules": list(rules.values()),
+                    }
+                },
+                "results": results,
+            }
+        ],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1393,12 +1376,15 @@ class BoresightKB:
         *,
         embedder_dir: Optional[str | Path] = None,
         state_db_path: Optional[str | Path] = None,
-        readonly: bool = False,
+        readonly: Optional[bool] = None,
         settings: Optional[BoresightSettings] = None,
     ) -> None:
         self.settings = settings or BoresightSettings.from_env(
-            db_path=db_path, embedder_dir=embedder_dir
+            db_path=db_path, state_db_path=state_db_path, embedder_dir=embedder_dir
         )
+        eff_readonly = bool(self.settings.readonly) if readonly is None else bool(readonly)
+        self.readonly: bool = eff_readonly
+
         raw_state = (
             state_db_path
             if state_db_path is not None
@@ -1421,7 +1407,7 @@ class BoresightKB:
         self.db = _call_supported(
             Database,
             self.settings.db_path,
-            readonly=readonly,
+            readonly=eff_readonly,
             state_db_path=self.state_db_path,
             settings=self.settings,
         )
@@ -1430,9 +1416,47 @@ class BoresightKB:
         )
         self.subdomains = SubdomainStore(self.db)
         self.tools = ToolRuntime(self.db, self.search_engine, self.subdomains)
+        self._llm: Optional[Any] = None
+        self._llm_lock = threading.Lock()
+
+    def _state_is_readonly(self) -> bool:
+        if getattr(self.db, "has_state_db", False):
+            return bool(getattr(self.db, "state_readonly", False))
+        return bool(self.db.readonly)
+
+    def _get_llm(self) -> Any:
+        """Lazily create and cache `AsmieRuntime` for multi-turn `ask()` / `triage()` reuse."""
+        if self._llm is not None:
+            return self._llm
+        with self._llm_lock:
+            if self._llm is None:
+                from .engine.asmie_runtime import AsmieRuntime
+
+                self._llm = AsmieRuntime(self.settings)
+            return self._llm
 
     def close(self) -> None:
-        self.db.close()
+        """Release cached LLM runtime, shut down `bs-search` worker pool, then close SQLite handles."""
+        llm_to_close: Optional[Any] = None
+        with self._llm_lock:
+            llm_to_close = self._llm
+            self._llm = None
+        try:
+            if llm_to_close is not None:
+                llm_to_close.close()
+        finally:
+            try:
+                se = getattr(self, "search_engine", None)
+                pool = getattr(se, "_search_pool", None) if se is not None else None
+                if se is not None and hasattr(se, "close"):
+                    se.close()
+                if pool is not None:
+                    try:
+                        pool.shutdown(wait=True)
+                    except Exception:
+                        pass
+            finally:
+                self.db.close()
 
     def __enter__(self) -> "BoresightKB":
         return self
@@ -1996,127 +2020,75 @@ class BoresightKB:
         program: Optional[str] = None,
         weakness: Optional[str] = None,
         severity_claim: Optional[str] = None,
+        cvss_vector: Optional[str] = None,
+        cvss_score: Optional[float] = None,
         template: str = "h1",
         engagement: Optional[str] = None,
         use_llm: bool = True,
         max_tokens: int = 512,
     ) -> TriageResult:
-        """Pre-submission finding triage; automatically runs in deterministic mode when LLM is unavailable."""
+        """Pre-submission finding triage delegated strictly to `engine.agent.run_triage` with cached LLM."""
         tpl = (template or "h1").strip().lower()
         if tpl not in VALID_TRIAGE_TEMPLATES:
             raise ValueError(
                 f"Invalid triage template {template!r}. Expected one of: {', '.join(VALID_TRIAGE_TEMPLATES)}."
             )
 
+        clean_vec = (cvss_vector or "").strip() or None
+        eff_cvss_score: Optional[float] = float(cvss_score) if cvss_score is not None else None
+        if clean_vec is not None and eff_cvss_score is None:
+            computed = compute_cvss_base_score(clean_vec)
+            if computed is None:
+                raise ValueError(f"Invalid CVSS v3.x vector string: {clean_vec!r}")
+            eff_cvss_score = computed
+
+        eff_sev_claim = severity_claim
+        if not eff_sev_claim and eff_cvss_score is not None:
+            band = _cvss_severity_band(eff_cvss_score)
+            if band in ("none", "low", "medium", "high", "critical"):
+                eff_sev_claim = band
+
         from .engine import agent as agent_mod
 
-        run_triage_fn = agent_mod.run_triage
-        sig = inspect.signature(run_triage_fn)
-        supports_template = "template" in sig.parameters
-
-        if not use_llm:
-            if supports_template:
-                try:
-                    out = _run_coro_sync(
-                        _call_supported(
-                            run_triage_fn,
-                            self.tools,
-                            None,
-                            title=title,
-                            description=description,
-                            program=program,
-                            weakness=weakness,
-                            severity_claim=severity_claim,
-                            template=tpl,
-                            engagement=engagement,
-                            max_tokens=max_tokens,
-                        )
-                    )
-                    out.setdefault("mode", "deterministic")
-                    out.setdefault("template", tpl)
-                    return out  # type: ignore[return-value]
-                except Exception:
-                    pass
-            return _run_deterministic_triage(
+        llm = self._get_llm() if use_llm else None
+        out = _run_coro_sync(
+            _call_supported(
+                agent_mod.run_triage,
                 self.tools,
+                llm,
                 title=title,
                 description=description,
                 program=program,
                 weakness=weakness,
-                severity_claim=severity_claim,
+                severity_claim=eff_sev_claim,
+                cvss_vector=clean_vec,
+                cvss_score=eff_cvss_score,
                 template=tpl,
+                engagement=engagement,
+                max_tokens=max_tokens,
             )
-
-        from .engine.asmie_runtime import AsmieRuntime
-
-        llm = AsmieRuntime(self.settings)
-        try:
-            if llm.available:
-                out = _run_coro_sync(
-                    _call_supported(
-                        run_triage_fn,
-                        self.tools,
-                        llm,
-                        title=title,
-                        description=description,
-                        program=program,
-                        weakness=weakness,
-                        severity_claim=severity_claim,
-                        template=tpl,
-                        engagement=engagement,
-                        max_tokens=max_tokens,
-                    )
-                )
-                out.setdefault("mode", "llm")
-                out.setdefault("template", tpl)
-                if not supports_template and tpl != "h1":
-                    out["finding_draft_md"] = _render_triage_template(
-                        template=tpl,
-                        title=title,
-                        description=description,
-                        program=program,
-                        verdict=out,
-                        neighbors=out.get("nearest_neighbors") or [],
-                        owasp_fixes=[],
-                        prog_profile=out.get("program_profile"),
-                    )
-                return out  # type: ignore[return-value]
-
-            # LLM unavailable: delegate to wave1 run_triage if it supports deterministic mode, else local fallback
-            if supports_template:
-                try:
-                    out = _run_coro_sync(
-                        _call_supported(
-                            run_triage_fn,
-                            self.tools,
-                            llm,
-                            title=title,
-                            description=description,
-                            program=program,
-                            weakness=weakness,
-                            severity_claim=severity_claim,
-                            template=tpl,
-                            engagement=engagement,
-                            max_tokens=max_tokens,
-                        )
-                    )
-                    out.setdefault("mode", "deterministic")
-                    out.setdefault("template", tpl)
-                    return out  # type: ignore[return-value]
-                except Exception:
-                    pass
-
-            return _run_deterministic_triage(
-                self.tools,
-                title=title,
-                description=description,
-                program=program,
-                weakness=weakness,
-                severity_claim=severity_claim,
-                template=tpl,
+        )
+        out = dict(out)
+        out.setdefault("template", tpl)
+        out.setdefault("mode", "llm" if (llm is not None and getattr(llm, "available", False)) else "deterministic")
+        if clean_vec is not None and not out.get("cvss_vector"):
+            out["cvss_vector"] = clean_vec
+        if eff_cvss_score is not None and out.get("cvss_score") is None:
+            out["cvss_score"] = round(eff_cvss_score, 1)
+        if (
+            (out.get("cvss_vector") or out.get("cvss_score") is not None)
+            and isinstance(out.get("finding_draft_md"), str)
+            and "CVSS" not in out["finding_draft_md"]
+        ):
+            cvss_str = (
+                f"{out['cvss_score']:.1f} (`{out['cvss_vector']}`)"
+                if (out.get("cvss_score") is not None and out.get("cvss_vector"))
+                else (f"{out['cvss_score']:.1f}" if out.get("cvss_score") is not None else f"`{out['cvss_vector']}`")
             )
-        finally:
-            llm.close()
+            out["finding_draft_md"] = (
+                out["finding_draft_md"].rstrip() + f"\n\n**CVSS v3.x**: {cvss_str}\n"
+            )
+        return out  # type: ignore[return-value]
 
     def ask(
         self,
@@ -2130,29 +2102,79 @@ class BoresightKB:
         max_tokens: int = 512,
         temperature: float = 0.15,
     ) -> AskResult:
-        """Ask the local ASMIE analyst a grounded security question."""
+        """Ask the local ASMIE analyst a grounded security question using the cached LLM runtime."""
         from .engine.agent import run_ask_sync_payload
-        from .engine.asmie_runtime import AsmieRuntime
 
-        llm = AsmieRuntime(self.settings)
-        try:
-            payload = _run_coro_sync(
-                run_ask_sync_payload(
-                    self.tools,
-                    llm,
-                    question=question,
-                    program=program,
-                    topic=topic,
-                    scope=scope,
-                    mode=mode,
-                    limit=limit,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                )
+        llm = self._get_llm()
+        payload = _run_coro_sync(
+            run_ask_sync_payload(
+                self.tools,
+                llm,
+                question=question,
+                program=program,
+                topic=topic,
+                scope=scope,
+                mode=mode,
+                limit=limit,
+                max_tokens=max_tokens,
+                temperature=temperature,
             )
-            return payload  # type: ignore[return-value]
-        finally:
-            llm.close()
+        )
+        return payload  # type: ignore[return-value]
+
+    # -----------------------------------------------------------------------
+    # Sessions & Receipts Helpers
+    # -----------------------------------------------------------------------
+
+    def list_sessions(self, *, limit: int = 30, offset: int = 0) -> Dict[str, Any]:
+        """List persisted local agent sessions with message and receipt counts."""
+        from .engine import agent as agent_mod
+
+        try:
+            return agent_mod.list_sessions(self.db, limit=limit, offset=offset)
+        except sqlite3.OperationalError:
+            return {"total": 0, "sessions": []}
+
+    def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
+        """Fetch full turns, tool receipts, and chain verification for a session."""
+        from .engine import agent as agent_mod
+
+        try:
+            return agent_mod.get_session_detail(self.db, session_id)
+        except sqlite3.OperationalError:
+            return None
+
+    def delete_session(self, session_id: str) -> bool:
+        """Delete an agent session and its messages from the state database."""
+        if self._state_is_readonly():
+            raise PermissionError("BoresightKB is opened in read-only mode; cannot delete sessions.")
+        from .engine import agent as agent_mod
+
+        return bool(agent_mod.delete_session(self.db, session_id))
+
+    def list_receipts(
+        self,
+        *,
+        session_id: Optional[str] = None,
+        tool_name: Optional[str] = None,
+        caller: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Dict[str, Any]:
+        """List cryptographic tool execution receipts with optional filters."""
+        from .engine import receipts as rcpt_mod
+
+        try:
+            return rcpt_mod.list_receipts(
+                self.db,
+                session_id=session_id,
+                tool_name=tool_name,
+                caller=caller,
+                limit=limit,
+                offset=offset,
+            )
+        except sqlite3.OperationalError:
+            return {"total": 0, "receipts": [], "chain_verification": None}
 
     def verify_receipts(self, session_id: Optional[str] = None) -> ReceiptVerificationResult:
         """Verify HMAC-SHA256 tool receipt chain globally or for a specific session."""
@@ -2180,7 +2202,7 @@ class BoresightKB:
 
     def rotate_receipt_key(self, *, label: Optional[str] = None) -> ReceiptRotationResult:
         """Rotate the local HMAC receipt signing key while retaining prior keys for verification."""
-        if self.db.readonly:
+        if self._state_is_readonly():
             raise PermissionError("BoresightKB is opened in read-only mode; cannot rotate receipt key.")
         from .engine import receipts as rcpt_mod
 
@@ -2215,7 +2237,7 @@ class BoresightKB:
         notes: Optional[str] = None,
     ) -> EngagementRecord:
         """Create or update an assessment engagement workspace."""
-        if self.db.readonly:
+        if self._state_is_readonly():
             raise PermissionError("BoresightKB is opened in read-only mode; cannot create engagements.")
         clean_slug = normalize_slug(slug)
         clean_name = (name or "").strip() or clean_slug
@@ -2361,7 +2383,7 @@ class BoresightKB:
         content_md: Optional[str] = None,
     ) -> EngagementArtifactRecord:
         """Pin a hunt dossier, enrich result, triage draft, note, or custom artifact to an engagement."""
-        if self.db.readonly:
+        if self._state_is_readonly():
             raise PermissionError("BoresightKB is opened in read-only mode; cannot pin engagement artifacts.")
         clean_slug = normalize_slug(slug)
         if self.get_engagement(clean_slug) is None:
@@ -2410,9 +2432,69 @@ class BoresightKB:
         assert row is not None
         return _shape_artifact(row)
 
+    def update_engagement(
+        self,
+        slug: str,
+        *,
+        name: Optional[str] = None,
+        target: Optional[str] = None,
+        program: Optional[str] = None,
+        scope: Any = None,
+        status: Optional[str] = None,
+        notes: Optional[str] = None,
+    ) -> Optional[EngagementRecord]:
+        """Partially update an engagement's metadata; returns None if not found."""
+        if self._state_is_readonly():
+            raise PermissionError("BoresightKB is opened in read-only mode; cannot update engagements.")
+        upd_fn = getattr(self.db, "update_engagement", None)
+        if callable(upd_fn):
+            raw = _call_supported(
+                upd_fn,
+                slug,
+                name=name,
+                target=target,
+                program=program,
+                scope=scope,
+                status=status,
+                notes=notes,
+            )
+            return _shape_engagement(raw) if isinstance(raw, dict) else None
+        existing = self.get_engagement(slug)
+        if existing is None:
+            return None
+        return self.create_engagement(
+            slug=slug,
+            name=name if name is not None else str(existing.get("name") or slug),
+            target=target if target is not None else existing.get("target"),
+            program=program if program is not None else existing.get("program"),
+            scope=scope if scope is not None else existing.get("scope"),
+            status=status if status is not None else str(existing.get("status") or "active"),
+            notes=notes if notes is not None else existing.get("notes"),
+        )
+
+    def delete_engagement_artifact(self, slug: str, artifact_id: int) -> bool:
+        """Delete a single pinned artifact from an engagement."""
+        if self._state_is_readonly():
+            raise PermissionError("BoresightKB is opened in read-only mode; cannot delete engagement artifacts.")
+        del_fn = getattr(self.db, "delete_engagement_artifact", None)
+        if callable(del_fn):
+            return bool(del_fn(slug, int(artifact_id)))
+        try:
+            with _state_write_ctx(self.db) as conn:
+                cur = conn.execute(
+                    "DELETE FROM engagement_artifacts WHERE engagement_slug = ? AND id = ?",
+                    (slug, int(artifact_id)),
+                )
+                if cur.rowcount > 0:
+                    conn.execute("UPDATE engagements SET updated_at = ? WHERE slug = ?", (_now_iso(), slug))
+                    return True
+                return False
+        except sqlite3.OperationalError:
+            return False
+
     def delete_engagement(self, slug: str) -> bool:
         """Delete an engagement and cascade-delete its pinned artifacts."""
-        if self.db.readonly:
+        if self._state_is_readonly():
             raise PermissionError("BoresightKB is opened in read-only mode; cannot delete engagements.")
         del_fn = getattr(self.db, "delete_engagement", None)
         if callable(del_fn):
@@ -2423,6 +2505,648 @@ class BoresightKB:
                 return cur.rowcount > 0
         except sqlite3.OperationalError:
             return False
+
+    def export_engagement_bundle(
+        self,
+        slug: str,
+        out_path: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        """Export an engagement as a signed, 100% offline, zero-CDN `.zip` evidence bundle.
+
+        Contains:
+          - `executive_report.md`
+          - `executive_report.html` (print-styled, inline SVG chart, zero CDN/external assets)
+          - `engagement.json`
+          - `findings.sarif.json`
+          - `receipts.json`
+          - `verify_bundle.py` (standalone zero-dependency integrity verifier)
+          - `SHA256SUMS`
+          - `bundle_signature.json` (SHA-256 + optional HMAC-SHA256 using local receipt key)
+        """
+        eng = self.get_engagement(slug)
+        if eng is None:
+            raise KeyError(f"Engagement not found: {slug}")
+
+        receipt_check = dict(self.verify_receipts())
+        receipts_data = self.list_receipts(limit=200)
+        artifact_counts: Dict[str, int] = {}
+        for art in eng.get("artifacts") or []:
+            k = str(art.get("kind") or "other").lower()
+            artifact_counts[k] = artifact_counts.get(k, 0) + 1
+
+        now_iso = _now_iso()
+        md_text = _render_engagement_bundle_md(
+            dict(eng), receipt_check=receipt_check, artifact_counts=artifact_counts
+        )
+        html_text = _render_engagement_bundle_html(
+            dict(eng), receipt_check=receipt_check, artifact_counts=artifact_counts
+        )
+        sarif_obj = _build_engagement_sarif(dict(eng))
+        eng_json = json.dumps(
+            {
+                "schema": "boresight-engagement-bundle-v1",
+                "generated_at": now_iso,
+                "engine": f"boresight/{__version__}",
+                "offline": True,
+                "engagement": eng,
+                "artifact_counts": artifact_counts,
+            },
+            indent=2,
+            ensure_ascii=False,
+            default=str,
+        ) + "\n"
+        receipts_json = json.dumps(
+            {
+                "generated_at": now_iso,
+                "chain_verification": receipt_check,
+                "total": receipts_data.get("total", 0),
+                "receipts": receipts_data.get("receipts", []),
+            },
+            indent=2,
+            ensure_ascii=False,
+            default=str,
+        ) + "\n"
+        sarif_json = json.dumps(sarif_obj, indent=2, ensure_ascii=False) + "\n"
+        verifier_py = _render_bundle_verify_script()
+
+        content_files: Dict[str, bytes] = {
+            "engagement.json": eng_json.encode("utf-8"),
+            "executive_report.md": md_text.encode("utf-8"),
+            "executive_report.html": html_text.encode("utf-8"),
+            "findings.sarif.json": sarif_json.encode("utf-8"),
+            "receipts.json": receipts_json.encode("utf-8"),
+            "verify_bundle.py": verifier_py.encode("utf-8"),
+        }
+
+        sha_lines: List[str] = []
+        file_digests: Dict[str, str] = {}
+        for fname in sorted(content_files.keys()):
+            digest = hashlib.sha256(content_files[fname]).hexdigest()
+            file_digests[fname] = digest
+            sha_lines.append(f"{digest}  {fname}")
+        sha_sums_bytes = ("\n".join(sha_lines) + "\n").encode("utf-8")
+        bundle_sha256 = hashlib.sha256(sha_sums_bytes).hexdigest()
+
+        # Sign bundle_sha256 using existing receipt key if present (strictly read-only lookup!)
+        signed = False
+        sig_key_id: Optional[str] = None
+        sig_hmac: Optional[str] = None
+        try:
+            from .engine import receipts as rcpt_mod
+
+            kp = rcpt_mod._key_path_for(self.db)
+            active_kid, keys = rcpt_mod.load_keyring(kp, readonly=True, create_if_missing=False)
+            if active_kid and active_kid in keys:
+                sig_payload = f"boresight-bundle-v1|{eng['slug']}|{bundle_sha256}".encode("utf-8")
+                sig_hmac = rcpt_mod.hmac_sha256_hex(keys[active_kid], sig_payload, self.settings)
+                sig_key_id = active_kid
+                signed = True
+        except Exception:
+            signed = False
+
+        sig_doc = {
+            "schema": "boresight-engagement-bundle-signature-v1",
+            "slug": eng["slug"],
+            "generated_at": now_iso,
+            "engine": f"boresight/{__version__}",
+            "bundle_sha256": bundle_sha256,
+            "file_count": len(content_files),
+            "signed": signed,
+            "hmac_alg": "hmac-sha256" if signed else None,
+            "key_id": sig_key_id,
+            "hmac_sha256": sig_hmac,
+        }
+        sig_bytes = (json.dumps(sig_doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+        buf = io.BytesIO()
+        fixed_dt = (2026, 1, 1, 0, 0, 0)
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            all_entries = {
+                **content_files,
+                "SHA256SUMS": sha_sums_bytes,
+                "bundle_signature.json": sig_bytes,
+            }
+            for fname in sorted(all_entries.keys()):
+                zi = zipfile.ZipInfo(fname, date_time=fixed_dt)
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zi.external_attr = (0o100755 if fname == "verify_bundle.py" else 0o100644) << 16
+                zf.writestr(zi, all_entries[fname])
+
+        zip_bytes = buf.getvalue()
+        resolved_out: Optional[str] = None
+        if out_path is not None:
+            dest = Path(out_path).expanduser().resolve()
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+            try:
+                with os.fdopen(tmp_fd, "wb") as fh:
+                    fh.write(zip_bytes)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_name, dest)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+            resolved_out = str(dest)
+
+        res: Dict[str, Any] = {
+            "ok": True,
+            "slug": eng["slug"],
+            "path": resolved_out,
+            "bytes": len(zip_bytes),
+            "file_count": len(content_files) + 2,
+            "files": sorted([*content_files.keys(), "SHA256SUMS", "bundle_signature.json"]),
+            "bundle_sha256": bundle_sha256,
+            "signed": signed,
+            "key_id": sig_key_id,
+            "hmac_sha256": sig_hmac,
+            "receipt_chain_valid": bool(receipt_check.get("ok")),
+        }
+        if out_path is None:
+            res["zip_bytes"] = zip_bytes
+        return res
+
+    def _compute_empirical_cvss_for_export(
+        self,
+        *,
+        report_ids: Sequence[int],
+        cve_scores: Sequence[float],
+    ) -> Dict[str, Any]:
+        scores: List[float] = [float(s) for s in cve_scores if s is not None and 0.0 < float(s) <= 10.0]
+        source_parts: List[str] = []
+        if scores:
+            source_parts.append("matched_cves")
+        rep_scores: List[float] = []
+        for rid in report_ids:
+            try:
+                rep = self.get_report(int(rid), max_chars=256)
+            except Exception:
+                rep = None
+            if rep and rep.get("cvss") is not None:
+                val = float(rep["cvss"])
+                if 0.0 < val <= 10.0:
+                    rep_scores.append(val)
+        if rep_scores:
+            scores.extend(rep_scores)
+            source_parts.append("h1_precedents")
+        if not scores:
+            return {
+                "median_score": None,
+                "max_score": None,
+                "sample_size": 0,
+                "severity_band": "unscored",
+                "source": "corpus_no_cvss_recorded",
+            }
+        scores.sort()
+        median = round(scores[len(scores) // 2], 1)
+        mx = round(scores[-1], 1)
+        return {
+            "median_score": median,
+            "max_score": mx,
+            "sample_size": len(scores),
+            "severity_band": _cvss_severity_band(median),
+            "source": "+".join(source_parts) or "corpus",
+        }
+
+    def export_ecosystem(
+        self,
+        target: str,
+        *,
+        program: str = "Shopify",
+        scenario: Optional[str] = None,
+        vuln_class: str = "SSRF",
+        protection: str = "ssrf",
+        technologies: Optional[Sequence[str]] = None,
+        limit: int = 5,
+        validate_schema: bool = True,
+    ) -> Dict[str, Any]:
+        """Export schema-validated offline bundles for `metamorph`, `bounty-report-studio`, or `ebpf-sentinel`."""
+        tgt = (target or "").strip().lower()
+        if tgt not in VALID_ECOSYSTEM_TARGETS:
+            raise ValueError(
+                f"Unsupported ecosystem export target {target!r}. "
+                f"Expected one of: {', '.join(VALID_ECOSYSTEM_TARGETS)}."
+            )
+
+        # Delegate strictly to canonical `boresight.core.ecosystem.export_ecosystem` when available
+        eff_program = (program or "Shopify").strip() or "Shopify"
+        eff_class = (vuln_class or "SSRF").strip() or "SSRF"
+        eff_scenario = (
+            scenario.strip()
+            if scenario and scenario.strip()
+            else f"{eff_class} affecting {eff_program} application boundary"
+        )
+        eff_techs = [str(t).strip() for t in (technologies or ()) if str(t).strip()]
+        lim = min(max(int(limit or 5), 1), 25)
+
+        try:
+            from .core import ecosystem as eco_mod  # type: ignore[attr-defined]
+
+            fn = getattr(eco_mod, "export_ecosystem", None)
+            if callable(fn):
+                eco_res = dict(
+                    _call_supported(
+                        fn,
+                        self,
+                        tgt,
+                        program=eff_program,
+                        scenario=eff_scenario,
+                        vuln_class=eff_class,
+                        protection=protection,
+                        technologies=eff_techs,
+                        limit=lim,
+                        validate=validate_schema,
+                    )
+                )
+                payload_obj = eco_res["payload"]
+                if tgt == "ebpf-sentinel":
+                    out_fmt = "yaml"
+                    rendered_str = str(
+                        eco_res.get("yaml")
+                        or (json.dumps(payload_obj, indent=2, ensure_ascii=False) + "\n")
+                    )
+                else:
+                    out_fmt = "json"
+                    rendered_str = json.dumps(payload_obj, indent=2, ensure_ascii=False) + "\n"
+                eco_res["ok"] = True
+                eco_res["schema_validated"] = bool(eco_res.get("validated", validate_schema))
+                eco_res["format"] = out_fmt
+                eco_res["rendered"] = rendered_str
+                return eco_res
+        except ImportError:
+            pass
+
+        now_z = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        schema_file = ""
+        payload: Dict[str, Any]
+        rendered: str
+        out_format: str
+
+        if tgt == "metamorph":
+            schema_file = "metamorph.prior-art.v1.json"
+            hunt = self.hunt_target(
+                eff_program,
+                focus=f"{eff_class} {eff_scenario}"[:180],
+                technologies=eff_techs or None,
+                limit=lim,
+            )
+            h1_hits = self.hybrid_search(
+                eff_scenario, scope="reports", mode="hybrid", alpha=0.55, limit=lim
+            )["results"]
+            bypasses = self.find_bypasses(
+                protection=protection, blocked_by=eff_scenario, limit=lim, excerpt_chars=260
+            )
+            playbook = self.get_testing_playbook(eff_class, limit=2, excerpt_chars=240)
+            cve_audit = self.find_cves(eff_techs, limit=lim) if eff_techs else {"results": []}
+
+            kev_variants: List[Dict[str, Any]] = []
+            for grp in cve_audit.get("results") or []:
+                for c in grp.get("cves") or []:
+                    cid = str(c.get("id") or "").upper()
+                    if not re.match(r"^CVE-\d{4}-\d{4,7}$", cid):
+                        continue
+                    kev_variants.append(
+                        {
+                            "technology": str(grp.get("technology") or ""),
+                            "cve_id": cid,
+                            "name": c.get("name"),
+                            "severity": c.get("severity"),
+                            "cvss": c.get("cvss"),
+                            "kev": bool(c.get("exploited_in_the_wild")),
+                            "epss_percent": c.get("exploit_likelihood_percent"),
+                            "version_fit": c.get("version_fit"),
+                            "has_check": bool(c.get("run")),
+                        }
+                    )
+
+            lateral_refs: Dict[str, List[Dict[str, Any]]] = {}
+            for src in ("HackTricks", "PayloadsAllTheThings", "Exploit-DB"):
+                hits = self.hybrid_search(
+                    eff_scenario, scope="techniques", source=src, mode="hybrid", limit=2
+                )["results"]
+                lateral_refs[src] = [
+                    {
+                        "id": h["id"],
+                        "title": str(h.get("title") or ""),
+                        "rrf_score": round(float(h.get("rrf_score") or 0.0), 4),
+                        "url": h.get("url"),
+                    }
+                    for h in hits
+                ]
+
+            hunt_sum = hunt.get("summary") or {}
+            quartiles = hunt.get("payout_quartiles") or {}
+            payload = {
+                "schema": "xonoxitron.metamorph.prior-art.v1",
+                "source_engine": f"boresight/{__version__}",
+                "offline": True,
+                "generated_at": now_z,
+                "target": eff_program,
+                "scenario": eff_scenario,
+                "vuln_class": eff_class,
+                "hunt_summary": {
+                    "total_reports": int(hunt_sum.get("total_reports") or 0),
+                    "total_cves": int(hunt_sum.get("total_cves") or 0),
+                    "kev_count": int(hunt_sum.get("kev_count") or 0),
+                    "payout_median_usd": int(quartiles.get("median") or 0),
+                },
+                "prior_art_reports": [
+                    {
+                        "report_id": int(r["id"]),
+                        "program": r.get("program"),
+                        "severity": r.get("severity"),
+                        "bounty_usd": r.get("bounty_usd"),
+                        "rrf_score": round(float(r.get("rrf_score") or 0.0), 4),
+                        "title": str(r.get("title") or ""),
+                    }
+                    for r in h1_hits
+                ],
+                "kev_and_cve_variants": kev_variants,
+                "defense_bypass_precedents": [
+                    {
+                        "report_id": int(b["id"]),
+                        "program": b.get("program"),
+                        "got_past": list(b.get("got_past") or []),
+                        "title": str(b.get("title") or ""),
+                    }
+                    for b in (bypasses.get("results") or [])
+                ],
+                "often_chained_with": list((playbook.get("often_chained_with") or [])[:5]),
+                "lateral_references": lateral_refs,
+            }
+            out_format = "json"
+            rendered = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+
+        elif tgt == "bounty-report-studio":
+            schema_file = "bounty-report-studio.draft.v1.json"
+            hunt = self.hunt_target(
+                eff_program,
+                focus=f"{eff_class} {eff_scenario}"[:180],
+                technologies=eff_techs or None,
+                limit=lim,
+            )
+            h1_hits = self.hybrid_search(
+                eff_scenario, scope="reports", mode="hybrid", alpha=0.55, limit=lim
+            )["results"]
+            prog_hist = hunt.get("program_history") or {}
+            if not prog_hist:
+                try:
+                    prog_hist = self.get_program_history(eff_program, limit=5)
+                except Exception:
+                    prog_hist = {}
+            cwe_hits = self.hybrid_search(
+                f"{eff_class} {eff_scenario}", scope="techniques", source="MITRE-CWE", limit=2
+            )["results"]
+            owasp_fix = self.hybrid_search(
+                f"{eff_class} prevention remediation allowlist",
+                scope="techniques",
+                source="OWASP-CheatSheets",
+                limit=2,
+            )["results"]
+            wstg_qa = self.hybrid_search(
+                f"testing for {eff_class} {eff_scenario}",
+                scope="techniques",
+                source="OWASP-WSTG",
+                limit=2,
+            )["results"]
+
+            bounties = sorted(int(round(float(r["bounty_usd"]))) for r in h1_hits if r.get("bounty_usd"))
+            quartiles = hunt.get("payout_quartiles") or {}
+            median_bounty = (
+                bounties[len(bounties) // 2]
+                if bounties
+                else (int(quartiles["median"]) if quartiles.get("median") else None)
+            )
+            max_bounty = (
+                bounties[-1]
+                if bounties
+                else (int(quartiles["max"]) if quartiles.get("max") else None)
+            )
+            p25_bounty = (
+                int(quartiles["p25"])
+                if quartiles.get("p25")
+                else (bounties[len(bounties) // 4] if bounties else None)
+            )
+            p75_bounty = (
+                int(quartiles["p75"])
+                if quartiles.get("p75")
+                else (bounties[(3 * len(bounties)) // 4] if bounties else None)
+            )
+
+            cwe_label = str(cwe_hits[0]["title"]) if cwe_hits else eff_class
+            cwe_codes = _CWE_ID_RE.findall(cwe_label)
+            cwe_code = cwe_codes[0].upper() if cwe_codes else "CWE-918"
+
+            cve_scores: List[float] = []
+            for c_item in hunt.get("stack_cves") or []:
+                if isinstance(c_item, dict) and c_item.get("cvss") is not None:
+                    cve_scores.append(float(c_item["cvss"]))
+            empirical_cvss = self._compute_empirical_cvss_for_export(
+                report_ids=[int(r["id"]) for r in h1_hits],
+                cve_scores=cve_scores,
+            )
+
+            prog_name = str(prog_hist.get("program") or eff_program)
+            prog_total = int(prog_hist.get("total_reports") or 0)
+            prog_bounties = float(prog_hist.get("bounties_usd") or 0.0)
+
+            prior_art = [
+                {
+                    "report_id": int(r["id"]),
+                    "program": r.get("program"),
+                    "severity": r.get("severity"),
+                    "bounty_usd": r.get("bounty_usd"),
+                    "rrf_score": round(float(r.get("rrf_score") or 0.0), 4),
+                    "title": str(r.get("title") or ""),
+                }
+                for r in h1_hits
+            ]
+            owasp_out = [
+                {
+                    "title": str(it.get("title") or ""),
+                    "url": it.get("url"),
+                    "snippet": _clip_line(str(it.get("snippet") or ""), 200),
+                }
+                for it in owasp_fix
+            ]
+            wstg_out = [
+                {
+                    "title": str(it.get("title") or ""),
+                    "snippet": _clip_line(str(it.get("snippet") or ""), 180),
+                }
+                for it in wstg_qa
+            ]
+
+            cvss_display = (
+                f"Empirical Median `{empirical_cvss['median_score']:.1f}` ({empirical_cvss['severity_band'].upper()}, "
+                f"max `{empirical_cvss['max_score']:.1f}`, n={empirical_cvss['sample_size']})"
+                if empirical_cvss["median_score"] is not None
+                else "Unscored in matched precedents"
+            )
+            md_lines = [
+                f"# [DRAFT] {eff_scenario}",
+                "",
+                "| Field | Pre-Filled Empirical Value |",
+                "| :--- | :--- |",
+                f"| **Target Program** | `{prog_name}` ({prog_total} disclosed reports, `${int(prog_bounties):,}` historic total) |",
+                f"| **Vulnerability Class** | `{eff_class}` |",
+                f"| **Primary CWE** | `{cwe_code}` ({cwe_label}) |",
+                f"| **Empirical Corpus CVSS** | {cvss_display} |",
+                f"| **Empirical Precedent Payout** | Median: `{f'${median_bounty:,}' if median_bounty else 'n/a'}` / Max: `{f'${max_bounty:,}' if max_bounty else 'n/a'}` |",
+                "",
+                "## Summary",
+                f"{eff_scenario}. Confirm in-scope asset and attach deterministic request/response evidence.",
+                "",
+                "## Prior-Art Collision Radar",
+                *[
+                    f"- **#{p['report_id']}** [{p.get('program') or 'unknown'} | {p.get('severity') or 'n/a'}] {p['title']}"
+                    for p in prior_art
+                ],
+                "",
+                "## Recommended Remediation (OWASP)",
+                *[f"- **{o['title']}**: {o['snippet']}" for o in owasp_out],
+                "",
+                "## Verification Plan (OWASP WSTG)",
+                *[f"- **{w['title']}**: {w['snippet']}" for w in wstg_out],
+            ]
+            md_text = "\n".join(md_lines).strip() + "\n"
+
+            payload = {
+                "schema": "xonoxitron.bounty-report-studio.draft.v1",
+                "source_engine": f"boresight/{__version__}",
+                "offline": True,
+                "generated_at": now_z,
+                "program": {
+                    "name": prog_name,
+                    "total_reports": prog_total,
+                    "bounties_usd": round(prog_bounties, 2),
+                },
+                "title": eff_scenario,
+                "vuln_class": eff_class,
+                "cwe_id": cwe_code,
+                "cwe_label": cwe_label,
+                "empirical_cvss": empirical_cvss,
+                "empirical_payout_usd": {
+                    "p25": p25_bounty,
+                    "median": median_bounty,
+                    "p75": p75_bounty,
+                    "max": max_bounty,
+                },
+                "prior_art_radar": prior_art,
+                "owasp_remediation": owasp_out,
+                "wstg_verification": wstg_out,
+                "markdown": md_text,
+            }
+            out_format = "json"
+            rendered = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+
+        else:
+            # ebpf-sentinel
+            schema_file = "ebpf-sentinel.detection-bundle.v1.json"
+            attack_hits = self.hybrid_search(
+                f"{eff_scenario} cloud metadata credential access",
+                scope="techniques",
+                source="MITRE-ATTACK",
+                limit=lim,
+            )["results"]
+            sigma_hits = self.hybrid_search(
+                f"{eff_class} {eff_scenario} web request alert",
+                scope="techniques",
+                source="SigmaHQ",
+                limit=lim,
+            )["results"]
+            gtfo_hits = self.hybrid_search(
+                "reverse shell network outbound file read",
+                scope="techniques",
+                source="GTFOBins",
+                limit=2,
+            )["results"]
+
+            tids: List[str] = []
+            attack_out: List[Dict[str, Any]] = []
+            for item in attack_hits:
+                found = _ATTACK_TID_RE.findall(str(item.get("title") or ""))
+                tid = found[0] if found else "UNMAPPED"
+                if tid != "UNMAPPED" and tid not in tids:
+                    tids.append(tid)
+                entry: Dict[str, Any] = {
+                    "technique_id": tid,
+                    "title": str(item.get("title") or ""),
+                    "rrf_score": round(float(item.get("rrf_score") or 0.0), 4),
+                }
+                if item.get("url"):
+                    entry["reference"] = str(item["url"])
+                attack_out.append(entry)
+
+            sigma_out: List[Dict[str, Any]] = []
+            for item in sigma_hits:
+                entry = {
+                    "boresight_tech_id": item["id"],
+                    "title": str(item.get("title") or ""),
+                    "rrf_score": round(float(item.get("rrf_score") or 0.0), 4),
+                }
+                if item.get("url"):
+                    entry["reference"] = str(item["url"])
+                sigma_out.append(entry)
+
+            gtfo_out = [
+                {"boresight_tech_id": item["id"], "title": str(item.get("title") or "")}
+                for item in gtfo_hits
+            ]
+
+            payload = {
+                "schema": "xonoxitron.ebpf-sentinel.detection-bundle.v1",
+                "generated_by": f"boresight/{__version__}",
+                "offline": True,
+                "generated_at": now_z,
+                "scenario": eff_scenario,
+                "vuln_class": eff_class,
+                "kernel_sensors": [
+                    {
+                        "hook": "tracepoint/syscalls/sys_enter_connect",
+                        "watch": "outbound_metadata_and_rfc1918_egress",
+                        "description": "Alert when web application workers initiate unexpected egress sockets to link-local metadata ranges.",
+                    },
+                    {
+                        "hook": "tracepoint/sched/sched_process_exec",
+                        "watch": "unexpected_child_process_from_web_worker",
+                        "description": "Alert when HTTP/PDF/worker processes spawn interactive interpreters or network utilities.",
+                    },
+                ],
+                "mitre_attack_techniques": attack_out,
+                "sigmahq_rules": sigma_out,
+                "gtfobins_exec_watch": gtfo_out,
+                "attack_ids_summary": tids,
+            }
+            out_format = "yaml"
+            try:
+                import yaml
+
+                rendered = yaml.safe_dump(payload, sort_keys=False, allow_unicode=True)
+            except ImportError:
+                rendered = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+
+        schema_validated = False
+        if validate_schema and schema_file:
+            schema_path = self.settings.root_dir / "docs" / "schemas" / schema_file
+            if schema_path.is_file():
+                schema_doc = json.loads(schema_path.read_text(encoding="utf-8"))
+                _validate_json_schema_basic(payload, schema_doc)
+                schema_validated = True
+
+        return {
+            "ok": True,
+            "target": tgt,
+            "schema": payload["schema"],
+            "schema_validated": schema_validated,
+            "format": out_format,
+            "payload": payload,
+            "rendered": rendered,
+        }
 
     def graph(self) -> Dict[str, Any]:
         return self.db.get_graph()
@@ -2448,7 +3172,7 @@ class AsyncBoresightKB:
         *,
         embedder_dir: Optional[str | Path] = None,
         state_db_path: Optional[str | Path] = None,
-        readonly: bool = False,
+        readonly: Optional[bool] = None,
         settings: Optional[BoresightSettings] = None,
     ) -> None:
         self._init_kwargs: Dict[str, Any] = {
@@ -2459,11 +3183,33 @@ class AsyncBoresightKB:
             "settings": settings,
         }
         self._kb: Optional[BoresightKB] = None
+        self._open_lock: Optional[asyncio.Lock] = None
+        self._open_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._sync_init_lock = threading.Lock()
+
+    def _get_open_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._open_lock is None or self._open_lock_loop is not loop:
+            self._open_lock = asyncio.Lock()
+            self._open_lock_loop = loop
+        return self._open_lock
 
     def _ensure_kb(self) -> BoresightKB:
         if self._kb is None:
-            self._kb = BoresightKB(**self._init_kwargs)
+            with self._sync_init_lock:
+                if self._kb is None:
+                    self._kb = BoresightKB(**self._init_kwargs)
         return self._kb
+
+    async def _get_kb(self) -> BoresightKB:
+        """Race-free, event-loop-safe lazy initialization guarded by `asyncio.Lock` inside `to_thread`."""
+        if self._kb is not None:
+            return self._kb
+        lock = self._get_open_lock()
+        async with lock:
+            if self._kb is None:
+                self._kb = await asyncio.to_thread(lambda: BoresightKB(**self._init_kwargs))
+            return self._kb
 
     @property
     def sync_kb(self) -> BoresightKB:
@@ -2482,15 +3228,16 @@ class AsyncBoresightKB:
         return self._ensure_kb().tools
 
     async def open(self) -> "AsyncBoresightKB":
-        if self._kb is None:
-            self._kb = await asyncio.to_thread(lambda: BoresightKB(**self._init_kwargs))
+        await self._get_kb()
         return self
 
     async def close(self) -> None:
-        if self._kb is not None:
-            kb = self._kb
-            self._kb = None
-            await asyncio.to_thread(kb.close)
+        lock = self._get_open_lock()
+        async with lock:
+            if self._kb is not None:
+                kb = self._kb
+                self._kb = None
+                await asyncio.to_thread(kb.close)
 
     async def __aenter__(self) -> "AsyncBoresightKB":
         return await self.open()
@@ -2499,9 +3246,103 @@ class AsyncBoresightKB:
         await self.close()
 
     async def _run(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
-        kb = self._ensure_kb()
+        kb = await self._get_kb()
         fn = getattr(kb, method_name)
         return await asyncio.to_thread(lambda: fn(*args, **kwargs))
+
+    async def ask_stream(
+        self,
+        question: str,
+        *,
+        program: Optional[str] = None,
+        topic: Optional[str] = None,
+        scope: str = "all",
+        mode: str = "hybrid",
+        limit: int = 6,
+        max_tokens: int = 512,
+        temperature: float = 0.15,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> AsyncIterator[Dict[str, Any]]:
+        """Stream grounded ASMIE analyst events (`context`, `token`, `done`, `error`)."""
+        from .engine.agent import run_ask_stream
+
+        kb = await self._get_kb()
+        llm = await asyncio.to_thread(kb._get_llm)
+        async for ev in run_ask_stream(
+            kb.tools,
+            llm,
+            question=question,
+            program=program,
+            topic=topic,
+            scope=scope,
+            mode=mode,
+            limit=limit,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            cancel_event=cancel_event,
+        ):
+            yield ev
+
+    async def agent_stream(
+        self,
+        prompt: str,
+        *,
+        session_id: Optional[str] = None,
+        mode: str = "agent",
+        program: Optional[str] = None,
+        engagement: Optional[str] = None,
+        allow_private_docs: bool = False,
+        max_steps: int = 3,
+        max_tokens: int = 640,
+        temperature: float = 0.15,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> AsyncIterator[Dict[str, Any]]:
+        """Stream multi-step local ReAct agent events (`session`, `status`, `tool_call`, `tool_result`, `token`, `done`)."""
+        from .engine.agent import run_agent_stream
+
+        kb = await self._get_kb()
+        llm = await asyncio.to_thread(kb._get_llm)
+        async for ev in run_agent_stream(
+            kb.tools,
+            llm,
+            prompt=prompt,
+            session_id=session_id,
+            mode=mode,
+            program=program,
+            engagement=engagement,
+            allow_private_docs=allow_private_docs,
+            max_steps=max_steps,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            cancel_event=cancel_event,
+        ):
+            yield ev
+
+    async def list_sessions(self, *, limit: int = 30, offset: int = 0) -> Dict[str, Any]:
+        return await self._run("list_sessions", limit=limit, offset=offset)
+
+    async def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
+        return await self._run("get_session", session_id)
+
+    async def delete_session(self, session_id: str) -> bool:
+        return await self._run("delete_session", session_id)
+
+    async def list_receipts(self, **kwargs: Any) -> Dict[str, Any]:
+        return await self._run("list_receipts", **kwargs)
+
+    async def update_engagement(self, slug: str, **kwargs: Any) -> Optional[EngagementRecord]:
+        return await self._run("update_engagement", slug, **kwargs)
+
+    async def delete_engagement_artifact(self, slug: str, artifact_id: int) -> bool:
+        return await self._run("delete_engagement_artifact", slug, artifact_id)
+
+    async def export_engagement_bundle(
+        self, slug: str, out_path: Optional[str | Path] = None
+    ) -> Dict[str, Any]:
+        return await self._run("export_engagement_bundle", slug, out_path=out_path)
+
+    async def export_ecosystem(self, target: str, **kwargs: Any) -> Dict[str, Any]:
+        return await self._run("export_ecosystem", target, **kwargs)
 
     async def call_tool(
         self,

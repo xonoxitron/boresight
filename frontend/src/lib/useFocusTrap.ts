@@ -38,6 +38,7 @@ export function useFocusTrap(
   containerRef: RefObject<HTMLElement | null>,
   active: boolean,
   onEscape?: () => void,
+  shouldRestoreFocusRef?: RefObject<boolean>,
 ) {
   const onEscapeRef = useRef(onEscape);
   onEscapeRef.current = onEscape;
@@ -53,11 +54,11 @@ export function useFocusTrap(
       const alreadyInside = prevFocus && container.contains(prevFocus);
       if (!alreadyInside) {
         if (preferred && isVisibleFocusable(preferred)) {
-          preferred.focus();
+          preferred.focus({ preventScroll: true });
         } else if (items.length > 0) {
-          items[0].focus();
+          items[0].focus({ preventScroll: true });
         } else {
-          container.focus();
+          container.focus({ preventScroll: true });
         }
       }
     }
@@ -73,7 +74,7 @@ export function useFocusTrap(
       const items = getFocusable(container);
       if (items.length === 0) {
         e.preventDefault();
-        container.focus();
+        container.focus({ preventScroll: true });
         return;
       }
       const first = items[0];
@@ -95,9 +96,15 @@ export function useFocusTrap(
     document.addEventListener("keydown", onKeyDown, true);
     return () => {
       document.removeEventListener("keydown", onKeyDown, true);
-      if (prevFocus && typeof prevFocus.focus === "function" && document.contains(prevFocus)) {
-        prevFocus.focus();
+      const allowRestore = shouldRestoreFocusRef ? shouldRestoreFocusRef.current !== false : true;
+      if (
+        allowRestore &&
+        prevFocus &&
+        typeof prevFocus.focus === "function" &&
+        document.contains(prevFocus)
+      ) {
+        prevFocus.focus({ preventScroll: true });
       }
     };
-  }, [containerRef, active]);
+  }, [containerRef, active, shouldRestoreFocusRef]);
 }

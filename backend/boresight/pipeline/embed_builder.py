@@ -715,6 +715,26 @@ def _count_embedded_rows(conn: sqlite3.Connection, scope: str, model_id: str) ->
     return int(row[0]) if row else 0
 
 
+def _resolve_embedder_dir(spec: EmbedderSpec, model_dir: Optional[Path | str], repo_root: Path) -> Path:
+    """Resolve embedder directory honoring explicit override -> BORESIGHT_MODELS_DIR -> BORESIGHT_DATA_DIR -> repo."""
+    if model_dir:
+        return Path(model_dir).expanduser().resolve()
+    env_emb_dir = (os.environ.get("BORESIGHT_EMBEDDER_DIR") or "").strip()
+    if env_emb_dir:
+        cand = Path(env_emb_dir).expanduser().resolve()
+        if cand.name == spec.name or (cand / spec.onnx_file).is_file():
+            return cand
+    env_models = (os.environ.get("BORESIGHT_MODELS_DIR") or "").strip()
+    if env_models:
+        return (Path(env_models).expanduser().resolve() / "embedders" / spec.name).resolve()
+    env_data = (os.environ.get("BORESIGHT_DATA_DIR") or "").strip()
+    if env_data:
+        cand = (Path(env_data).expanduser().resolve() / "models" / "embedders" / spec.name).resolve()
+        if cand.exists() or not (repo_root / spec.rel_dir).exists():
+            return cand
+    return (repo_root / spec.rel_dir).resolve()
+
+
 def build_embeddings(
     db_path: Path | str,
     *,
@@ -730,12 +750,12 @@ def build_embeddings(
 ) -> EmbedBuildStats:
     """Incrementally embed all requested Boresight scopes using 6x1T INT8 ONNX."""
     repo_root = _repo_root()
-    db_p = Path(db_path).resolve()
+    db_p = Path(db_path).expanduser().resolve()
     if not db_p.is_file():
         raise FileNotFoundError(f"SQLite DB not found: {db_p}")
 
     spec = resolve_embedder_spec(model_name)
-    m_dir = Path(model_dir).resolve() if model_dir else (repo_root / spec.rel_dir)
+    m_dir = _resolve_embedder_dir(spec, model_dir, repo_root)
 
     t_all0 = time.perf_counter()
     started_at = _utc_now()

@@ -579,24 +579,26 @@ CREATE INDEX IF NOT EXISTS agent_messages_session ON agent_messages(session_id, 
 -- Tamper-evident hash-chained SHA-256 / HMAC-SHA256 tool execution receipts
 -- Compatible with ASMIE v0.4.0 format_crypto.c (asmie.sha256_hex / hmac_sha256).
 CREATE TABLE IF NOT EXISTS tool_receipts (
-  id                INTEGER PRIMARY KEY AUTOINCREMENT,
-  receipt_id        TEXT UNIQUE NOT NULL,  -- e.g. 'rcpt_<hex>'
-  session_id        TEXT REFERENCES agent_sessions(id) ON DELETE SET NULL,
-  message_id        INTEGER REFERENCES agent_messages(id) ON DELETE SET NULL,
-  caller            TEXT NOT NULL,         -- agent | mcp_http | mcp_stdio | rest | sdk | cli | ask | triage
-  tool_name         TEXT NOT NULL,
-  args_json         TEXT NOT NULL,         -- canonical sorted-key JSON arguments
-  args_sha256       TEXT NOT NULL,         -- SHA-256 hex of args_json
-  result_sha256     TEXT NOT NULL,         -- SHA-256 hex of canonical result payload
-  result_summary    TEXT,                  -- compact preview (<= 512 chars) for UI audit drawer
-  prev_receipt_hmac TEXT,                  -- hash-chain pointer to previous receipt in same session (or global chain when session_id IS NULL)
-  receipt_hmac      TEXT NOT NULL,         -- HMAC-SHA256 over canonical JSON receipt payload
-  hmac_alg          TEXT NOT NULL DEFAULT 'hmac-sha256-v2',
-  key_id            TEXT,                  -- keyring identifier (kid) used to sign this receipt
-  global_prev_hmac  TEXT,                  -- hash-chain pointer to immediately preceding global receipt
-  duration_ms       INTEGER NOT NULL DEFAULT 0,
-  is_error          INTEGER NOT NULL DEFAULT 0,
-  created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+  receipt_id            TEXT UNIQUE NOT NULL,  -- e.g. 'rcpt_<hex>'
+  session_id            TEXT REFERENCES agent_sessions(id) ON DELETE SET NULL,
+  message_id            INTEGER REFERENCES agent_messages(id) ON DELETE SET NULL,
+  caller                TEXT NOT NULL,         -- agent | mcp_http | mcp_stdio | rest | sdk | cli | ask | triage
+  tool_name             TEXT NOT NULL,
+  args_json             TEXT NOT NULL,         -- canonical sorted-key JSON arguments
+  args_sha256           TEXT NOT NULL,         -- SHA-256 hex of args_json
+  result_sha256         TEXT NOT NULL,         -- SHA-256 hex of canonical result payload
+  result_summary        TEXT,                  -- compact preview (<= 512 chars) for UI audit drawer
+  result_summary_sha256 TEXT,                  -- SHA-256 hex of result_summary (bound into v3 HMAC)
+  prev_receipt_hmac     TEXT,                  -- hash-chain pointer to previous receipt in same session (or global chain when session_id IS NULL)
+  receipt_hmac          TEXT NOT NULL,         -- HMAC-SHA256 over canonical JSON receipt payload
+  hmac_alg              TEXT NOT NULL DEFAULT 'hmac-sha256-v3',
+  key_id                TEXT,                  -- keyring identifier (kid) used to sign this receipt
+  global_prev_hmac      TEXT,                  -- hash-chain pointer to immediately preceding global receipt
+  seq_no                INTEGER,               -- strictly monotonic 1-based global sequence number (bound into v3 HMAC)
+  duration_ms           INTEGER NOT NULL DEFAULT 0,
+  is_error              INTEGER NOT NULL DEFAULT 0,
+  created_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
 CREATE INDEX IF NOT EXISTS tool_receipts_session ON tool_receipts(session_id, id);

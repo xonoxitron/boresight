@@ -21,13 +21,13 @@ jobs:
     name: Secret Scan, Personal-Path, Offline Isolation & SVG Safety Gate
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: "npm"
@@ -39,7 +39,7 @@ jobs:
           npm ci
           npm run build
 
-      - name: Run strict security, secret, personal-path, zero-CDN, zero-egress AST & SVG XML safety checks
+      - name: Run strict security, secret, personal-path, zero-CDN, SHA pin, .dockerignore & SVG XML safety checks
         run: python3 scripts/check_repo.py --strict-security --check-frontend-dist
 
       - name: Verify zero tracked runtime secrets or binary corpora in git index
@@ -54,19 +54,19 @@ jobs:
           echo "Git index secret & binary hygiene check PASSED!"
 
   static-and-dependency-audit:
-    name: Static Security Analysis (Full Bandit SARIF) & CVE Dependency Gate
+    name: Static Security Analysis (Bandit SARIF), 30-Vector Red-Team & CVE Dependency Gate
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       security-events: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: "npm"
@@ -77,6 +77,11 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e . "bandit[sarif]" pip-audit
 
+      - name: Run 30-vector adversarial prompt-injection red-team gate (offline synthetic mode)
+        env:
+          BORESIGHT_OFFLINE: "1"
+        run: python scripts/eval_suite.py --suite redteam --strict
+
       - name: Run Bandit across ALL backend/boresight modules & emit SARIF
         id: bandit
         run: |
@@ -86,7 +91,7 @@ jobs:
 
       - name: Upload Bandit SARIF to GitHub Code Scanning
         if: always() && hashFiles('bandit.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
         with:
           sarif_file: bandit.sarif
           category: boresight-bandit

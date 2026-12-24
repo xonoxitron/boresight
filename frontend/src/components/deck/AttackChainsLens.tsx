@@ -731,7 +731,8 @@ export default function AttackChainsLens({
     <div ref={wrapRef} className={s.stage}>
       <canvas
         ref={canvasRef}
-        tabIndex={0}
+        tabIndex={tableView ? -1 : 0}
+        aria-hidden={tableView}
         className={`${s.canvas} ${hoverNode || hoverEdge ? s.canvasPointer : ""}`}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}

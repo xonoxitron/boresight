@@ -10,6 +10,7 @@ import asyncio
 import functools
 import gzip
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional
@@ -706,9 +707,30 @@ def build_atlas_router() -> APIRouter:
         for base in [db.db_path.parent / "logos", settings.logos_dir]:
             if base is None:
                 continue
-            fpath: Path = base / filename
-            if fpath.is_file():
-                return FileResponse(str(fpath), headers={"Cache-Control": "public, max-age=86400"})
+            try:
+                if not base.exists():
+                    continue
+                base_real = Path(os.path.realpath(str(base)))
+                cand = base / filename
+                if not cand.exists() and not cand.is_symlink():
+                    continue
+                cand_real = Path(os.path.realpath(str(cand)))
+                try:
+                    cand_real.relative_to(base_real)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail="Invalid filename path.") from exc
+                if cand_real.is_file():
+                    headers: Dict[str, str] = {
+                        "Cache-Control": "public, max-age=86400",
+                        "X-Content-Type-Options": "nosniff",
+                    }
+                    if cand_real.suffix.lower() in (".svg", ".svgz"):
+                        headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+                    return FileResponse(str(cand_real), headers=headers)
+            except HTTPException:
+                raise
+            except OSError:
+                continue
         raise HTTPException(status_code=404, detail="Logo not found.")
 
     return router

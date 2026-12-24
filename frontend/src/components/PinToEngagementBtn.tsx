@@ -1,20 +1,35 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { addEngagementArtifact, createEngagement, listEngagements } from "@/lib/api";
 import { safeSlug } from "@/lib/export";
 import { useSystemHealth } from "@/lib/SystemContext";
+import { useFocusTrap } from "@/lib/useFocusTrap";
 import type { EngagementSummary } from "@/lib/types";
 import p from "@/styles/plain.module.css";
+
+export type PinArtifactKind =
+  | "hunt"
+  | "enrich"
+  | "triage"
+  | "report"
+  | "cve"
+  | "note"
+  | "session"
+  | "custom";
 
 export default function PinToEngagementBtn({
   kind,
   title,
+  refId,
+  receiptId,
   contentMd,
   payload,
   defaultProgram,
   compact = false,
 }: {
-  kind: "hunt" | "enrich" | "triage" | "report" | "cve" | "note" | "custom";
+  kind: PinArtifactKind;
   title: string;
+  refId?: string;
+  receiptId?: string;
   contentMd?: string;
   payload?: unknown;
   defaultProgram?: string;
@@ -28,12 +43,64 @@ export default function PinToEngagementBtn({
   const [newName, setNewName] = useState("");
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [alignLeft, setAlignLeft] = useState(false);
+  const [flipUp, setFlipUp] = useState(false);
+
+  const wrapRef = useRef<HTMLSpanElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
+  const closeTimerRef = useRef<number | null>(null);
+  const restoreFocusRef = useRef(true);
+
+  useFocusTrap(popRef, open, () => {
+    restoreFocusRef.current = true;
+    setOpen(false);
+  }, restoreFocusRef);
+
+  // Reset transient pin feedback when the bound target item changes
+  useEffect(() => {
+    setStatus(null);
+    setError(null);
+  }, [kind, title, refId, receiptId]);
+
+  // Clean up pending close timer on unmount
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Close on outside click without stealing focus from the clicked external target
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (wrapRef.current && target && !wrapRef.current.contains(target)) {
+        restoreFocusRef.current = false;
+        setOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [open]);
 
   const toggleOpen = async () => {
     if (readonly) return;
     if (open) {
+      restoreFocusRef.current = true;
       setOpen(false);
       return;
+    }
+    restoreFocusRef.current = true;
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    if (wrapRef.current) {
+      const rect = wrapRef.current.getBoundingClientRect();
+      setAlignLeft(rect.right < 306);
+      setFlipUp(window.innerHeight - rect.bottom < 230 && rect.top > 240);
     }
     setOpen(true);
     setError(null);
@@ -73,13 +140,14 @@ export default function PinToEngagementBtn({
       await addEngagementArtifact(targetSlug, {
         kind,
         title: title.slice(0, 200),
+        ref_id: refId || undefined,
+        receipt_id: receiptId || undefined,
         content_md: contentMd,
         payload,
       });
       setStatus(`Pinned to ${targetSlug}`);
-      window.setTimeout(() => {
-        setOpen(false);
-      }, 900);
+      restoreFocusRef.current = true;
+      setOpen(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to pin artifact");
     } finally {
@@ -88,10 +156,12 @@ export default function PinToEngagementBtn({
   };
 
   return (
-    <span style={{ position: "relative", display: "inline-flex", alignItems: "center" }}>
+    <span ref={wrapRef} style={{ position: "relative", display: "inline-flex", alignItems: "center" }}>
       <button
         type="button"
         disabled={readonly}
+        aria-expanded={open}
+        aria-haspopup="dialog"
         title={
           readonly
             ? "Disabled in --readonly mode"
@@ -109,6 +179,7 @@ export default function PinToEngagementBtn({
           fontVariationSettings: '"MONO" 0.55',
           opacity: readonly ? 0.55 : 1,
           cursor: readonly ? "not-allowed" : "pointer",
+          whiteSpace: "nowrap",
         }}
       >
         {status ? status : "Pin to Engagement"}
@@ -116,14 +187,17 @@ export default function PinToEngagementBtn({
 
       {open && (
         <div
+          ref={popRef}
           role="dialog"
+          aria-modal="true"
           aria-label="Pin to Engagement"
+          tabIndex={-1}
           style={{
             position: "absolute",
-            top: "calc(100% + 6px)",
-            right: 0,
+            ...(flipUp ? { bottom: "calc(100% + 6px)" } : { top: "calc(100% + 6px)" }),
+            ...(alignLeft ? { left: 0 } : { right: 0 }),
             zIndex: 35,
-            width: 290,
+            width: "min(290px, calc(100vw - 24px))",
             padding: 12,
             background: "var(--panel)",
             border: "1px solid var(--line-hi)",
@@ -139,6 +213,7 @@ export default function PinToEngagementBtn({
           </strong>
           {engagements.length > 0 && (
             <select
+              data-autofocus=""
               value={selectedSlug}
               onChange={(e) => setSelectedSlug(e.target.value)}
               aria-label="Target engagement"
@@ -161,6 +236,7 @@ export default function PinToEngagementBtn({
           )}
           {(!selectedSlug || engagements.length === 0) && (
             <input
+              data-autofocus={engagements.length === 0 ? "" : undefined}
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
               placeholder="New engagement name (e.g. Acme Q1)"

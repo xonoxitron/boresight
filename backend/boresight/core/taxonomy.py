@@ -7,9 +7,10 @@ NOTE: Both `CLASSES` order (SQLI/RCE before INJ) and `TITLE_RULES` order are loa
 from __future__ import annotations
 
 from functools import lru_cache
+import hashlib
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Pattern, Tuple
+from typing import Dict, List, Optional, Pattern, Tuple, Union
 
 
 @dataclass(frozen=True)
@@ -516,9 +517,181 @@ WEAKNESS_TO_CWE: Dict[str, str] = {
     "Uncontrolled Search Path Element": "CWE-427",
     "Use of Externally-Controlled Input to Select Classes or Code ('Unsafe Reflection')": "CWE-470",
     "Malware": "CWE-506",
+    "Embedded Malicious Code": "CWE-506",
+    # Missing official HackerOne & OWASP LLM Top 10 weaknesses (ENG-P1-06)
+    "LLM01: Prompt Injection": "CWE-1427",
+    "Prompt Injection": "CWE-1427",
+    "LLM02: Insecure Output Handling": "CWE-116",
+    "LLM03: Training Data Poisoning": "CWE-20",
+    "LLM04: Model Denial of Service": "CWE-400",
+    "LLM05: Supply Chain Vulnerabilities": "CWE-1357",
+    "LLM07: Insecure Plugin Design": "CWE-284",
+    "LLM08: Excessive Agency": "CWE-269",
+    "LLM09: Overreliance": "CWE-754",
+    "LLM10: Model Theft": "CWE-200",
+    "Improper Neutralization of Directives in Dynamically Evaluated Code ('Eval Injection')": "CWE-95",
+    "Eval Injection": "CWE-95",
+    "External Control of Critical State Data": "CWE-642",
+    "Improper Handling of Highly Compressed Data (Data Amplification)": "CWE-409",
+    "Data Amplification": "CWE-409",
+    "File Manipulation": "CWE-73",
+    "Expected Behavior Violation": "CWE-440",
+    "Improper Validation of Syntactic Correctness of Input": "CWE-1286",
+    "Improper Neutralization of Value Delimiters": "CWE-140",
 }
 
 _WEAKNESS_TO_CWE_LOWER: Dict[str, str] = {k.lower(): v for k, v in WEAKNESS_TO_CWE.items()}
+
+# Canonical CWE -> Boresight taxonomy class ID mapping for deterministic classification
+# of MITRE-CWE, MITRE-CAPEC, CVEs, and H1 reports.
+_EXPLICIT_CWE_TO_CLASS: Dict[str, str] = {
+    # XSS
+    "CWE-79": "XSS", "CWE-80": "XSS", "CWE-81": "XSS", "CWE-83": "XSS",
+    "CWE-84": "XSS", "CWE-85": "XSS", "CWE-86": "XSS", "CWE-87": "XSS",
+    # CSRF / SSRF / SQLI / IDOR / REDIR
+    "CWE-352": "CSRF",
+    "CWE-918": "SSRF",
+    "CWE-89": "SQLI", "CWE-564": "SQLI",
+    "CWE-639": "IDOR",
+    "CWE-601": "REDIR",
+    # RCE / Code Execution
+    "CWE-77": "RCE", "CWE-78": "RCE", "CWE-88": "RCE", "CWE-94": "RCE",
+    "CWE-95": "RCE", "CWE-96": "RCE", "CWE-97": "RCE", "CWE-98": "RCE",
+    "CWE-434": "RCE", "CWE-470": "RCE", "CWE-502": "RCE", "CWE-506": "RCE",
+    "CWE-507": "RCE", "CWE-508": "RCE", "CWE-509": "RCE", "CWE-510": "RCE",
+    "CWE-511": "RCE", "CWE-512": "RCE", "CWE-829": "RCE", "CWE-913": "RCE",
+    "CWE-917": "RCE", "CWE-1336": "RCE",
+    # Path Traversal / File Manipulation
+    "CWE-22": "TRAV", "CWE-23": "TRAV", "CWE-24": "TRAV", "CWE-25": "TRAV",
+    "CWE-26": "TRAV", "CWE-27": "TRAV", "CWE-28": "TRAV", "CWE-29": "TRAV",
+    "CWE-30": "TRAV", "CWE-31": "TRAV", "CWE-32": "TRAV", "CWE-33": "TRAV",
+    "CWE-34": "TRAV", "CWE-35": "TRAV", "CWE-36": "TRAV", "CWE-37": "TRAV",
+    "CWE-38": "TRAV", "CWE-39": "TRAV", "CWE-40": "TRAV", "CWE-41": "TRAV",
+    "CWE-59": "TRAV", "CWE-61": "TRAV", "CWE-62": "TRAV", "CWE-64": "TRAV",
+    "CWE-65": "TRAV", "CWE-73": "TRAV", "CWE-426": "TRAV", "CWE-427": "TRAV",
+    "CWE-610": "TRAV", "CWE-706": "TRAV",
+    # Authentication
+    "CWE-256": "AUTH", "CWE-257": "AUTH", "CWE-259": "AUTH", "CWE-260": "AUTH",
+    "CWE-261": "AUTH", "CWE-287": "AUTH", "CWE-288": "AUTH", "CWE-289": "AUTH",
+    "CWE-290": "AUTH", "CWE-294": "AUTH", "CWE-302": "AUTH", "CWE-303": "AUTH",
+    "CWE-304": "AUTH", "CWE-305": "AUTH", "CWE-306": "AUTH", "CWE-307": "AUTH",
+    "CWE-308": "AUTH", "CWE-309": "AUTH", "CWE-345": "AUTH", "CWE-347": "AUTH",
+    "CWE-384": "AUTH", "CWE-521": "AUTH", "CWE-522": "AUTH", "CWE-523": "AUTH",
+    "CWE-613": "AUTH", "CWE-620": "AUTH", "CWE-640": "AUTH", "CWE-784": "AUTH",
+    "CWE-798": "AUTH", "CWE-1390": "AUTH",
+    # Access Control
+    "CWE-250": "ACL", "CWE-266": "ACL", "CWE-267": "ACL", "CWE-268": "ACL",
+    "CWE-269": "ACL", "CWE-270": "ACL", "CWE-271": "ACL", "CWE-272": "ACL",
+    "CWE-273": "ACL", "CWE-274": "ACL", "CWE-276": "ACL", "CWE-277": "ACL",
+    "CWE-278": "ACL", "CWE-279": "ACL", "CWE-280": "ACL", "CWE-281": "ACL",
+    "CWE-282": "ACL", "CWE-283": "ACL", "CWE-284": "ACL", "CWE-285": "ACL",
+    "CWE-286": "ACL", "CWE-425": "ACL", "CWE-602": "ACL", "CWE-668": "ACL",
+    "CWE-732": "ACL", "CWE-807": "ACL", "CWE-862": "ACL", "CWE-863": "ACL",
+    "CWE-926": "ACL",
+    # Information Disclosure
+    "CWE-200": "INFO", "CWE-201": "INFO", "CWE-202": "INFO", "CWE-203": "INFO",
+    "CWE-204": "INFO", "CWE-205": "INFO", "CWE-208": "INFO", "CWE-209": "INFO",
+    "CWE-210": "INFO", "CWE-211": "INFO", "CWE-212": "INFO", "CWE-213": "INFO",
+    "CWE-214": "INFO", "CWE-215": "INFO", "CWE-312": "INFO", "CWE-313": "INFO",
+    "CWE-314": "INFO", "CWE-315": "INFO", "CWE-316": "INFO", "CWE-317": "INFO",
+    "CWE-318": "INFO", "CWE-319": "INFO", "CWE-359": "INFO", "CWE-488": "INFO",
+    "CWE-489": "INFO", "CWE-497": "INFO", "CWE-524": "INFO", "CWE-525": "INFO",
+    "CWE-526": "INFO", "CWE-527": "INFO", "CWE-528": "INFO", "CWE-529": "INFO",
+    "CWE-530": "INFO", "CWE-532": "INFO", "CWE-535": "INFO", "CWE-536": "INFO",
+    "CWE-537": "INFO", "CWE-538": "INFO", "CWE-539": "INFO", "CWE-540": "INFO",
+    "CWE-541": "INFO", "CWE-548": "INFO", "CWE-598": "INFO", "CWE-615": "INFO",
+    "CWE-922": "INFO", "CWE-1004": "INFO", "CWE-1275": "INFO",
+    # Business Logic / Race Conditions
+    "CWE-362": "LOGIC", "CWE-363": "LOGIC", "CWE-364": "LOGIC", "CWE-365": "LOGIC",
+    "CWE-366": "LOGIC", "CWE-367": "LOGIC", "CWE-368": "LOGIC", "CWE-440": "LOGIC",
+    "CWE-471": "LOGIC", "CWE-472": "LOGIC", "CWE-642": "LOGIC", "CWE-667": "LOGIC",
+    "CWE-820": "LOGIC", "CWE-821": "LOGIC", "CWE-837": "LOGIC", "CWE-840": "LOGIC",
+    "CWE-841": "LOGIC", "CWE-1023": "LOGIC", "CWE-1024": "LOGIC", "CWE-1025": "LOGIC",
+    # Memory Corruption
+    "CWE-119": "MEM", "CWE-120": "MEM", "CWE-121": "MEM", "CWE-122": "MEM",
+    "CWE-123": "MEM", "CWE-124": "MEM", "CWE-125": "MEM", "CWE-126": "MEM",
+    "CWE-127": "MEM", "CWE-128": "MEM", "CWE-129": "MEM", "CWE-130": "MEM",
+    "CWE-131": "MEM", "CWE-134": "MEM", "CWE-135": "MEM", "CWE-170": "MEM",
+    "CWE-190": "MEM", "CWE-191": "MEM", "CWE-192": "MEM", "CWE-193": "MEM",
+    "CWE-194": "MEM", "CWE-195": "MEM", "CWE-196": "MEM", "CWE-197": "MEM",
+    "CWE-242": "MEM", "CWE-415": "MEM", "CWE-416": "MEM", "CWE-457": "MEM",
+    "CWE-465": "MEM", "CWE-466": "MEM", "CWE-467": "MEM", "CWE-468": "MEM",
+    "CWE-469": "MEM", "CWE-476": "MEM", "CWE-562": "MEM", "CWE-587": "MEM",
+    "CWE-590": "MEM", "CWE-665": "MEM", "CWE-680": "MEM", "CWE-681": "MEM",
+    "CWE-682": "MEM", "CWE-704": "MEM", "CWE-761": "MEM", "CWE-762": "MEM",
+    "CWE-763": "MEM", "CWE-787": "MEM", "CWE-788": "MEM", "CWE-805": "MEM",
+    "CWE-806": "MEM", "CWE-822": "MEM", "CWE-823": "MEM", "CWE-824": "MEM",
+    "CWE-825": "MEM", "CWE-843": "MEM", "CWE-908": "MEM", "CWE-909": "MEM",
+    # Denial of Service / Resource Exhaustion
+    "CWE-400": "DOS", "CWE-401": "DOS", "CWE-404": "DOS", "CWE-405": "DOS",
+    "CWE-406": "DOS", "CWE-407": "DOS", "CWE-408": "DOS", "CWE-409": "DOS",
+    "CWE-410": "DOS", "CWE-674": "DOS", "CWE-770": "DOS", "CWE-771": "DOS",
+    "CWE-772": "DOS", "CWE-774": "DOS", "CWE-775": "DOS", "CWE-776": "DOS",
+    "CWE-789": "DOS", "CWE-834": "DOS", "CWE-835": "DOS", "CWE-1050": "DOS",
+    "CWE-1333": "DOS",
+    # Injection & Smuggling
+    "CWE-20": "INJ", "CWE-74": "INJ", "CWE-75": "INJ", "CWE-76": "INJ",
+    "CWE-90": "INJ", "CWE-91": "INJ", "CWE-93": "INJ", "CWE-99": "INJ",
+    "CWE-113": "INJ", "CWE-116": "INJ", "CWE-117": "INJ", "CWE-138": "INJ",
+    "CWE-140": "INJ", "CWE-141": "INJ", "CWE-142": "INJ", "CWE-147": "INJ",
+    "CWE-148": "INJ", "CWE-149": "INJ", "CWE-150": "INJ", "CWE-177": "INJ",
+    "CWE-444": "INJ", "CWE-611": "INJ", "CWE-643": "INJ", "CWE-644": "INJ",
+    "CWE-652": "INJ", "CWE-943": "INJ", "CWE-1236": "INJ", "CWE-1286": "INJ",
+    "CWE-1321": "INJ", "CWE-1427": "INJ",
+    # Cryptography
+    "CWE-295": "CRYPTO", "CWE-296": "CRYPTO", "CWE-297": "CRYPTO", "CWE-298": "CRYPTO",
+    "CWE-299": "CRYPTO", "CWE-300": "CRYPTO", "CWE-310": "CRYPTO", "CWE-311": "CRYPTO",
+    "CWE-320": "CRYPTO", "CWE-321": "CRYPTO", "CWE-322": "CRYPTO", "CWE-323": "CRYPTO",
+    "CWE-324": "CRYPTO", "CWE-325": "CRYPTO", "CWE-326": "CRYPTO", "CWE-327": "CRYPTO",
+    "CWE-328": "CRYPTO", "CWE-329": "CRYPTO", "CWE-330": "CRYPTO", "CWE-331": "CRYPTO",
+    "CWE-332": "CRYPTO", "CWE-334": "CRYPTO", "CWE-335": "CRYPTO", "CWE-336": "CRYPTO",
+    "CWE-337": "CRYPTO", "CWE-338": "CRYPTO", "CWE-340": "CRYPTO", "CWE-341": "CRYPTO",
+    "CWE-344": "CRYPTO", "CWE-349": "CRYPTO", "CWE-757": "CRYPTO", "CWE-759": "CRYPTO",
+    "CWE-760": "CRYPTO", "CWE-916": "CRYPTO",
+    # Misconfiguration / Design / Supply Chain
+    "CWE-16": "CONF", "CWE-346": "CONF", "CWE-350": "CONF", "CWE-377": "CONF",
+    "CWE-378": "CONF", "CWE-379": "CONF", "CWE-451": "CONF", "CWE-614": "CONF",
+    "CWE-656": "CONF", "CWE-657": "CONF", "CWE-693": "CONF", "CWE-754": "CONF",
+    "CWE-755": "CONF", "CWE-778": "CONF", "CWE-942": "CONF", "CWE-1007": "CONF",
+    "CWE-1021": "CONF", "CWE-1022": "CONF", "CWE-1104": "CONF", "CWE-1188": "CONF",
+    "CWE-1357": "CONF",
+}
+
+CWE_TO_CLASS: Dict[str, str] = dict(_EXPLICIT_CWE_TO_CLASS)
+for _w_name, _cwe_code in WEAKNESS_TO_CWE.items():
+    if _cwe_code not in CWE_TO_CLASS:
+        _cid = class_of(_w_name).id
+        if _cid != OTHER.id:
+            CWE_TO_CLASS[_cwe_code] = _cid
+
+_CWE_NUM_RE = re.compile(r"^(?:CWE-)?(\d{1,5})$", re.I)
+
+
+def class_for_cwe(cwe_id: Optional[Union[str, int]]) -> Optional[str]:
+    """Return canonical Boresight class ID (e.g. 'SSRF', 'XSS') for a MITRE CWE identifier."""
+    if cwe_id is None:
+        return None
+    raw = str(cwe_id).strip()
+    if not raw:
+        return None
+    m = _CWE_NUM_RE.match(raw)
+    if not m:
+        return None
+    key = f"CWE-{int(m.group(1))}"
+    return CWE_TO_CLASS.get(key)
+
+
+@lru_cache(maxsize=1)
+def taxonomy_signature() -> str:
+    """Deterministic digest of taxonomy classification rules (for automatic re-evaluation)."""
+    h = hashlib.sha256()
+    for c in CLASSES:
+        h.update(f"C:{c.id}:{c.match.pattern}\n".encode("utf-8"))
+    for rx, name in TITLE_RULES:
+        h.update(f"T:{name}:{rx.pattern}\n".encode("utf-8"))
+    for wname, cwe in sorted(WEAKNESS_TO_CWE.items()):
+        h.update(f"W:{wname}:{cwe}\n".encode("utf-8"))
+    return h.hexdigest()[:16]
 
 
 def cwe_for_weakness(weakness: Optional[str]) -> Optional[str]:

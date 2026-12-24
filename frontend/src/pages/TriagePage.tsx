@@ -14,6 +14,8 @@ import {
   copyText,
   downloadJson,
   downloadText,
+  markdownToJiraWiki,
+  normalizeJiraDraftToMarkdown,
   safeSlug,
 } from "@/lib/export";
 import { money, pct } from "@/lib/format";
@@ -84,22 +86,21 @@ export default function TriagePage() {
   const [activeTab, setActiveTab] = useState<"verdict" | "draft">("verdict");
   const [rawDraftMode, setRawDraftMode] = useState(false);
   const [copiedDraft, setCopiedDraft] = useState(false);
+  const [copiedJiraWiki, setCopiedJiraWiki] = useState(false);
 
   const updateCvssMetric = (key: keyof Cvss31Vector, val: string) => {
     const next = { ...cvssVec, [key]: val } as Cvss31Vector;
     setCvssVec(next);
     const computed = computeCvss31(next);
-    if (computed.severity !== "none") {
-      setSeverityClaim(computed.severity);
-    }
+    setSeverityClaim(computed.severity);
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const executeTriage = async (tplOverride?: TriageTemplate, keepTab = false) => {
     if (!title.trim() || !description.trim() || loading) return;
+    const effectiveTpl = tplOverride ?? template;
     setLoading(true);
     setError(null);
-    setActiveTab("verdict");
+    if (!keepTab) setActiveTab("verdict");
     setStatusNote("Evaluating finding locally...");
     try {
       const res = await runTriage({
@@ -108,7 +109,9 @@ export default function TriagePage() {
         program: program.trim() || undefined,
         weakness: weakness.trim() || undefined,
         severity_claim: severityClaim || undefined,
-        template,
+        cvss_vector: showCvss ? cvssCalc.vector : undefined,
+        cvss_score: showCvss ? cvssCalc.score : undefined,
+        template: effectiveTpl,
       });
       setResult(res);
       setStatusNote(
@@ -122,9 +125,16 @@ export default function TriagePage() {
     }
   };
 
-  const isDeterministic = result?.mode === "deterministic" || embedderOnly;
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await executeTriage();
+  };
 
-  const draftMd = result
+  const isDeterministic = result?.mode === "deterministic" || embedderOnly;
+  const renderedTpl = (result?.template || "h1") as TriageTemplate;
+  const templateOutOfSync = Boolean(result && template !== renderedTpl);
+
+  const rawDraftMd = result
     ? result.finding_draft_md?.trim() ||
       buildTriageDraftFallback(
         {
@@ -135,11 +145,24 @@ export default function TriagePage() {
           severity_claim: severityClaim,
           cvss_vector: showCvss ? cvssCalc.vector : undefined,
           cvss_score: showCvss ? cvssCalc.score : undefined,
-          template,
+          template: renderedTpl,
         },
         result,
       )
     : "";
+
+  const draftMd = useMemo(() => {
+    if (!rawDraftMd) return "";
+    let clean = renderedTpl === "jira" ? normalizeJiraDraftToMarkdown(rawDraftMd) : rawDraftMd;
+    // Guarantee active CVSS 3.1 vector appears in draft even if an older backend omits it
+    const activeVec = result?.cvss_vector || (showCvss ? cvssCalc.vector : null);
+    const activeScore = result?.cvss_score ?? (showCvss ? cvssCalc.score : null);
+    if (activeVec && !clean.includes(activeVec)) {
+      const scorePrefix = typeof activeScore === "number" ? `${activeScore.toFixed(1)} ` : "";
+      clean = clean.replace(/\n/, `\n\n- **CVSS 3.1**: ${scorePrefix}(\`${activeVec}\`)\n`);
+    }
+    return clean;
+  }, [rawDraftMd, renderedTpl, result?.cvss_vector, result?.cvss_score, showCvss, cvssCalc.vector, cvssCalc.score]);
 
   const handleCopyDraft = async () => {
     if (!draftMd) return;
@@ -151,9 +174,20 @@ export default function TriagePage() {
     }
   };
 
+  const handleCopyJiraWiki = async () => {
+    if (!draftMd) return;
+    const wiki = markdownToJiraWiki(draftMd);
+    const ok = await copyText(wiki);
+    if (ok) {
+      setCopiedJiraWiki(true);
+      setStatusNote("Copied Jira Wiki Markup to clipboard.");
+      window.setTimeout(() => setCopiedJiraWiki(false), 1600);
+    }
+  };
+
   const handleDownloadDraft = () => {
     if (!draftMd) return;
-    downloadText(`boresight-finding-${template}-${safeSlug(program || title)}.md`, draftMd);
+    downloadText(`boresight-finding-${renderedTpl}-${safeSlug(program || title)}.md`, draftMd);
   };
 
   const handleDownloadJson = () => {
@@ -263,7 +297,7 @@ export default function TriagePage() {
                 value={severityClaim}
                 onChange={(e) => setSeverityClaim(e.target.value)}
               >
-                {SEVERITIES.filter((x) => x !== "none").map((sv) => (
+                {SEVERITIES.map((sv) => (
                   <option key={sv} value={sv}>
                     {sv.toUpperCase()}
                   </option>
@@ -397,18 +431,35 @@ export default function TriagePage() {
                     aria-selected={activeTab === "draft"}
                     onClick={() => setActiveTab("draft")}
                   >
-                    Submission-Ready Draft ({template.toUpperCase()})
+                    Submission-Ready Draft ({renderedTpl.toUpperCase()})
                   </button>
                 </div>
                 <div className={s.exportActions}>
+                  {templateOutOfSync && (
+                    <button
+                      type="button"
+                      className={s.exportBtn}
+                      style={{ borderColor: "var(--signal)", color: "var(--signal)" }}
+                      disabled={loading}
+                      onClick={() => executeTriage(template, activeTab === "draft")}
+                    >
+                      Re-render as {template.toUpperCase()}
+                    </button>
+                  )}
                   <PinToEngagementBtn
                     compact
                     kind="triage"
                     title={`Triage (${result.predicted_class}): ${title}`}
+                    receiptId={result.receipt?.receipt_id}
                     contentMd={draftMd}
-                    payload={{ input: { title, program, severityClaim, template }, result }}
+                    payload={{ input: { title, program, severityClaim, template: renderedTpl }, result }}
                     defaultProgram={program}
                   />
+                  {renderedTpl === "jira" && (
+                    <button type="button" className={s.exportBtn} onClick={handleCopyJiraWiki}>
+                      {copiedJiraWiki ? "Copied Jira Wiki" : "Copy Jira Wiki"}
+                    </button>
+                  )}
                   <button type="button" className={s.exportBtn} onClick={handleCopyDraft}>
                     {copiedDraft ? "Copied .md" : "Copy Draft .md"}
                   </button>
@@ -424,14 +475,21 @@ export default function TriagePage() {
               {activeTab === "draft" ? (
                 <section className={s.draftBox}>
                   <div className={s.draftHead}>
-                    <span>SUBMISSION-READY {template.toUpperCase()} FINDING DRAFT</span>
-                    <button
-                      type="button"
-                      className={s.exportBtn}
-                      onClick={() => setRawDraftMode((v) => !v)}
-                    >
-                      {rawDraftMode ? "Rendered Preview" : "Raw Markdown"}
-                    </button>
+                    <span>SUBMISSION-READY {renderedTpl.toUpperCase()} FINDING DRAFT</span>
+                    <div style={{ display: "inline-flex", gap: 6 }}>
+                      {renderedTpl === "jira" && (
+                        <button type="button" className={s.exportBtn} onClick={handleCopyJiraWiki}>
+                          {copiedJiraWiki ? "Copied Wiki" : "Copy Jira Wiki"}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className={s.exportBtn}
+                        onClick={() => setRawDraftMode((v) => !v)}
+                      >
+                        {rawDraftMode ? "Rendered Preview" : "Raw Markdown"}
+                      </button>
+                    </div>
                   </div>
                   {rawDraftMode ? (
                     <pre className={s.rawDraft}>{draftMd}</pre>

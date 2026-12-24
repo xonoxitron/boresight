@@ -1,4 +1,4 @@
-# Boresight Cross-Platform Troubleshooting Guide (`v0.4.0`)
+# Boresight Cross-Platform Troubleshooting Guide (`v0.5.0`)
 
 Quick root-cause fixes for common build, runtime, platform, container, and ingestion issues. Always start diagnostics with:
 
@@ -42,8 +42,8 @@ BORESIGHT_OFFLINE=1 .venv/bin/boresight doctor --fast --json
 ### `sqlite3.OperationalError: attempt to write a readonly database` in Docker
 - **Cause**: Host `./data` is owned by UID `1000`, while the hardened container runs as non-root UID `65532` and mounts `/data:ro`.
 - **Fix**:
-  - For read-only serving (search, Command Deck, hunt, enrich, MCP): keep `BORESIGHT_READONLY=1` and mount `-v $(pwd)/data:/data:ro`.
-  - To also persist receipts, agent sessions, and engagement workspaces while keeping `boresight.db` immutable `:ro`, mount a writable state directory owned by `65532:65532` and set `BORESIGHT_STATE_DB=/state/boresight-state.db`.
+  - For read-only serving (search, Command Deck, hunt, enrich, MCP): keep `BORESIGHT_READONLY=1`, mount `-v $(pwd)/data:/data:ro`, and size `/tmp` to at least `512m` (`--tmpfs /tmp:size=512m,noexec,nosuid,nodev`) with `BORESIGHT_WORK_DIR=/tmp/boresight`.
+  - To also persist receipts, agent sessions, and engagement workspaces while keeping `boresight.db` immutable `:ro`, mount a writable state directory owned by `65532:65532` and set `BORESIGHT_STATE_DB=/state/boresight-state.db` + `BORESIGHT_WORK_DIR=/state/work` (or launch the built-in Compose `overlay` profile: `docker compose -f deploy/docker-compose.yml --profile overlay up --build boresight-overlay`).
   - If you need full writable corpus writes inside Docker, `chown -R 65532:65532 ./data` and set `BORESIGHT_READONLY=0`.
 
 ### Container Healthcheck Returns `503` on `/readyz`
@@ -79,7 +79,7 @@ BORESIGHT_OFFLINE=1 .venv/bin/boresight doctor --fast --json
 - **Cause**: Polling `hackerone.com/reports/<id>.json` too aggressively triggers temporary rate limits.
 - **Fix**: Boresight's Phase B fetcher checkpoints every report cleanly in `reports` (`detail_fetched_at`) and pauses gracefully. Resume later with slower pacing:
   ```bash
-  .venv/bin/python scripts/boresight_ingest.py --h1-details --gap 1200
+  .venv/bin/python scripts/boresight_ingest.py h1-details --gap 1200
   ```
   Or skip multi-hour scraping altogether by importing a pre-built SHA-256-verified Portable Knowledge Pack (`boresight pack import boresight-pack.tar.gz`).
 

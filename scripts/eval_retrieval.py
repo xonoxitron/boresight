@@ -68,7 +68,7 @@ SLA_GET_GRAPH_COLD_MS = 2000.0
 _CVE_PREFIX_RE = re.compile(r"^(CVE-\d{4}-\d{4,7})\b", re.IGNORECASE)
 _TECH_PREFIX_RE = re.compile(r"^\[([^\]]+)\]\s*(.+)$")
 _NORM_WS_RE = re.compile(r"\s+")
-_SEP_RE = re.compile(r"\s*(?:\u2014|--|\|)\s*")
+_SEP_RE = re.compile(r"\s*(?:\u2014|--|\|)\s*|\s+-\s+")
 
 
 def _norm(text: Optional[str]) -> str:
@@ -472,8 +472,10 @@ def _make_triplet_matcher(triplet: Dict[str, Any]) -> Callable[[Dict[str, Any]],
                 src_expected = m.group(1).strip().lower()
             rest = m.group(2).strip()
         parts = _SEP_RE.split(rest, maxsplit=1)
+        all_parts = _SEP_RE.split(rest)
         topic_expected = _norm(parts[0]) if parts else ""
         path_expected = _norm(parts[1]) if len(parts) > 1 else _norm(rest)
+        tail_expected = _norm(all_parts[-1]) if len(all_parts) > 2 else ""
 
         def _match_tech(hit: Dict[str, Any]) -> bool:
             if hit.get("scope") != "techniques":
@@ -484,9 +486,16 @@ def _make_triplet_matcher(triplet: Dict[str, Any]) -> Callable[[Dict[str, Any]],
             h_title = _norm(hit.get("title"))
             h_path = _norm(hit.get("path"))
             h_snip = _norm(hit.get("snippet"))
-            if path_expected and len(path_expected) >= 6:
-                if path_expected in h_path or path_expected in h_title:
-                    return True
+            if path_expected and (
+                path_expected == h_path
+                or (len(path_expected) >= 6 and (path_expected in h_path or path_expected in h_title))
+            ):
+                return True
+            if tail_expected and (
+                tail_expected == h_path
+                or (len(tail_expected) >= 6 and tail_expected in h_path)
+            ):
+                return True
             if topic_expected and topic_expected in h_title:
                 if body_frag and len(body_frag) >= 24 and body_frag[:40] in h_snip:
                     return True
@@ -1289,7 +1298,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--strict",
         action="store_true",
-        help="Assert v0.4.0 target SLAs and exit non-zero on any regression",
+        help="Assert v0.5.0 target SLAs and exit non-zero on any regression",
     )
     p.add_argument("--json-out", type=Path, default=None, help="Optional path to write full JSON results")
     p.add_argument("--quiet", action="store_true", help="Suppress terminal tables (useful with --json-out)")

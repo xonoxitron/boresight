@@ -5,7 +5,7 @@ import ReceiptChip from "@/components/ReceiptChip";
 import PinToEngagementBtn from "@/components/PinToEngagementBtn";
 import { SkeletonRows } from "@/components/Skeleton";
 import { runEnrich, runEnrichDiff } from "@/lib/api";
-import { buildEnrichCsv, copyText, downloadJson, downloadText } from "@/lib/export";
+import { buildEnrichCsv, buildEnrichDiffCsv, copyText, downloadJson, downloadText } from "@/lib/export";
 import { money, num } from "@/lib/format";
 import type { EnrichDiffBucket, EnrichDiffResponse, EnrichResponse, EnrichedFinding } from "@/lib/types";
 import p from "@/styles/plain.module.css";
@@ -98,7 +98,11 @@ function priRank(pri: string): number {
   return 3;
 }
 
-function buildFallbackSarif(res: EnrichResponse): Record<string, unknown> {
+function buildFallbackSarif(
+  res: EnrichResponse,
+  findingsOverride?: EnrichedFinding[],
+): Record<string, unknown> {
+  const list = findingsOverride ?? res.findings;
   return {
     $schema: "https://json.schemastore.org/sarif-2.1.0.json",
     version: "2.1.0",
@@ -107,8 +111,8 @@ function buildFallbackSarif(res: EnrichResponse): Record<string, unknown> {
         tool: {
           driver: {
             name: "Boresight Scanner Enricher",
-            version: "0.4.0",
-            rules: res.findings.map((f, idx) => ({
+            version: "0.5.0",
+            rules: list.map((f, idx) => ({
               id: f.cve_id || f.cwe_id || `BORESIGHT-${idx + 1}`,
               name: f.title,
               shortDescription: { text: f.title },
@@ -121,7 +125,7 @@ function buildFallbackSarif(res: EnrichResponse): Record<string, unknown> {
             })),
           },
         },
-        results: res.findings.map((f, idx) => ({
+        results: list.map((f, idx) => ({
           ruleId: f.cve_id || f.cwe_id || `BORESIGHT-${idx + 1}`,
           level: f.priority === "P0" || f.priority === "P1" ? "error" : f.priority === "P2" ? "warning" : "note",
           message: {
@@ -139,6 +143,27 @@ function buildFallbackSarif(res: EnrichResponse): Record<string, unknown> {
       },
     ],
   };
+}
+
+function buildScopedMarkdown(res: EnrichResponse, list: EnrichedFinding[], isSubset: boolean): string {
+  if (!isSubset && res.markdown) return res.markdown;
+  const p0 = list.filter((f) => f.priority === "P0" || f.kev).length;
+  const p1 = list.filter((f) => f.priority === "P1").length;
+  const p2 = list.filter((f) => f.priority === "P2").length;
+  const nuc = list.filter((f) => Boolean(f.nuclei_template || f.nuclei_cmd)).length;
+  return (
+    [
+      `# Boresight Enriched Scanner Report (${res.format.toUpperCase()}${isSubset ? ` · Filtered ${list.length}/${res.findings.length}` : ""})`,
+      "",
+      `- **Findings Exported**: ${list.length} of ${res.findings.length}`,
+      `- **P0 KEV**: ${p0} | **P1 High**: ${p1} | **P2 Med**: ${p2} | **Nuclei Ready**: ${nuc}`,
+      "",
+      ...list.map(
+        (f) =>
+          `## [${f.priority}] ${f.title}${f.cve_id ? ` (${f.cve_id})` : ""}\n- Target: ${f.target || "n/a"}\n- Severity: ${f.severity || "unknown"}${f.kev ? " · CISA KEV" : ""}${f.epss != null ? ` · EPSS ${(f.epss * 100).toFixed(1)}%` : ""}${f.nuclei_cmd ? `\n- Nuclei: \`${f.nuclei_cmd}\`` : ""}\n`,
+      ),
+    ].join("\n") + "\n"
+  );
 }
 
 export default function EnrichPage() {
@@ -168,6 +193,7 @@ export default function EnrichPage() {
   const [tableQuery, setTableQuery] = useState("");
   const [sortBy, setSortBy] = useState<SortKey>("priority");
   const [sortAsc, setSortAsc] = useState(true);
+  const [exportScope, setExportScope] = useState<"filtered" | "all">("filtered");
   const [expandedIdx, setExpandedIdx] = useState<number | null>(0);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -309,6 +335,13 @@ export default function EnrichPage() {
     return diffResult.items.filter((it) => it.status === diffBucket);
   }, [diffResult, diffBucket]);
 
+  const exportFindings = useMemo<EnrichedFinding[]>(() => {
+    if (!result) return [];
+    return exportScope === "filtered" ? visibleFindings : result.findings;
+  }, [result, exportScope, visibleFindings]);
+
+  const isFilteredSubset = Boolean(result && exportScope === "filtered" && visibleFindings.length < result.findings.length);
+
   const handleCopy = async (text: string, key: string) => {
     const ok = await copyText(text);
     if (ok) {
@@ -436,7 +469,6 @@ export default function EnrichPage() {
               fileInputRef.current?.click();
             }
           }}
-          aria-label="Drop scanner file or click to browse"
         >
           <input
             ref={fileInputRef}
@@ -581,6 +613,9 @@ export default function EnrichPage() {
             <span>
               {diffResult.counts.new} New · {diffResult.counts.escalated} Escalated ·{" "}
               {diffResult.counts.fixed} Fixed · {diffResult.counts.persisting} Persisting
+              {!diffResult.policy_passed && diffResult.policy_violations.length > 0
+                ? ` · ${diffResult.policy_violations.length} violation(s): ${diffResult.policy_violations.slice(0, 3).join("; ")}`
+                : ""}
             </span>
           </div>
 
@@ -608,6 +643,14 @@ export default function EnrichPage() {
 
             <div className={s.exportGroup}>
               {diffResult.receipt && <ReceiptChip receipt={diffResult.receipt} />}
+              <PinToEngagementBtn
+                compact
+                kind="enrich"
+                title={`Scan Diff: +${diffResult.counts.new} new, ${diffResult.counts.escalated} escalated, -${diffResult.counts.fixed} fixed`}
+                receiptId={diffResult.receipt?.receipt_id}
+                contentMd={diffResult.markdown || undefined}
+                payload={diffResult}
+              />
               {diffResult.markdown && (
                 <button
                   type="button"
@@ -617,6 +660,19 @@ export default function EnrichPage() {
                   Download Diff .md
                 </button>
               )}
+              <button
+                type="button"
+                className={s.exportBtn}
+                onClick={() =>
+                  downloadText(
+                    "boresight-scan-diff.csv",
+                    buildEnrichDiffCsv(visibleDiffItems),
+                    "text/csv;charset=utf-8",
+                  )
+                }
+              >
+                Download Diff .csv
+              </button>
               <button
                 type="button"
                 className={s.exportBtn}
@@ -656,6 +712,25 @@ export default function EnrichPage() {
                           : item.status === "FIXED"
                             ? "local"
                             : undefined;
+                    const deltaSummary =
+                      item.reason ||
+                      [
+                        item.previous_priority || item.prev_priority
+                          ? `${item.previous_priority || item.prev_priority} -> ${item.finding.priority}`
+                          : null,
+                        item.previous_severity &&
+                        item.finding.severity &&
+                        item.previous_severity.toLowerCase() !== item.finding.severity.toLowerCase()
+                          ? `sev ${item.previous_severity} -> ${item.finding.severity}`
+                          : null,
+                        item.previous_kev_active === false && item.finding.kev ? "added to CISA KEV" : null,
+                        item.epss_delta != null
+                          ? `EPSS ${item.epss_delta >= 0 ? "+" : ""}${(item.epss_delta * 100).toFixed(1)}%`
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ") ||
+                      "-";
                     return (
                       <tr key={`${item.status}-${item.fingerprint}`} className={s.dataRow}>
                         <td>
@@ -678,12 +753,7 @@ export default function EnrichPage() {
                           {item.finding.epss != null ? `${(item.finding.epss * 100).toFixed(1)}%` : "-"}
                         </td>
                         <td className="mono" style={{ color: "var(--dim)", fontSize: "0.75rem" }}>
-                          {item.reason ||
-                            (item.epss_delta != null
-                              ? `EPSS ${item.epss_delta >= 0 ? "+" : ""}${(item.epss_delta * 100).toFixed(1)}%`
-                              : item.prev_priority
-                                ? `was ${item.prev_priority}`
-                                : "-")}
+                          {deltaSummary}
                         </td>
                       </tr>
                     );
@@ -795,24 +865,54 @@ export default function EnrichPage() {
 
             <div className={s.exportGroup}>
               {result.receipt && <ReceiptChip receipt={result.receipt} />}
+              <div className={s.priSeg} role="group" aria-label="Export scope">
+                <button
+                  type="button"
+                  aria-pressed={exportScope === "filtered"}
+                  onClick={() => setExportScope("filtered")}
+                  title="Export only currently filtered findings uniformly across MD, CSV, JSON, and SARIF"
+                >
+                  Filtered ({num(visibleFindings.length)})
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={exportScope === "all"}
+                  onClick={() => setExportScope("all")}
+                  title="Export all enriched findings uniformly across MD, CSV, JSON, and SARIF"
+                >
+                  All ({num(result.findings.length)})
+                </button>
+              </div>
               <PinToEngagementBtn
                 compact
                 kind="enrich"
                 title={`Enrich (${result.format.toUpperCase()}): ${result.total_enriched} findings (${result.counts.p0_kev} KEV)`}
-                contentMd={result.markdown}
-                payload={result}
+                receiptId={result.receipt?.receipt_id}
+                contentMd={buildScopedMarkdown(result, exportFindings, isFilteredSubset)}
+                payload={
+                  isFilteredSubset
+                    ? { ...result, findings: exportFindings, total_enriched: exportFindings.length }
+                    : result
+                }
               />
               <button
                 type="button"
                 className={s.exportBtn}
-                onClick={() => handleCopy(result.markdown, "md")}
+                onClick={() =>
+                  handleCopy(buildScopedMarkdown(result, exportFindings, isFilteredSubset), "md")
+                }
               >
                 {copiedKey === "md" ? "Copied .md" : "Copy .md"}
               </button>
               <button
                 type="button"
                 className={s.exportBtn}
-                onClick={() => downloadText("boresight-enriched-findings.md", result.markdown)}
+                onClick={() =>
+                  downloadText(
+                    "boresight-enriched-findings.md",
+                    buildScopedMarkdown(result, exportFindings, isFilteredSubset),
+                  )
+                }
               >
                 Download .md
               </button>
@@ -822,7 +922,7 @@ export default function EnrichPage() {
                 onClick={() =>
                   downloadText(
                     "boresight-enriched-findings.csv",
-                    buildEnrichCsv(visibleFindings),
+                    buildEnrichCsv(exportFindings),
                     "text/csv;charset=utf-8",
                   )
                 }
@@ -832,7 +932,14 @@ export default function EnrichPage() {
               <button
                 type="button"
                 className={s.exportBtn}
-                onClick={() => downloadJson("boresight-enriched-findings.json", result)}
+                onClick={() =>
+                  downloadJson(
+                    "boresight-enriched-findings.json",
+                    isFilteredSubset
+                      ? { ...result, findings: exportFindings, total_enriched: exportFindings.length }
+                      : result,
+                  )
+                }
               >
                 Download .json
               </button>
@@ -842,7 +949,9 @@ export default function EnrichPage() {
                 onClick={() =>
                   downloadJson(
                     "boresight-enriched-findings.sarif",
-                    result.sarif || buildFallbackSarif(result),
+                    !isFilteredSubset && result.sarif
+                      ? result.sarif
+                      : buildFallbackSarif(result, exportFindings),
                   )
                 }
               >
@@ -1011,6 +1120,54 @@ export default function EnrichPage() {
                                     <div className={s.drawerBlock}>
                                       <h4>Remediation Guidance</h4>
                                       <p>{f.remediation}</p>
+                                    </div>
+                                  )}
+
+                                  {f.osv_advisories && f.osv_advisories.length > 0 && (
+                                    <div className={s.drawerBlock}>
+                                      <h4>OSV Semver Package Advisories ({f.osv_advisories.length})</h4>
+                                      <ul className={s.refList}>
+                                        {f.osv_advisories.slice(0, 6).map((adv) => (
+                                          <li key={adv.id}>
+                                            <strong>{adv.id}</strong>
+                                            {adv.package ? ` (${adv.ecosystem ? `${adv.ecosystem}:` : ""}${adv.package})` : ""}
+                                            {adv.summary ? ` - ${adv.summary}` : ""}
+                                            <small>
+                                              {[
+                                                adv.severity ? adv.severity.toUpperCase() : null,
+                                                adv.cvss != null ? `CVSS ${adv.cvss.toFixed(1)}` : null,
+                                                adv.aliases?.length ? adv.aliases.slice(0, 3).join(", ") : null,
+                                                adv.fixed_versions?.length ? `Fixed: ${adv.fixed_versions.join(", ")}` : null,
+                                              ]
+                                                .filter(Boolean)
+                                                .join(" · ")}
+                                            </small>
+                                          </li>
+                                        ))}
+                                      </ul>
+                                    </div>
+                                  )}
+
+                                  {f.bypasses && f.bypasses.length > 0 && (
+                                    <div className={s.drawerBlock}>
+                                      <h4>Disclosed Protection Bypasses ({f.bypasses.length})</h4>
+                                      <ul className={s.refList}>
+                                        {f.bypasses.slice(0, 5).map((bp) => (
+                                          <li key={bp.id}>
+                                            <Link to={`/report/${bp.id}`}>
+                                              #{bp.id} {bp.title}
+                                            </Link>
+                                            <small>
+                                              {[
+                                                bp.program,
+                                                bp.got_past?.length ? `Bypassed: ${bp.got_past.join(", ")}` : null,
+                                              ]
+                                                .filter(Boolean)
+                                                .join(" · ")}
+                                            </small>
+                                          </li>
+                                        ))}
+                                      </ul>
                                     </div>
                                   )}
 

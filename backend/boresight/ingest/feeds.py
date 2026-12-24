@@ -17,9 +17,8 @@ import gzip
 import io
 import ipaddress
 import json
+import math
 import re
-import shutil
-import subprocess
 import tempfile
 import time
 import urllib.parse
@@ -28,6 +27,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+import defusedxml.ElementTree as DET
 import httpx
 import yaml
 
@@ -39,7 +39,10 @@ from ._db import (
     connect_db,
     ensure_ingest_schema,
     is_git_repo_unchanged,
+    read_gzip_bounded,
+    read_zip_member_bounded,
     resilient_http_get,
+    run_safe_git,
     save_git_head,
     save_http_cache_headers,
     set_meta,
@@ -48,7 +51,9 @@ from ._db import (
     touch_data_at,
     track_fetch_run,
     utc_now_iso,
+    validate_global_host,
 )
+from .indexer import classify_technique
 
 PATT_REPO = "https://github.com/swisskyrepo/PayloadsAllTheThings"
 NUCLEI_REPO = "https://github.com/projectdiscovery/nuclei-templates"
@@ -86,6 +91,13 @@ DEFAULT_OSV_ECOSYSTEMS: tuple[str, ...] = (
 
 MAX_LOGO_BYTES = 2 * 1024 * 1024  # 2 MiB hard streaming cap for program logos
 MAX_CHAOS_UNCOMPRESSED_BYTES = 128 * 1024 * 1024  # 128 MiB per-zip safety guard
+MAX_EPSS_UNCOMPRESSED_BYTES = 128 * 1024 * 1024  # 128 MiB gzip bomb guard for EPSS CSV
+MAX_OSV_ENTRY_BYTES = 16 * 1024 * 1024  # 16 MiB per OSV advisory JSON
+MAX_OSV_ARCHIVE_BYTES = 512 * 1024 * 1024  # 512 MiB cumulative cap per OSV zip
+MAX_CVELIST_ENTRY_BYTES = 16 * 1024 * 1024  # 16 MiB per CVE JSON record
+MAX_CVELIST_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB cumulative cap for cvelistV5 zip
+MAX_SVG_NODES = 5000
+MAX_SVG_DEPTH = 32
 
 ALLOWED_LOGO_HOST_EXACT: frozenset[str] = frozenset(
     {
@@ -105,13 +117,96 @@ ALLOWED_LOGO_HOST_SUFFIXES: tuple[str, ...] = (
     ".githubusercontent.com",
 )
 
-_SVG_DANGEROUS_RE = re.compile(
-    r"<\s*(?:script|foreignobject|iframe|object|embed|applet|meta|link)\b|"
-    r"\bon[a-z]{2,24}\s*=|"
-    r"(?:javascript|vbscript|livescript)\s*:|"
-    r"data\s*:\s*text/html|"
-    r"<!\s*(?:doctype|entity)\b|"
-    r"(?:xlink:href|href)\s*=\s*['\"]?\s*(?:https?:|//|javascript:|data:)",
+_SVG_ALLOWED_NS: frozenset[str] = frozenset({"", "http://www.w3.org/2000/svg"})
+_SVG_ALLOWED_ELEMENTS: frozenset[str] = frozenset(
+    {
+        "svg",
+        "g",
+        "path",
+        "circle",
+        "ellipse",
+        "rect",
+        "line",
+        "polyline",
+        "polygon",
+        "defs",
+        "lineargradient",
+        "radialgradient",
+        "stop",
+        "clippath",
+        "mask",
+        "title",
+        "desc",
+        "symbol",
+        "text",
+        "tspan",
+    }
+)
+_SVG_ALLOWED_ATTRS: frozenset[str] = frozenset(
+    {
+        "id",
+        "class",
+        "viewbox",
+        "width",
+        "height",
+        "x",
+        "y",
+        "x1",
+        "y1",
+        "x2",
+        "y2",
+        "cx",
+        "cy",
+        "r",
+        "rx",
+        "ry",
+        "d",
+        "points",
+        "fill",
+        "fill-opacity",
+        "fill-rule",
+        "stroke",
+        "stroke-width",
+        "stroke-opacity",
+        "stroke-linecap",
+        "stroke-linejoin",
+        "stroke-dasharray",
+        "stroke-dashoffset",
+        "stroke-miterlimit",
+        "opacity",
+        "transform",
+        "offset",
+        "stop-color",
+        "stop-opacity",
+        "gradientunits",
+        "gradienttransform",
+        "spreadmethod",
+        "clip-path",
+        "clip-rule",
+        "mask",
+        "preserveaspectratio",
+        "version",
+        "baseprofile",
+        "role",
+        "aria-label",
+        "aria-hidden",
+        "focusable",
+        "dx",
+        "dy",
+        "font-family",
+        "font-size",
+        "font-weight",
+        "text-anchor",
+        "dominant-baseline",
+        "xml:space",
+    }
+)
+_SVG_UNSAFE_VAL_RE = re.compile(
+    r"(?:javascript|vbscript|livescript|data|http|https)\s*:|"
+    r"//|"
+    r"expression\s*\(|"
+    r"@import|"
+    r"url\s*\(\s*['\"]?\s*(?!#)",
     re.I,
 )
 
@@ -236,8 +331,9 @@ def ingest_payloads(
 
         with track_fetch_run(conn, "payloads", config={"repo": PATT_REPO, "git_sha": remote_sha}) as run:
             if tmp_ctx is not None:
-                subprocess.run(
-                    ["git", "clone", "--depth", "1", "--quiet", PATT_REPO + ".git", str(work_dir)],
+                run_safe_git(
+                    ["clone", "--depth", "1", "--quiet", PATT_REPO + ".git", str(work_dir)],
+                    timeout=300.0,
                     check=True,
                 )
 
@@ -248,10 +344,10 @@ def ingest_payloads(
                 if not entry.is_dir() or entry.name.startswith((".", "_")):
                     continue
                 topic = entry.name
-                class_id: str | None = None
+                topic_class_id: str | None = None
                 for pat, cid in TOPIC_CLASS:
                     if pat.search(topic):
-                        class_id = cid
+                        topic_class_id = cid
                         break
 
                 for md_file in sorted(entry.rglob("*.md")):
@@ -276,9 +372,12 @@ def ingest_payloads(
                             "Overview" if rel.endswith("README.md") else md_file.stem
                         )
                         url_full = f"{page_url}#{anchor}" if anchor else page_url
+                        eff_cls = topic_class_id or classify_technique(
+                            topic, path_str, text[:400], source="PayloadsAllTheThings"
+                        )
                         for i in range(0, len(text), 6000):
                             rows.append(
-                                ("PayloadsAllTheThings", topic, class_id, path_str, text[i : i + 6000], url_full)
+                                ("PayloadsAllTheThings", topic, eff_cls, path_str, text[i : i + 6000], url_full)
                             )
                         topics.add(topic)
 
@@ -440,9 +539,8 @@ def ingest_nuclei_checks(
             config={"sparse_dirs": list(NUCLEI_NON_CVE_DIRS), "max_rows": max_rows},
         ) as run:
             if tmp_ctx is not None:
-                subprocess.run(
+                run_safe_git(
                     [
-                        "git",
                         "clone",
                         "--depth",
                         "1",
@@ -452,10 +550,12 @@ def ingest_nuclei_checks(
                         NUCLEI_REPO + ".git",
                         str(work_dir),
                     ],
+                    timeout=300.0,
                     check=True,
                 )
-                subprocess.run(
-                    ["git", "-C", str(work_dir), "sparse-checkout", "set", *NUCLEI_NON_CVE_DIRS],
+                run_safe_git(
+                    ["-C", str(work_dir), "sparse-checkout", "set", *NUCLEI_NON_CVE_DIRS],
+                    timeout=300.0,
                     check=True,
                 )
 
@@ -503,7 +603,10 @@ def ingest_nuclei_checks(
                 if len(body) < 60:
                     continue
                 topic = f"Nuclei / {category.replace('-', ' ').title()}"
-                cls = _classify_nuclei_category(category, tags, name)
+                cls = (
+                    classify_technique(topic, f"{tid}: {name} {tags}", body[:400], source="Nuclei-Checks")
+                    or _classify_nuclei_category(category, tags, name)
+                )
                 url = f"{NUCLEI_REPO}/blob/main/" + "/".join(urllib.parse.quote(s, safe="") for s in parts)
                 candidates.append(
                     (
@@ -570,9 +673,8 @@ def ingest_cves(
 
             with track_fetch_run(conn, "nuclei_cves", config={"sparse_dirs": list(NUCLEI_CVE_DIRS)}) as nrun:
                 if tmp_ctx is not None:
-                    subprocess.run(
+                    run_safe_git(
                         [
-                            "git",
                             "clone",
                             "--depth",
                             "1",
@@ -582,10 +684,12 @@ def ingest_cves(
                             NUCLEI_REPO + ".git",
                             str(work_dir),
                         ],
+                        timeout=300.0,
                         check=True,
                     )
-                    subprocess.run(
-                        ["git", "-C", str(work_dir), "sparse-checkout", "set", *NUCLEI_CVE_DIRS],
+                    run_safe_git(
+                        ["-C", str(work_dir), "sparse-checkout", "set", *NUCLEI_CVE_DIRS],
+                        timeout=300.0,
                         check=True,
                     )
 
@@ -814,7 +918,9 @@ def ingest_cves(
                 epss_not_modified = True
                 cve_map_total = int(conn.execute("SELECT COUNT(*) FROM cve_map").fetchone()[0])
             else:
-                csv_text = gzip.decompress(resp.content).decode("utf-8", errors="replace")
+                csv_text = read_gzip_bounded(resp.content, max_bytes=MAX_EPSS_UNCOMPRESSED_BYTES).decode(
+                    "utf-8", errors="replace"
+                )
 
                 have_state: dict[str, int] = {
                     r[0]: (0 if r[1] else (1 if r[2] else -1))
@@ -888,20 +994,27 @@ def ingest_cves(
                     for pos, (cid, e_val) in enumerate(items):
                         map_rows.append((cid, year, band, pos, e_val, known_months.get(cid, 0)))
 
-                conn.execute("BEGIN IMMEDIATE")
-                try:
-                    conn.execute("DELETE FROM cve_map")
-                    conn.execute("COMMIT")
-                except BaseException:
-                    conn.execute("ROLLBACK")
-                    raise
-
+                # Load into a private TEMP staging table, then swap `cve_map` atomically in ONE
+                # transaction so concurrent readers NEVER see an empty or partial `cve_map`!
+                conn.execute("DROP TABLE IF EXISTS temp._cve_map_stage")
+                conn.execute(
+                    """
+                    CREATE TEMP TABLE _cve_map_stage (
+                        id    TEXT PRIMARY KEY,
+                        year  INTEGER NOT NULL,
+                        band  INTEGER NOT NULL,
+                        pos   INTEGER NOT NULL,
+                        epss  REAL,
+                        month INTEGER NOT NULL DEFAULT 0
+                    )
+                    """
+                )
                 for start in range(0, len(map_rows), 25000):
                     chunk = map_rows[start : start + 25000]
-                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute("BEGIN")
                     try:
                         conn.executemany(
-                            "INSERT INTO cve_map (id, year, band, pos, epss, month) VALUES (?, ?, ?, ?, ?, ?)",
+                            "INSERT INTO temp._cve_map_stage (id, year, band, pos, epss, month) VALUES (?, ?, ?, ?, ?, ?)",
                             chunk,
                         )
                         conn.execute("COMMIT")
@@ -911,6 +1024,22 @@ def ingest_cves(
                     erun.items_attempted += len(chunk)
                     erun.items_succeeded += len(chunk)
                     erun.flush()
+
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute("DELETE FROM cve_map")
+                    conn.execute(
+                        """
+                        INSERT INTO cve_map (id, year, band, pos, epss, month)
+                        SELECT id, year, band, pos, epss, month FROM temp._cve_map_stage
+                        """
+                    )
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+                finally:
+                    conn.execute("DROP TABLE IF EXISTS temp._cve_map_stage")
 
                 cve_map_total = len(map_rows)
                 save_http_cache_headers(conn, "first_epss", resp)
@@ -1068,12 +1197,25 @@ def _parse_cvelist_v5_record(doc: dict[str, Any]) -> dict[str, Any] | None:
 def _iter_cvelist_v5_records(source_path: Path, *, max_files: int | None = None) -> Iterable[dict[str, Any]]:
     count = 0
     if source_path.is_file() and source_path.suffix.lower() == ".zip":
+        total_bytes = 0
         with zipfile.ZipFile(source_path, "r") as zf:
-            for name in sorted(zf.namelist()):
-                if not name.endswith(".json") or "/CVE-" not in f"/{name}":
+            for info in sorted(zf.infolist(), key=lambda i: i.filename):
+                name = info.filename
+                if info.is_dir() or not name.endswith(".json") or "/CVE-" not in f"/{name}":
                     continue
+                rem = MAX_CVELIST_ARCHIVE_BYTES - total_bytes
+                if rem <= 0:
+                    raise ValueError("cvelistV5 zip exceeded cumulative decompressed safety cap")
                 try:
-                    raw = zf.read(name)
+                    raw = read_zip_member_bounded(
+                        zf, info, max_entry_bytes=MAX_CVELIST_ENTRY_BYTES, remaining_total=rem
+                    )
+                except ValueError:
+                    raise
+                except Exception:
+                    continue
+                total_bytes += len(raw)
+                try:
                     doc = json.loads(raw.decode("utf-8", errors="replace"))
                 except Exception:
                     continue
@@ -1141,9 +1283,8 @@ def ingest_cvelist_v5(
         ) as run:
             if tmp_ctx is not None:
                 sparse_dirs = [f"cves/{int(y)}" for y in years] if years else ["cves"]
-                subprocess.run(
+                run_safe_git(
                     [
-                        "git",
                         "clone",
                         "--depth",
                         "1",
@@ -1153,9 +1294,14 @@ def ingest_cvelist_v5(
                         CVELIST_V5_REPO + ".git",
                         str(work_path),
                     ],
+                    timeout=600.0,
                     check=True,
                 )
-                subprocess.run(["git", "-C", str(work_path), "sparse-checkout", "set", *sparse_dirs], check=True)
+                run_safe_git(
+                    ["-C", str(work_path), "sparse-checkout", "set", *sparse_dirs],
+                    timeout=600.0,
+                    check=True,
+                )
 
             upsert_info_sql = """
                 INSERT INTO cve_info (id, title, cvss, product, fixed, kev, published, modified)
@@ -1266,6 +1412,94 @@ def ingest_cvelist_v5(
 # ---------------------------------------------------------------------------
 # 4. Modular OSV.dev Bulk Ecosystem Ingestor -> `osv_advisories`
 # ---------------------------------------------------------------------------
+def _fallback_cvss3_base_score(vector: str) -> float | None:
+    """Pure-Python CVSS v3.0 / v3.1 base score calculator fallback when `core.cves.compute_cvss_base_score` is absent."""
+    vec = (vector or "").strip().upper()
+    if not (vec.startswith("CVSS:3.0/") or vec.startswith("CVSS:3.1/")):
+        return None
+    parts: dict[str, str] = {}
+    for seg in vec.split("/")[1:]:
+        if ":" in seg:
+            k, v = seg.split(":", 1)
+            parts[k] = v
+    av_w = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.20}.get(parts.get("AV", ""))
+    ac_w = {"L": 0.77, "H": 0.44}.get(parts.get("AC", ""))
+    ui_w = {"N": 0.85, "R": 0.62}.get(parts.get("UI", ""))
+    sc = parts.get("S", "")
+    pr_key = parts.get("PR", "")
+    if sc == "U":
+        pr_w = {"N": 0.85, "L": 0.62, "H": 0.27}.get(pr_key)
+    elif sc == "C":
+        pr_w = {"N": 0.85, "L": 0.68, "H": 0.50}.get(pr_key)
+    else:
+        pr_w = None
+    cia = {"N": 0.0, "L": 0.22, "H": 0.56}
+    c_w = cia.get(parts.get("C", ""))
+    i_w = cia.get(parts.get("I", ""))
+    a_w = cia.get(parts.get("A", ""))
+    if any(x is None for x in (av_w, ac_w, pr_w, ui_w, c_w, i_w, a_w)):
+        return None
+    assert av_w is not None and ac_w is not None and pr_w is not None and ui_w is not None
+    assert c_w is not None and i_w is not None and a_w is not None
+    iss = 1.0 - ((1.0 - c_w) * (1.0 - i_w) * (1.0 - a_w))
+    if sc == "U":
+        impact = 6.42 * iss
+    else:
+        impact = 7.52 * (iss - 0.029) - 3.25 * ((iss - 0.02) ** 15)
+    if impact <= 0.0:
+        return 0.0
+    exploitability = 8.22 * av_w * ac_w * pr_w * ui_w
+    raw = min(impact + exploitability, 10.0) if sc == "U" else min(1.08 * (impact + exploitability), 10.0)
+    # CVSS 3.1 Roundup(x): round up to nearest 0.1 using 1e5 integer precision
+    int_input = round(raw * 100000)
+    if (int_input % 10000) == 0:
+        return round(int_input / 100000.0, 1)
+    return round((math.floor(int_input / 10000.0) + 1) / 10.0, 1)
+
+
+def _compute_osv_cvss(score_val: Any) -> float | None:
+    """Compute numeric CVSS base score from an OSV `severity[].score` number or CVSS vector string."""
+    if isinstance(score_val, (int, float)) and not isinstance(score_val, bool):
+        f = float(score_val)
+        return round(f, 1) if 0.0 <= f <= 10.0 else None
+    if not isinstance(score_val, str):
+        return None
+    s = score_val.strip()
+    if not s:
+        return None
+    try:
+        f = float(s)
+        if 0.0 <= f <= 10.0:
+            return round(f, 1)
+    except ValueError:
+        pass
+    try:
+        from ..core import cves as core_cves
+
+        fn = getattr(core_cves, "compute_cvss_base_score", None)
+        if callable(fn):
+            val = fn(s)
+            if val is not None:
+                return float(val)
+    except Exception:
+        pass
+    return _fallback_cvss3_base_score(s)
+
+
+def _severity_label_from_cvss(cvss: float | None) -> str | None:
+    if cvss is None:
+        return None
+    if cvss >= 9.0:
+        return "critical"
+    if cvss >= 7.0:
+        return "high"
+    if cvss >= 4.0:
+        return "medium"
+    if cvss > 0.0:
+        return "low"
+    return "none"
+
+
 def _parse_osv_record(doc: dict[str, Any], default_ecosystem: str = "") -> list[tuple[Any, ...]]:
     adv_id = str(doc.get("id") or "").strip()
     if not adv_id or doc.get("withdrawn"):
@@ -1279,14 +1513,18 @@ def _parse_osv_record(doc: dict[str, Any], default_ecosystem: str = "") -> list[
 
     db_spec = doc.get("database_specific") if isinstance(doc.get("database_specific"), dict) else {}
     severity = str(db_spec.get("severity") or "").strip().lower() or None
+    if severity == "moderate":
+        severity = "medium"
     cvss: float | None = None
     for sev_ent in doc.get("severity") or []:
         if not isinstance(sev_ent, dict):
             continue
-        score = sev_ent.get("score")
-        if isinstance(score, (int, float)):
-            cvss = float(score)
+        score = _compute_osv_cvss(sev_ent.get("score"))
+        if score is not None:
+            cvss = score
             break
+    if severity is None and cvss is not None:
+        severity = _severity_label_from_cvss(cvss)
 
     now = utc_now_iso()
     rows: list[tuple[Any, ...]] = []
@@ -1301,19 +1539,24 @@ def _parse_osv_record(doc: dict[str, Any], default_ecosystem: str = "") -> list[
             continue
 
         ranges = aff.get("ranges") if isinstance(aff.get("ranges"), list) else []
-        versions = aff.get("versions") if isinstance(aff.get("versions"), list) else []
+        versions = [str(v).strip() for v in (aff.get("versions") or []) if v] if isinstance(aff.get("versions"), list) else []
         fixed: list[str] = []
+        canonical_ranges: list[dict[str, Any]] = []
         for rg in ranges:
             if not isinstance(rg, dict):
                 continue
+            canonical_ranges.append(rg)
             for ev in rg.get("events") or []:
                 if isinstance(ev, dict) and ev.get("fixed"):
                     fv = str(ev["fixed"]).strip()
                     if fv and fv not in fixed:
                         fixed.append(fv)
+        # Preserve explicit OSV versions inside the canonical list format expected by
+        # `core.cves.osv_version_affected()` and `core.workflows` (zero schema mismatch!)
+        if versions:
+            canonical_ranges.append({"type": "EXPLICIT", "versions": versions[:200]})
 
         row_id = adv_id if idx == 0 else f"{adv_id}#{idx}"
-        affected_payload = {"ranges": ranges, "versions": versions[:200]}
         rows.append(
             (
                 row_id,
@@ -1324,7 +1567,7 @@ def _parse_osv_record(doc: dict[str, Any], default_ecosystem: str = "") -> list[
                 details,
                 severity,
                 cvss,
-                json.dumps(affected_payload, separators=(",", ":")),
+                json.dumps(canonical_ranges, separators=(",", ":")),
                 json.dumps(fixed),
                 published,
                 modified,
@@ -1380,12 +1623,29 @@ def ingest_osv(
             def _ingest_zip_bytes(eco: str, raw_zip: bytes) -> int:
                 batch: list[tuple[Any, ...]] = []
                 n_eco = 0
+                total_decompressed = 0
                 with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
-                    for name in sorted(zf.namelist()):
-                        if not name.endswith(".json"):
+                    for info in sorted(zf.infolist(), key=lambda i: i.filename):
+                        name = info.filename
+                        if info.is_dir() or not name.endswith(".json"):
                             continue
+                        rem = MAX_OSV_ARCHIVE_BYTES - total_decompressed
+                        if rem <= 0:
+                            raise ValueError(f"OSV zip for {eco} exceeded cumulative decompressed cap")
                         try:
-                            doc = json.loads(zf.read(name).decode("utf-8", errors="replace"))
+                            raw_entry = read_zip_member_bounded(
+                                zf,
+                                info,
+                                max_entry_bytes=MAX_OSV_ENTRY_BYTES,
+                                remaining_total=rem,
+                            )
+                        except ValueError:
+                            raise
+                        except Exception:
+                            continue
+                        total_decompressed += len(raw_entry)
+                        try:
+                            doc = json.loads(raw_entry.decode("utf-8", errors="replace"))
                         except Exception:
                             continue
                         if not isinstance(doc, dict):
@@ -1622,22 +1882,20 @@ def ingest_chaos(
                         roots: list[list[Any]] = []
                         decompressed_total = 0
                         with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
-                            for fname in zf.namelist():
-                                if not re.match(r"^\w[\w.-]*\.txt$", fname):
+                            for info in zf.infolist():
+                                fname = info.filename
+                                if info.is_dir() or not re.match(r"^\w[\w.-]*\.txt$", fname):
                                     continue
                                 root_name = fname[:-4].lower()
                                 k = 0
-                                with zf.open(fname, "r") as zmember:
-                                    raw_chunks: list[bytes] = []
-                                    while True:
-                                        ch = zmember.read(65536)
-                                        if not ch:
-                                            break
-                                        decompressed_total += len(ch)
-                                        if decompressed_total > MAX_CHAOS_UNCOMPRESSED_BYTES:
-                                            raise ValueError("Chaos zip exceeded uncompressed safety cap")
-                                        raw_chunks.append(ch)
-                                raw_lines = b"".join(raw_chunks).decode("utf-8", errors="ignore").split("\n")
+                                raw_member = read_zip_member_bounded(
+                                    zf,
+                                    info,
+                                    max_entry_bytes=MAX_CHAOS_UNCOMPRESSED_BYTES,
+                                    remaining_total=MAX_CHAOS_UNCOMPRESSED_BYTES - decompressed_total,
+                                )
+                                decompressed_total += len(raw_member)
+                                raw_lines = raw_member.decode("utf-8", errors="ignore").split("\n")
                                 for line in raw_lines:
                                     h = line.strip().lower().removeprefix("*.")
                                     if _HOST_RE.match(h) and h not in all_hosts:
@@ -1736,8 +1994,8 @@ def _logo_slug(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
 
 
-def is_allowed_logo_url(url: str) -> bool:
-    """Enforce HTTPS-only and strict host allowlist (anti-SSRF) for program logo URLs."""
+def is_allowed_logo_url(url: str, *, resolve_dns: bool = False) -> bool:
+    """Enforce HTTPS-only, strict host allowlist, and optional DNS-rebinding global-IP check."""
     try:
         parsed = urllib.parse.urlparse(url.strip())
     except Exception:
@@ -1755,13 +2013,73 @@ def is_allowed_logo_url(url: str) -> bool:
         return False
     except ValueError:
         pass
-    if host in ALLOWED_LOGO_HOST_EXACT:
-        return True
-    return any(host.endswith(suf) for suf in ALLOWED_LOGO_HOST_SUFFIXES)
+    allowed = host in ALLOWED_LOGO_HOST_EXACT or any(host.endswith(suf) for suf in ALLOWED_LOGO_HOST_SUFFIXES)
+    if not allowed:
+        return False
+    if resolve_dns and not validate_global_host(host):
+        return False
+    return True
+
+
+def _split_xml_qname(qname: str) -> tuple[str, str]:
+    if qname.startswith("{") and "}" in qname:
+        ns, local = qname[1:].split("}", 1)
+        return ns, local
+    return "", qname
+
+
+def _validate_svg_strict(data: bytes) -> tuple[bool, str]:
+    """Validate SVG bytes via defusedxml strict element/attribute allowlist (blocks XXE, entity bypasses & XSS)."""
+    try:
+        data.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return False, "invalid_svg_utf8"
+    try:
+        root = DET.fromstring(data)
+    except Exception:
+        return False, "unsafe_or_invalid_svg_xml"
+
+    root_ns, root_tag = _split_xml_qname(root.tag)
+    if root_tag.lower() != "svg" or root_ns not in _SVG_ALLOWED_NS:
+        return False, "not_svg_root"
+
+    node_count = 0
+    stack: list[tuple[Any, int]] = [(root, 0)]
+    while stack:
+        elem, depth = stack.pop()
+        if depth > MAX_SVG_DEPTH:
+            return False, "svg_depth_exceeded"
+        node_count += 1
+        if node_count > MAX_SVG_NODES:
+            return False, "svg_nodes_exceeded"
+
+        ns, local = _split_xml_qname(str(elem.tag))
+        if ns not in _SVG_ALLOWED_NS or local.lower() not in _SVG_ALLOWED_ELEMENTS:
+            return False, f"disallowed_svg_element:{local}"
+
+        for raw_attr, raw_val in elem.attrib.items():
+            a_ns, a_local = _split_xml_qname(str(raw_attr))
+            a_low = a_local.lower()
+            # Reject event handlers, links/external refs, style CSS smuggling, and foreign XML namespaces
+            if a_ns and a_ns not in ("http://www.w3.org/XML/1998/namespace",):
+                return False, f"disallowed_svg_attr_ns:{a_ns}"
+            if a_low.startswith("on") or a_low in ("href", "style", "src", "action", "formaction", "data"):
+                return False, f"disallowed_svg_attr:{a_low}"
+            canon_attr = f"xml:{a_low}" if a_ns == "http://www.w3.org/XML/1998/namespace" else a_low
+            if canon_attr not in _SVG_ALLOWED_ATTRS:
+                return False, f"disallowed_svg_attr:{canon_attr}"
+            val_str = str(raw_val or "")
+            if _SVG_UNSAFE_VAL_RE.search(val_str):
+                return False, f"unsafe_svg_attr_value:{canon_attr}"
+
+        for child in list(elem):
+            stack.append((child, depth + 1))
+
+    return True, "ok"
 
 
 def validate_logo_bytes(data: bytes, content_type: str = "") -> tuple[bool, str, str]:
-    """Validate downloaded/seeded logo bytes against magic headers and SVG XSS patterns.
+    """Validate downloaded/seeded logo bytes against magic headers and strict defusedxml SVG allowlist.
 
     Returns `(is_valid, extension, reason)`.
     """
@@ -1781,17 +2099,12 @@ def validate_logo_bytes(data: bytes, content_type: str = "") -> tuple[bool, str,
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return True, ".webp", "ok"
 
-    # SVG validation: must look like XML/SVG and contain zero script/event/javascript payloads
+    # SVG validation: strict defusedxml parse + static element/attribute allowlist
     is_svg_like = "svg" in ctype or head.startswith((b"<svg", b"<?xml"))
     if is_svg_like:
-        try:
-            text = data.decode("utf-8", errors="strict")
-        except UnicodeDecodeError:
-            return False, "", "invalid_svg_utf8"
-        if "<svg" not in text[:2048].lower():
-            return False, "", "not_svg_root"
-        if _SVG_DANGEROUS_RE.search(text):
-            return False, "", "unsafe_svg_content"
+        ok_svg, reason = _validate_svg_strict(data)
+        if not ok_svg:
+            return False, "", reason
         return True, ".svg", "ok"
 
     return False, "", "unsupported_image_format"
@@ -1804,10 +2117,10 @@ def _download_safe_logo(
     max_bytes: int = MAX_LOGO_BYTES,
     max_redirects: int = 3,
 ) -> tuple[bytes | None, str, str]:
-    """Stream-download a logo enforcing HTTPS + host allowlist on every redirect + 2 MiB byte cap."""
+    """Stream-download a logo enforcing HTTPS + host allowlist + global DNS IP check on every redirect."""
     cur_url = url.strip()
     for _hop in range(max_redirects + 1):
-        if not is_allowed_logo_url(cur_url):
+        if not is_allowed_logo_url(cur_url, resolve_dns=True):
             return None, "", "disallowed_url"
         with client.stream("GET", cur_url, follow_redirects=False) as resp:
             if resp.status_code in (301, 302, 303, 307, 308):

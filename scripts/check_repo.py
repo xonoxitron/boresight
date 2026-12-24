@@ -5,13 +5,12 @@ Zero external dependencies (Python 3 stdlib only). Modeled on xonoxitron/asmie
 and xonoxitron/metamorph quality gates.
 
 Checks performed:
-  1. Governance files presence & full version parity (pyproject.toml, __init__.py,
-     CHANGELOG.md, frontend/package.json, frontend/package-lock.json, Makefile,
-     deploy/{Dockerfile,docker-compose.yml,boresight.service,k8s-deployment.yaml},
-     packaging/homebrew/boresight.rb, flake.nix, action.yml, SECURITY.md,
-     examples/10_broad_compatibility/03_rust_arag_reader/Cargo.toml,
-     examples/10_broad_compatibility/06_docker_and_ci_quickstart.sh)
-  2. Secret, personal-path (/home/<user>, /Users/<user>) & runtime-key hygiene
+  1. Governance files presence (.dockerignore, py.typed, etc.) & full 24-point version
+     parity across pyproject.toml, __init__.py, CHANGELOG.md, frontend/package*.json,
+     Makefile, deploy/*, packaging/homebrew/boresight.rb, flake.nix, action.yml,
+     scripts/install.{sh,ps1}, SECURITY.md, Cargo.toml, 06_docker_and_ci_quickstart.sh,
+     and examples/10_broad_compatibility/github_action_enrich_sarif.yml
+  2. Secret, personal-path (/home/<user>, /Users/<user>), .dockerignore & runtime-key hygiene
   3. Oversized binary gate (> 5 MiB outside ignored runtime directories)
   4. Brand SVG XML safety & dimensions (assets/*.svg, frontend/public/favicon.svg)
   5. Brand PNG header & exact dimensions (boresight-icon.png 512x512, boresight-social-preview.png 1280x640)
@@ -20,7 +19,8 @@ Checks performed:
   8. Strict offline invariant: zero remote CDN/font URLs in frontend/src, frontend/dist,
      and /api/docs (backend/boresight/main.py), plus zero forbidden outbound HTTP client
      imports in backend/boresight/{core,engine,api,sdk.py}
-  9. Hard zero-em-dash (U+2014) typography gate across ALL tracked and workspace text files
+  9. Immutable 40-char commit SHA pinning across all GitHub Actions `uses:` references
+ 10. Hard zero-em-dash (U+2014) typography gate across ALL tracked and workspace text files
 """
 
 from __future__ import annotations
@@ -91,10 +91,33 @@ REQUIRED_ROOT_FILES: Tuple[str, ...] = (
     "CODE_OF_CONDUCT.md",
     "SECURITY.md",
     ".gitignore",
+    ".dockerignore",
     ".editorconfig",
     "Makefile",
     "pyproject.toml",
     "db/schema.sql",
+    "backend/boresight/py.typed",
+)
+
+REQUIRED_DOCKERIGNORE_PATTERNS: Tuple[str, ...] = (
+    "data/",
+    ".venv/",
+    "frontend/node_modules/",
+    "frontend/dist/",
+    "asmie/build/",
+    ".git/",
+    "**/__pycache__/",
+    "**/*.pyc",
+    "backend/boresight/native/*.so",
+    "backend/boresight/native/*.dylib",
+    "backend/boresight/native/*.dll",
+    ".receipt_key*",
+    "*.db",
+    "*.gguf",
+    "*.onnx",
+    "*.asml",
+    "*.aspx",
+    "*.jsonl",
 )
 
 EXPECTED_ASSET_SVGS: Tuple[str, ...] = (
@@ -169,6 +192,7 @@ EM_DASH_TEXT_NAMES: Set[str] = {
     "LICENSE",
     "pyproject.toml",
     ".gitignore",
+    ".dockerignore",
     ".editorconfig",
 }
 
@@ -246,6 +270,13 @@ class RepoAuditor:
                 if must_ignore not in gi_text:
                     self.err(f".gitignore missing required entry: {must_ignore}")
 
+        dockerignore = ROOT / ".dockerignore"
+        if dockerignore.exists():
+            di_lines = {ln.strip() for ln in dockerignore.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.lstrip().startswith("#")}
+            for must_pat in REQUIRED_DOCKERIGNORE_PATTERNS:
+                if must_pat not in di_lines:
+                    self.err(f".dockerignore missing required exclusion pattern: {must_pat}")
+
         def _regex_ver(rel: str, pattern: str) -> str | None:
             p = ROOT / rel
             if not p.exists():
@@ -290,8 +321,17 @@ class RepoAuditor:
             "deploy/boresight.service": _regex_ver(
                 "deploy/boresight.service", r"^Description=Boresight v([0-9]+\.[0-9]+\.[0-9]+)\b"
             ),
+            "deploy/boresight-refresh.service": _regex_ver(
+                "deploy/boresight-refresh.service", r"^#\s*Boresight v([0-9]+\.[0-9]+\.[0-9]+)\b"
+            ),
+            "deploy/boresight-refresh.timer": _regex_ver(
+                "deploy/boresight-refresh.timer", r"^#\s*Boresight v([0-9]+\.[0-9]+\.[0-9]+)\b"
+            ),
             "deploy/k8s-deployment.yaml": _regex_ver(
                 "deploy/k8s-deployment.yaml", r'app\.kubernetes\.io/version:\s*"([0-9]+\.[0-9]+\.[0-9]+)"'
+            ),
+            "deploy/k8s-deployment.yaml[image]": _regex_ver(
+                "deploy/k8s-deployment.yaml", r"^\s*image:\s*ghcr\.io/xonoxitron/boresight:([0-9]+\.[0-9]+\.[0-9]+)\b"
             ),
             "packaging/homebrew/boresight.rb": _regex_ver(
                 "packaging/homebrew/boresight.rb", r'^\s*version\s+"([0-9]+\.[0-9]+\.[0-9]+)"'
@@ -302,6 +342,15 @@ class RepoAuditor:
             "action.yml": _regex_ver(
                 "action.yml", r'boresight-version:[\s\S]{0,240}?default:\s*"([0-9]+\.[0-9]+\.[0-9]+)"'
             ),
+            "action.yml[cache-key]": _regex_ver(
+                "action.yml", r"boresight-ci-v([0-9]+\.[0-9]+\.[0-9]+)-"
+            ),
+            "scripts/install.sh": _regex_ver(
+                "scripts/install.sh", r"^#\s*Boresight v([0-9]+\.[0-9]+\.[0-9]+)\b"
+            ),
+            "scripts/install.ps1": _regex_ver(
+                "scripts/install.ps1", r"^#\s*Boresight v([0-9]+\.[0-9]+\.[0-9]+)\b"
+            ),
             "examples/10_broad_compatibility/03_rust_arag_reader/Cargo.toml": _regex_ver(
                 "examples/10_broad_compatibility/03_rust_arag_reader/Cargo.toml",
                 r'^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"',
@@ -309,6 +358,10 @@ class RepoAuditor:
             "examples/10_broad_compatibility/06_docker_and_ci_quickstart.sh": _regex_ver(
                 "examples/10_broad_compatibility/06_docker_and_ci_quickstart.sh",
                 r'^IMAGE_TAG="boresight:([0-9]+\.[0-9]+\.[0-9]+)-local"',
+            ),
+            "examples/10_broad_compatibility/github_action_enrich_sarif.yml": _regex_ver(
+                "examples/10_broad_compatibility/github_action_enrich_sarif.yml",
+                r"uses:\s*xonoxitron/boresight@(?:[0-9a-f]{40}\s*#\s*v|v)([0-9]+\.[0-9]+\.[0-9]+)\b",
             ),
         }
         missing = [k for k, v in versions.items() if v is None]
@@ -706,6 +759,40 @@ class RepoAuditor:
 
         self.stats["em_dash_files_audited"] = checked
 
+    def check_action_sha_pins(self) -> None:
+        """Enforce immutable 40-char commit SHA pinning across all GitHub Actions `uses:` references."""
+        targets: List[Path] = []
+        wf_dir = ROOT / ".github" / "workflows"
+        if wf_dir.exists():
+            targets.extend(sorted(wf_dir.glob("*.yml")))
+            targets.extend(sorted(wf_dir.glob("*.yaml")))
+        for extra in (
+            ROOT / "action.yml",
+            ROOT / "examples" / "10_broad_compatibility" / "github_action_enrich_sarif.yml",
+        ):
+            if extra.exists():
+                targets.append(extra)
+
+        uses_re = re.compile(r"^\s*(?:-\s*)?uses:\s*['\"]?([^'\"\s#]+)['\"]?")
+        sha_pin_re = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+        checked = 0
+        for path in targets:
+            rel = path.relative_to(ROOT)
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                m = uses_re.match(line)
+                if not m:
+                    continue
+                ref = m.group(1)
+                if ref.startswith(("./", "docker://")):
+                    continue
+                checked += 1
+                if not sha_pin_re.match(ref):
+                    self.err(
+                        f"unpinned GitHub Action reference '{ref}' in {rel}:{lineno} "
+                        "(must pin to immutable 40-char lowercase commit SHA)"
+                    )
+        self.stats["action_uses_pinned"] = checked
+
     def run_all(self) -> int:
         self.check_governance_and_versions()
         self.check_secrets_and_sizes()
@@ -713,6 +800,7 @@ class RepoAuditor:
         self.check_json_configs()
         self.check_markdown_links()
         self.check_offline_isolation()
+        self.check_action_sha_pins()
         self.check_no_em_dashes()
         return 0 if not self.errors else 1
 

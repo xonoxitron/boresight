@@ -1,4 +1,4 @@
-# Boresight API & SDK Reference (`v0.4.0`)
+# Boresight API & SDK Reference (`v0.5.0`)
 
 Boresight exposes five offline-first programmatic surfaces over a single local SQLite + Int8 vector knowledge base (`BORESIGHT_OFFLINE=1` default, loopback `127.0.0.1:8787`):
 
@@ -18,9 +18,9 @@ Machine-readable OpenAPI 3.1 schema: `GET /api/openapi.json` and `GET /api/v1/op
 When `BORESIGHT_API_TOKEN` or `BORESIGHT_API_TOKENS` is set, every `/api/*` and `/v1/*` route (including `/api/v1/system/health` and `/api/openapi.json`) requires authentication via `Authorization: Bearer <token>` or `x-api-key: <token>`.
 
 - **Legacy single token**: `BORESIGHT_API_TOKEN=<secret>` (grants full admin scope).
-- **Scoped multi-token (`BORESIGHT_API_TOKENS`)**: supports zero-downtime key rotation and least-privilege scopes (`read`, `write`, `llm`, `admin`).
-- **RFC 9728 Discovery**: `GET /.well-known/oauth-protected-resource` returns protected-resource metadata when auth is enabled; `401` responses include `WWW-Authenticate: Bearer`.
-- **Unauthenticated Probes**: Only `GET /healthz` (process liveness, zero host paths) and `GET /readyz` (returns `200` when SQLite responds and server is not shutting down, else `503`) bypass auth.
+- **Scoped multi-token (`BORESIGHT_API_TOKENS`, fail-closed)**: supports zero-downtime key rotation and least-privilege scopes (`read`, `write`, `llm`, `admin`, `private`, or `*`/`all`). Missing secret-file paths or malformed JSON fail closed at startup (exit `1`).
+- **RFC 6750 & RFC 9728**: Missing, invalid, or expired tokens return HTTP `401 Unauthorized` (`WWW-Authenticate: Bearer`); valid tokens lacking scope return HTTP `403 Forbidden` (`insufficient_scope`). `GET /.well-known/oauth-protected-resource` returns protected-resource metadata when auth is enabled.
+- **Unauthenticated Probes**: Only `GET /healthz` (process liveness, zero host paths) and `GET /readyz` (isolated `probe_executor`, returns `200` when SQLite responds and server is not shutting down, else `503`) bypass auth.
 
 ### Streaming Body Caps & Rate Limits
 - `/api/mcp`: **`64 KiB`** hard cap (`413`), max **`10`** JSON-RPC batch items (`400`).
@@ -61,8 +61,9 @@ When `BORESIGHT_API_TOKEN` or `BORESIGHT_API_TOKENS` is set, every `/api/*` and 
 | :--- | :---: | :--- |
 | `POST /api/v1/hunt` | `read` | 1-command offline Target Attack Dossier: `{"target": "Shopify", "focus": "SSRF", "technologies": ["nginx 1.24"], "limit": 8}`. Returns history, payout quartiles, Chaos hosts, stack CVEs/KEV, playbooks, bypasses, ATT&CK/OWASP/SigmaHQ, `dossier_md`, and `receipt`. |
 | `POST /api/v1/enrich` | `read` | Multi-scanner & SBOM enrichment (`auto`, `nuclei`, `burp`, `sarif`, `nmap`, `sbom`, `ebpf-sentinel`, `metamorph`): `{"content": "...", "format": "auto", "fail_on": "kev", "epss_threshold": 50, "limit": 3}`. Rejects XML XXE (`400`) and `> 10 MiB` (`413`). Returns P0-P3 ranked findings, H1 precedents, Nuclei CLI, OWASP fixes, SigmaHQ rules, `markdown`, `sarif`, and `summary`. |
-| `POST /api/v1/enrich/diff` | `read` | Compares baseline vs current enriched scan payloads returning `NEW`, `ESCALATED`, `FIXED`, and `PERSISTING` finding deltas (`fail_on_new` policy support). |
-| `POST /api/v1/triage` | `read`/`llm` | Pre-submission bug bounty triage: `{"title", "description", "program", "weakness", "severity_claim", "template": "h1|bugcrowd|intigriti|jira|ghsa"}`. Works in `mode="deterministic"` even when ASMIE LLM is absent, returning duplicate/informative risk, bounty quartiles, OWASP fixes, and `finding_draft_md`. |
+| `POST /api/v1/enrich/diff` | `read` | Compares baseline vs current enriched scan payloads returning `NEW`, `ESCALATED`, `FIXED`, and `PERSISTING` finding deltas (`fail_on`, `epss_threshold_pct`, and `fail_on_new` policy support). |
+| `POST /api/v1/triage` | `read`/`llm` | Pre-submission bug bounty triage: `{"title", "description", "program", "weakness", "severity_claim", "cvss_vector", "cvss_score", "template": "h1|bugcrowd|intigriti|jira|ghsa"}`. Works in `mode="deterministic"` even when ASMIE LLM is absent, returning duplicate/informative risk, bounty quartiles, OWASP fixes, and `finding_draft_md`. |
+| `POST /api/v1/export/{target}` | `read` | Exports schema-validated `xonoxitron` ecosystem bundles (`metamorph`, `bounty-report-studio`, `ebpf-sentinel`) validated against `docs/schemas/*.v1.json`. |
 | `POST /api/v1/ask` | `llm` | Grounded local RAG Q&A streaming SSE events (`context`, `token`, `done`) with inline `#report_id` citations and disconnect cancellation. |
 | `POST /api/v1/agent/run` | `llm` | Multi-step ReAct analyst over all 16 tools streaming SSE events (`session`, `status`, `tool_call`, `tool_result`, `token`, `done`) with chained `HMAC-SHA256` receipts. Set `allow_private_docs: true` explicitly to permit ReAct access to private `custom_docs`. |
 | `GET /api/v1/agent/sessions/{sid}` | `read` | Returns persisted session messages, tool receipts, and `chain_verification`. |
@@ -70,7 +71,8 @@ When `BORESIGHT_API_TOKEN` or `BORESIGHT_API_TOKENS` is set, every `/api/*` and 
 | `GET /api/v1/semantic_search` / `POST` | `read` | Retrieval v3 hybrid Int8 + FTS5 BM25 + exact-ID search across `scope=all|reports|sections|techniques|cves|custom_docs`, optional `source` filter (11 lateral feeds), `mode=hybrid|semantic|lexical`, `rrf_k`, `alpha`. |
 | `GET /api/v1/similar/{id}` | `read` | Dense Int8 cosine nearest neighbors + duplicate cluster + fix-regression refs. |
 | `GET /api/v1/docs` / `POST` / `DELETE /{slug}` | `read`/`write` | Private engagement Markdown notes (`custom_docs`) with `?q=` FTS5 filtering, tag limits (`<=32` tags), and `source_path` traversal rejection (`400`). |
-| `GET /api/v1/engagements` / `POST` / `GET /{slug}` / `POST /{slug}/artifacts` / `DELETE /{slug}` | `read`/`write` | Engagement workspace CRUD for pinning hunts, enrichments, triage drafts, and program notes (respects `--readonly` and `BORESIGHT_STATE_DB`). |
+| `GET /api/v1/engagements` / `POST` / `GET\|PATCH\|DELETE /{slug}` / `POST /{slug}/artifacts` / `POST /{slug}/bundle` | `read`/`write` | Engagement workspace CRUD & signed offline `.zip` evidence bundle export (executive Markdown, print-styled zero-CDN HTML, JSON, SARIF, HMAC receipt ledger, `SHA256SUMS`, `verify_bundle.py`; respects `--readonly` and `BORESIGHT_STATE_DB`). |
+| `POST /api/v1/receipts/rotate` | `admin` | Rotates active HMAC receipt signing key atomically (`.receipt_keys.json`) while keeping prior `kid` entries verifiable. |
 | `GET /api/v1/{tool}` / `POST` | `read` | Direct REST invocation for any of the 16 canonical `boresight_*` tools. |
 
 ---

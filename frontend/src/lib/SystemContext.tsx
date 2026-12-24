@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import type { ReactNode } from "react";
-import { getApiToken, getSystemHealth, invalidateClientCache, onAuthRequired } from "./api";
+import { clearApiToken, getApiToken, getSystemHealth, invalidateClientCache, onAuthRequired } from "./api";
 import type { SystemHealth } from "./types";
 import TokenModal from "@/components/TokenModal";
 
@@ -11,6 +11,7 @@ type SystemCtxValue = {
   hasToken: boolean;
   authVersion: number;
   refresh: () => void;
+  syncHealth: (next: SystemHealth) => void;
   openTokenModal: (reason?: string) => void;
 };
 
@@ -21,6 +22,7 @@ const SystemContext = createContext<SystemCtxValue>({
   hasToken: false,
   authVersion: 0,
   refresh: () => {},
+  syncHealth: () => {},
   openTokenModal: () => {},
 });
 
@@ -31,6 +33,11 @@ export function SystemProvider({ children }: { children: ReactNode }) {
   const [tokenReason, setTokenReason] = useState<string | null>(null);
   const [hasToken, setHasToken] = useState(() => Boolean(getApiToken()));
   const [authVersion, setAuthVersion] = useState(0);
+
+  const syncHealth = useCallback((next: SystemHealth) => {
+    setHealth(next);
+    setError(null);
+  }, []);
 
   const refresh = useCallback(() => {
     getSystemHealth()
@@ -68,17 +75,24 @@ export function SystemProvider({ children }: { children: ReactNode }) {
     refresh();
   }, [refresh]);
 
+  const handleClearToken = useCallback(() => {
+    clearApiToken();
+    invalidateClientCache();
+    setHasToken(false);
+  }, []);
+
   const readonly = Boolean(health?.database?.readonly);
 
   return (
     <SystemContext.Provider
-      value={{ health, error, readonly, hasToken, authVersion, refresh, openTokenModal }}
+      value={{ health, error, readonly, hasToken, authVersion, refresh, syncHealth, openTokenModal }}
     >
       {children}
       {tokenModalOpen && (
         <TokenModal
           reason={tokenReason}
           onUnlock={handleUnlock}
+          onClear={handleClearToken}
           onClose={() => setTokenModalOpen(false)}
         />
       )}

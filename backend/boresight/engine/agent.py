@@ -8,35 +8,60 @@ case-insensitive tag neutralization, XML attribute escaping, and authority separ
 from __future__ import annotations
 
 import asyncio
+import collections
+import concurrent.futures
+import functools
 import hashlib
 import html
 import json
+import math
 import re
 import secrets
 import threading
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import AbstractSet, Any, AsyncIterator, Dict, List, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Any, AsyncIterator, Callable, Dict, List, Optional, Sequence, Set, Tuple, TypeVar
 
-from ..core.db import Database
+from ..core import cves as cve_mod
+from ..core.db import PROGRAM_SQL, WEAK_SQL, Database, escape_like
 from ..core import taxonomy as taxonomy_mod
-from ..core.taxonomy import CLASSES, class_of, guess_weakness
+from ..core.taxonomy import CLASS_BY_ID, CLASSES, class_of, guess_weakness
 from ..core.tools import ToolError, ToolRuntime
-from .asmie_runtime import AsmiePoolTimeoutError, AsmieRuntime, GenerationResult, neutralize_chatml_tokens
+from ..models import _INVISIBLE_UNICODE_RE
+from .asmie_runtime import (
+    AsmiePoolTimeoutError,
+    AsmieRuntime,
+    GenerationResult,
+    neutralize_chatml_tokens,
+    register_internal_prompt,
+)
 from .receipts import record_receipt, verify_session_chain
+
+_T = TypeVar("_T")
 
 _CITATION_REPORT_RE = re.compile(r"#(\d{4,8})\b")
 _CITATION_CVE_RE = re.compile(r"\b(CVE-\d{4}-\d{4,7})\b", re.I)
-
-# Invisible Unicode zero-width, bidi override, and format control characters used to evade regex/delimiters
-_INVISIBLE_UNICODE_RE = re.compile(r"[\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+_CWE_EXTRACT_RE = re.compile(r"\b(CWE-\d{1,5})\b", re.I)
 
 # Case-insensitive regex neutralizing delimiter breakout tags (with arbitrary whitespace variants)
 _FENCE_TAG_RE = re.compile(
     r"<\s*(/?)\s*(?:untrusted_data|untrusted_report_content|untrusted_tool_manifest)\b[^>]*>",
     re.IGNORECASE,
 )
+
+# Markdown image pixel exfiltration & dangerous HTML tag sanitizers for exported drafts/memory
+_MD_EXT_IMG_RE = re.compile(r"(?<!\\)!\[([^\]]*)\]\(\s*((?:https?|ftp|data|file):[^)]*)\)", re.IGNORECASE)
+_MD_DANGEROUS_LINK_RE = re.compile(r"(?<!\\)\[([^\]]*)\]\(\s*((?:javascript|vbscript|data):[^)]*)\)", re.IGNORECASE)
+_RAW_HTML_TAG_RE = re.compile(
+    r"<(\s*/?\s*(?:script|iframe|img|svg|object|embed|style|link|form|meta|base|body|html|input|button|details|marquee)\b[^>]*>)",
+    re.IGNORECASE,
+)
+_FENCED_CODE_SPLIT_RE = re.compile(r"(```[\s\S]*?```)")
+
+# Lightweight per-corpus cache for empirical triage bounty & severity priors (max 4 DBs)
+_TRIAGE_PRIORS_LOCK = threading.Lock()
+_TRIAGE_PRIORS_CACHE: "collections.OrderedDict[Tuple[str, str], Dict[str, Any]]" = collections.OrderedDict()
 
 # Principled prompt-injection override patterns neutralized inside untrusted third-party data
 _INJECTION_PATTERNS = (
@@ -137,6 +162,134 @@ TRIAGE_SYSTEM_PROMPT = (
     '"estimated_bounty_min_usd": 0, "estimated_bounty_max_usd": 0, '
     '"verdict_summary": "...", "impact_strengthening_steps": ["step 1", "step 2", "step 3"]}'
 )
+
+# Register trusted built-in static system prompts for disk ASPX prefix cache persistence
+register_internal_prompt(ASK_SYSTEM_PROMPT)
+register_internal_prompt(REACT_PLANNER_SYSTEM_PROMPT)
+register_internal_prompt(_build_react_planner_prompt(allow_private_docs=False))
+register_internal_prompt(TRIAGE_SYSTEM_PROMPT)
+
+
+async def _run_blocking(
+    read_executor: Optional[concurrent.futures.Executor],
+    fn: Callable[..., _T],
+    *args: Any,
+    **kwargs: Any,
+) -> _T:
+    """Offload synchronous DB/search/receipt operations off the asyncio event loop."""
+    if read_executor is not None:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(read_executor, functools.partial(fn, *args, **kwargs))
+    return await asyncio.to_thread(fn, *args, **kwargs)
+
+
+def _sanitize_md_block(text: str) -> str:
+    """Neutralize external Markdown image exfiltration, dangerous URI schemes, and raw HTML outside code fences."""
+    cleaned = _strip_invisible_unicode(text or "")
+    parts = _FENCED_CODE_SPLIT_RE.split(cleaned)
+    out: List[str] = []
+    for idx, seg in enumerate(parts):
+        if idx % 2 == 1:
+            # Inside fenced code block: preserve verbatim (still neutralize closing fence breakout safely)
+            out.append(seg)
+            continue
+        s = _MD_EXT_IMG_RE.sub(lambda m: f"\\[image: {m.group(1)}\\]\\({m.group(2)}\\)", seg)
+        s = _MD_DANGEROUS_LINK_RE.sub(lambda m: f"\\[{m.group(1)}\\]\\(blocked-uri\\)", s)
+        s = _RAW_HTML_TAG_RE.sub(lambda m: f"&lt;{m.group(1).replace('>', '&gt;')}", s)
+        out.append(s)
+    return "".join(out)
+
+
+def _sanitize_memory_text(text: str) -> str:
+    """Sanitize episodic memory content before persistence and recall to block second-order prompt injection."""
+    safe = _strip_invisible_unicode(text or "")
+    safe = neutralize_chatml_tokens(safe)
+    safe = _FENCE_TAG_RE.sub(lambda m: f"[{m.group(1)}untrusted_tag]", safe)
+    for rx in _INJECTION_PATTERNS:
+        safe = rx.sub("[redacted-directive]", safe)
+    safe = _sanitize_md_block(safe)
+    return safe.strip()
+
+
+def _round_up_cvss(val: float) -> float:
+    return math.ceil(round(val * 100000.0) / 10000.0) / 10.0
+
+
+def _compute_cvss_base_score(vector: Optional[str]) -> Optional[float]:
+    """Compute exact CVSS v3.0/v3.1 base score offline from a vector string."""
+    vec = (vector or "").strip()
+    if not vec:
+        return None
+    fn = getattr(cve_mod, "compute_cvss_base_score", None)
+    if callable(fn):
+        try:
+            res = fn(vec)
+            if res is not None:
+                return round(float(res), 1)
+        except Exception:
+            pass
+
+    if not vec.upper().startswith(("CVSS:3.1/", "CVSS:3.0/")):
+        return None
+    metrics: Dict[str, str] = {}
+    for part in vec.split("/")[1:]:
+        if ":" not in part:
+            continue
+        k, v = part.split(":", 1)
+        metrics[k.strip().upper()] = v.strip().upper()
+    req = ("AV", "AC", "PR", "UI", "S", "C", "I", "A")
+    if any(k not in metrics for k in req):
+        return None
+
+    av_map = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.20}
+    ac_map = {"L": 0.77, "H": 0.44}
+    ui_map = {"N": 0.85, "R": 0.62}
+    cia_map = {"H": 0.56, "L": 0.22, "N": 0.0}
+    s_changed = metrics["S"] == "C"
+    if metrics["S"] not in ("U", "C"):
+        return None
+    pr_map = {"N": 0.85, "L": 0.68 if s_changed else 0.62, "H": 0.50 if s_changed else 0.27}
+    try:
+        av = av_map[metrics["AV"]]
+        ac = ac_map[metrics["AC"]]
+        pr = pr_map[metrics["PR"]]
+        ui = ui_map[metrics["UI"]]
+        c = cia_map[metrics["C"]]
+        i = cia_map[metrics["I"]]
+        a = cia_map[metrics["A"]]
+    except KeyError:
+        return None
+
+    iss = 1.0 - ((1.0 - c) * (1.0 - i) * (1.0 - a))
+    if iss <= 0.0:
+        return 0.0
+    if not s_changed:
+        impact = 6.42 * iss
+    else:
+        impact = 7.52 * (iss - 0.029) - 3.25 * ((iss - 0.02) ** 15)
+    if impact <= 0.0:
+        return 0.0
+    exploitability = 8.22 * av * ac * pr * ui
+    if not s_changed:
+        base = min(impact + exploitability, 10.0)
+    else:
+        base = min(1.08 * (impact + exploitability), 10.0)
+    return round(_round_up_cvss(base), 1)
+
+
+def _severity_from_cvss(score: Optional[float]) -> Optional[str]:
+    if score is None:
+        return None
+    s = float(score)
+    if s <= 0.0:
+        return "none"
+    if s < 4.0:
+        return "low"
+    if s < 7.0:
+        return "medium"
+    if s < 9.0:
+        return "high"
+    return "critical"
 
 
 def _now_iso() -> str:
@@ -397,6 +550,7 @@ def recall_agent_memory(
     out: List[Dict[str, Any]] = []
     for r in rows:
         d = dict(r)
+        d["content"] = _sanitize_memory_text(str(d.get("content") or ""))
         try:
             d["source_report_ids"] = json.loads(d.get("source_report_ids") or "[]")
         except Exception:
@@ -415,16 +569,17 @@ def record_agent_memory(
     source_report_ids: Optional[Sequence[int]] = None,
     session_id: Optional[str] = None,
 ) -> Optional[int]:
-    """Persist an episodic memory note into `agent_memory` when DB/state DB is writable."""
+    """Persist a sanitized episodic memory note into `agent_memory` when DB/state DB is writable."""
     if not _can_write_state(db):
         return None
-    clean_content = _strip_invisible_unicode(content or "").strip()[:1200]
+    clean_content = _sanitize_memory_text(content or "")[:1200]
     if not clean_content:
         return None
     eff_scope = (scope or "global").strip().lower()
     if eff_scope not in ("global", "program", "class", "session", "engagement"):
         eff_scope = "global"
     eff_kind = (kind or "observation").strip().lower()[:64]
+    clean_scope_key = _sanitize_memory_text(scope_key or "")[:128] or None
     rep_json = json.dumps([int(x) for x in (source_report_ids or [])[:20]])
     try:
         with _state_write_tx(db) as conn:
@@ -435,7 +590,7 @@ def record_agent_memory(
                 """,
                 (
                     eff_scope,
-                    (scope_key or "").strip()[:128] or None,
+                    clean_scope_key,
                     eff_kind,
                     clean_content,
                     rep_json,
@@ -452,7 +607,10 @@ def _format_memory_block(memories: Sequence[Dict[str, Any]], *, nonce: str) -> s
     if not memories:
         return ""
     lines = [
-        f"- [{m.get('scope')}:{m.get('scope_key') or 'global'} | {m.get('kind')}] {str(m.get('content') or '')[:280]}"
+        f"- [{_sanitize_memory_text(str(m.get('scope') or 'global'))[:24]}:"
+        f"{_sanitize_memory_text(str(m.get('scope_key') or 'global'))[:64]} | "
+        f"{_sanitize_memory_text(str(m.get('kind') or 'note'))[:32]}] "
+        f"{_sanitize_memory_text(str(m.get('content') or ''))[:280]}"
         for m in memories[:6]
     ]
     return fence_untrusted("\n".join(lines), source="agent_memory", nonce=nonce)
@@ -476,6 +634,7 @@ async def run_ask_stream(
     max_tokens: int = 512,
     temperature: float = 0.15,
     cancel_event: Optional[threading.Event] = None,
+    read_executor: Optional[concurrent.futures.Executor] = None,
 ) -> AsyncIterator[Dict[str, Any]]:
     t0 = time.perf_counter()
     req_nonce = _new_request_nonce()
@@ -487,13 +646,22 @@ async def run_ask_stream(
         "topic": topic,
         "limit": limit,
     }
-    res = rt.search_engine.hybrid_search(
-        question, scope=scope, mode=mode, program=program, topic=topic, limit=limit
+    res = await _run_blocking(
+        read_executor,
+        rt.search_engine.hybrid_search,
+        question,
+        scope=scope,
+        mode=mode,
+        program=program,
+        topic=topic,
+        limit=limit,
     )
     hits = res.get("results", [])
     ev_report_ids, ev_cve_ids = collect_evidence_ids(hits=hits)
     dur_ms = int((time.perf_counter() - t0) * 1000)
-    receipt = record_receipt(
+    receipt = await _run_blocking(
+        read_executor,
+        record_receipt,
         rt.db,
         caller="ask",
         tool_name="boresight_semantic_search",
@@ -684,6 +852,7 @@ async def run_agent_stream(
     max_tokens: int = 640,
     temperature: float = 0.15,
     cancel_event: Optional[threading.Event] = None,
+    read_executor: Optional[concurrent.futures.Executor] = None,
 ) -> AsyncIterator[Dict[str, Any]]:
     """Multi-step ReAct agent: fast JSON planner, Radix ASPX prefix reuse, private-doc gate & HMAC receipts."""
     req_nonce = _new_request_nonce()
@@ -691,7 +860,9 @@ async def run_agent_stream(
     lora_id = llm.settings.lora_path.name if llm.settings.lora_path else None
     planner_sys = _build_react_planner_prompt(allow_private_docs=allow_private_docs)
 
-    sid, turn_idx = _ensure_session(
+    sid, turn_idx = await _run_blocking(
+        read_executor,
+        _ensure_session,
         rt.db,
         session_id=session_id,
         title=prompt.strip()[:120] or "Analyst Session",
@@ -715,7 +886,9 @@ async def run_agent_stream(
     # Load short prior conversation history if resuming a session (fenced as untrusted prior history!)
     prior_turns: List[Dict[str, str]] = []
     if turn_idx > 0:
-        rows = _state_fetchall(
+        rows = await _run_blocking(
+            read_executor,
+            _state_fetchall,
             rt.db,
             "SELECT role, content FROM agent_messages WHERE session_id = ? AND role IN ('user', 'assistant') "
             "ORDER BY turn_index DESC LIMIT 4",
@@ -731,10 +904,25 @@ async def run_agent_stream(
             prior_turns.append({"role": p_role, "content": p_content})
 
     # Recall scoped episodic analyst memory (strictly fenced)
-    recalled_mem = recall_agent_memory(rt.db, program=program, engagement=engagement, limit=5)
+    recalled_mem = await _run_blocking(
+        read_executor,
+        recall_agent_memory,
+        rt.db,
+        program=program,
+        engagement=engagement,
+        limit=5,
+    )
     mem_block = _format_memory_block(recalled_mem, nonce=req_nonce)
 
-    _append_message(rt.db, session_id=sid, turn_index=turn_idx, role="user", content=prompt)
+    await _run_blocking(
+        read_executor,
+        _append_message,
+        rt.db,
+        session_id=sid,
+        turn_index=turn_idx,
+        role="user",
+        content=prompt,
+    )
     turn_idx += 1
 
     total_in = 0
@@ -875,15 +1063,15 @@ async def run_agent_stream(
 
         obs_data: Any = None
         try:
-            tool_out = await loop.run_in_executor(
-                None,
-                lambda rname=resolved.name, ad=dict(args_dict): rt.execute(
-                    rname,
-                    ad,
-                    caller="agent",
-                    session_id=sid,
-                    record_audit=True,
-                ),
+            tool_out = await _run_blocking(
+                read_executor,
+                rt.execute,
+                resolved.name,
+                dict(args_dict),
+                caller="agent",
+                session_id=sid,
+                record_audit=True,
+                cancel_event=cancel_event,
             )
             obs_text = tool_out["text"]
             obs_data = tool_out.get("data")
@@ -891,7 +1079,9 @@ async def run_agent_stream(
             is_err = False
         except ToolError as exc:
             obs_text = f"Tool validation error: {exc}"
-            rcpt = record_receipt(
+            rcpt = await _run_blocking(
+                read_executor,
+                record_receipt,
                 rt.db,
                 caller="agent",
                 tool_name=resolved.name,
@@ -905,7 +1095,9 @@ async def run_agent_stream(
 
         if rcpt:
             receipts_emitted.append(rcpt)
-        _append_message(
+        await _run_blocking(
+            read_executor,
+            _append_message,
             rt.db,
             session_id=sid,
             turn_index=turn_idx,
@@ -990,8 +1182,14 @@ async def run_agent_stream(
             yield {"event": "token", "data": {"text": ev["text"]}}
         elif ev["type"] == "error":
             if _can_write_state(rt.db):
-                with _state_write_tx(rt.db) as conn:
-                    conn.execute("UPDATE agent_sessions SET status='error', updated_at=? WHERE id=?", (_now_iso(), sid))
+                def _mark_session_error() -> None:
+                    with _state_write_tx(rt.db) as conn:
+                        conn.execute(
+                            "UPDATE agent_sessions SET status='error', updated_at=? WHERE id=?",
+                            (_now_iso(), sid),
+                        )
+
+                await _run_blocking(read_executor, _mark_session_error)
             yield {"event": "error", "data": {"error": ev["error"], "code": ev.get("code")}}
             return
         elif ev["type"] == "done":
@@ -1008,49 +1206,48 @@ async def run_agent_stream(
         total_in += final_gen.prompt_tokens
         total_out += final_gen.completion_tokens
 
-    _append_message(
-        rt.db,
-        session_id=sid,
-        turn_index=turn_idx,
-        role="assistant",
-        content=answer_text,
-        citations=grounded_cites,
-        tokens=final_gen.completion_tokens if final_gen else 0,
-        latency_ms=final_gen.latency_ms if final_gen else 0,
-        tok_per_sec=final_gen.decode_tok_per_sec if final_gen else 0.0,
-    )
-    if _can_write_state(rt.db):
-        with _state_write_tx(rt.db) as conn:
-            conn.execute(
-                """
-                UPDATE agent_sessions
-                SET status = 'completed',
-                    total_tokens_in = total_tokens_in + ?,
-                    total_tokens_out = total_tokens_out + ?,
-                    updated_at = ?
-                WHERE id = ?
-                """,
-                (total_in, total_out, _now_iso(), sid),
-            )
-        # Persist concise episodic observation scoped by engagement/program when grounded evidence was gathered
-        if answer_text.strip() and (engagement or program):
-            mem_scope = "engagement" if engagement else "program"
-            mem_key = engagement or program
-            record_agent_memory(
-                rt.db,
-                scope=mem_scope,
-                scope_key=mem_key,
-                kind="observation",
-                content=f"Q: {prompt[:160]} | Key takeaway: {answer_text[:400]}",
-                source_report_ids=[c["id"] for c in grounded_cites if c["type"] == "report"][:10],
-                session_id=sid,
-            )
+    def _persist_agent_completion() -> Dict[str, Any]:
+        _append_message(
+            rt.db,
+            session_id=sid,
+            turn_index=turn_idx,
+            role="assistant",
+            content=answer_text,
+            citations=grounded_cites,
+            tokens=final_gen.completion_tokens if final_gen else 0,
+            latency_ms=final_gen.latency_ms if final_gen else 0,
+            tok_per_sec=final_gen.decode_tok_per_sec if final_gen else 0.0,
+        )
+        if _can_write_state(rt.db):
+            with _state_write_tx(rt.db) as conn:
+                conn.execute(
+                    """
+                    UPDATE agent_sessions
+                    SET status = 'completed',
+                        total_tokens_in = total_tokens_in + ?,
+                        total_tokens_out = total_tokens_out + ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (total_in, total_out, _now_iso(), sid),
+                )
+            # Persist sanitized episodic observation scoped by engagement/program when grounded evidence was gathered
+            if answer_text.strip() and (engagement or program):
+                mem_scope = "engagement" if engagement else "program"
+                mem_key = engagement or program
+                record_agent_memory(
+                    rt.db,
+                    scope=mem_scope,
+                    scope_key=mem_key,
+                    kind="observation",
+                    content=f"Q: {prompt[:160]} | Key takeaway: {answer_text[:400]}",
+                    source_report_ids=[c["id"] for c in grounded_cites if c["type"] == "report"][:10],
+                    session_id=sid,
+                )
+            return verify_session_chain(rt.db, sid)
+        return {"session_id": sid, "count": len(receipts_emitted), "chain_valid": True, "broken": []}
 
-    chain = (
-        verify_session_chain(rt.db, sid)
-        if _can_write_state(rt.db)
-        else {"session_id": sid, "count": len(receipts_emitted), "chain_valid": True, "broken": []}
-    )
+    chain = await _run_blocking(read_executor, _persist_agent_completion)
     yield {
         "event": "done",
         "data": {
@@ -1100,38 +1297,362 @@ def _quartiles(values: Sequence[float]) -> Dict[str, int]:
     }
 
 
-def _infer_cwe(weakness: Optional[str], class_id: str, neighbors: Sequence[Dict[str, Any]]) -> str:
+_LOW_CONF_RULE_CLASSES = frozenset(("OTHER", "INFO", "ACL", "AUTH", "CONF", "DOS", "INJ"))
+_SEV_ORDER = ("none", "low", "medium", "high", "critical")
+_SEV_RANK_MAP = {s: idx for idx, s in enumerate(_SEV_ORDER)}
+
+
+def _load_triage_corpus_priors(db: Database) -> Dict[str, Any]:
+    """Build cached global `(class_id, severity)` empirical bounty & severity priors keyed by `corpus_version()`."""
+    key = (str(getattr(db, "db_path", id(db))), str(db.corpus_version()))
+    with _TRIAGE_PRIORS_LOCK:
+        hit = _TRIAGE_PRIORS_CACHE.get(key)
+        if hit is not None:
+            _TRIAGE_PRIORS_CACHE.move_to_end(key)
+            return hit
+
+    bounties_cls_sev: Dict[Tuple[str, str], List[float]] = collections.defaultdict(list)
+    bounties_cls: Dict[str, List[float]] = collections.defaultdict(list)
+    bounties_sev: Dict[str, List[float]] = collections.defaultdict(list)
+    bounties_all: List[float] = []
+    sev_by_cls: Dict[str, Dict[str, int]] = collections.defaultdict(lambda: collections.defaultdict(int))
+
+    try:
+        rows = db.fetchall(f"SELECT {WEAK_SQL} AS w, severity, bounty FROM reports")
+    except Exception:
+        rows = []
+
+    for r in rows:
+        cid = class_of(r["w"]).id
+        sev = str(r["severity"] or "").strip().lower()
+        if sev in _SEV_RANK_MAP:
+            sev_by_cls[cid][sev] += 1
+        b = r["bounty"]
+        if b is not None and float(b) > 0:
+            bf = float(b)
+            bounties_all.append(bf)
+            bounties_cls[cid].append(bf)
+            if sev in _SEV_RANK_MAP:
+                bounties_cls_sev[(cid, sev)].append(bf)
+                bounties_sev[sev].append(bf)
+
+    priors: Dict[str, Any] = {
+        "b_cls_sev": {k: _quartiles(v) for k, v in bounties_cls_sev.items() if len(v) >= 3},
+        "b_cls": {k: _quartiles(v) for k, v in bounties_cls.items() if v},
+        "b_sev": {k: _quartiles(v) for k, v in bounties_sev.items() if v},
+        "b_all": _quartiles(bounties_all),
+        "sev_by_cls": {k: dict(v) for k, v in sev_by_cls.items()},
+    }
+    with _TRIAGE_PRIORS_LOCK:
+        _TRIAGE_PRIORS_CACHE[key] = priors
+        while len(_TRIAGE_PRIORS_CACHE) > 4:
+            _TRIAGE_PRIORS_CACHE.popitem(last=False)
+    return priors
+
+
+def _neighbor_weight(n: Dict[str, Any], rank_idx: int) -> float:
+    sem = float(n.get("semantic_score") or 0.0)
+    rrf = float(n.get("rrf_score") or 0.0)
+    if sem > 0.0:
+        base = max(0.05, sem ** 2)
+    elif rrf > 0.0:
+        base = max(0.05, rrf * 20.0)
+    else:
+        base = 0.25
+    return base / (1.0 + 0.18 * rank_idx)
+
+
+def _hydrate_triage_neighbors(db: Database, neighbors: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Enrich neighbor hits with exact SQLite `weakness`, `cwe_id`, `severity`, and `bounty`."""
+    ids = [int(n["id"]) for n in neighbors if isinstance(n.get("id"), int)]
+    meta_by_id: Dict[int, Dict[str, Any]] = {}
+    if ids:
+        placeholders = ",".join("?" for _ in ids)
+        try:
+            for r in db.fetchall(
+                f"SELECT id, {WEAK_SQL} AS w, cwe_id, severity, bounty, {PROGRAM_SQL} AS prog "
+                f"FROM reports WHERE id IN ({placeholders})",
+                tuple(ids),
+            ):
+                meta_by_id[int(r["id"])] = dict(r)
+        except Exception:
+            meta_by_id = {}
+
+    enriched: List[Dict[str, Any]] = []
+    for n in neighbors:
+        d = dict(n)
+        rid = d.get("id")
+        m = meta_by_id.get(int(rid)) if isinstance(rid, int) else None
+        if m:
+            if not d.get("weakness") and m.get("w"):
+                d["weakness"] = m["w"]
+            if not d.get("cwe_id") and m.get("cwe_id"):
+                d["cwe_id"] = m["cwe_id"]
+            if not d.get("severity") and m.get("severity"):
+                d["severity"] = m["severity"]
+            if not d.get("bounty_usd") and m.get("bounty"):
+                d["bounty_usd"] = m["bounty"]
+            if not d.get("program") and m.get("prog"):
+                d["program"] = m["prog"]
+            if not d.get("class_id"):
+                d["class_id"] = class_of(d.get("weakness") or d.get("vuln_class")).id
+        else:
+            if not d.get("class_id"):
+                d["class_id"] = class_of(d.get("weakness") or d.get("vuln_class")).id
+        enriched.append(d)
+    return enriched
+
+
+def _infer_class_ensemble(
+    *,
+    title: str,
+    description: str,
+    weakness: Optional[str],
+    neighbors: Sequence[Dict[str, Any]],
+) -> Tuple[Any, Optional[str]]:
+    """Similarity-weighted k-NN class ensemble blended with rule-based `guess_weakness()`."""
+    if weakness and weakness.strip():
+        return class_of(weakness.strip()), weakness.strip()
+
+    title_w = guess_weakness(title)
+    body_w = guess_weakness("", description[:500]) if not title_w else ""
+    eff_weak = title_w or body_w or None
+    rule_cdef = class_of(eff_weak)
+
+    # Aggregate similarity-weighted k-NN class votes across top-12 neighbors
+    knn_scores: Dict[str, float] = collections.defaultdict(float)
+    total_w = 0.0
+    for idx, n in enumerate(neighbors[:12]):
+        cid = str(n.get("class_id") or class_of(n.get("weakness") or n.get("vuln_class")).id).upper()
+        if cid not in CLASS_BY_ID or cid == "OTHER":
+            continue
+        w = _neighbor_weight(n, idx)
+        knn_scores[cid] += w
+        total_w += w
+
+    if not knn_scores or total_w <= 0.0:
+        return rule_cdef, eff_weak
+
+    top_knn_cid, top_knn_w = max(knn_scores.items(), key=lambda kv: kv[1])
+    top_knn_share = top_knn_w / total_w
+
+    # 1) Whenever rule returns OTHER, always pick top similarity-weighted k-NN class
+    if rule_cdef.id == "OTHER":
+        return CLASS_BY_ID.get(top_knn_cid, rule_cdef), eff_weak
+
+    # 2) Low-confidence rule matches (body-only match or broad generic rules):
+    #    combine normalized k-NN votes with rule prior so strong neighbor consensus corrects confusions
+    is_low_conf = (not title_w) or (rule_cdef.id in _LOW_CONF_RULE_CLASSES)
+    if is_low_conf:
+        rule_prior = 0.62 if title_w else 0.35
+        combined: Dict[str, float] = {cid: w / total_w for cid, w in knn_scores.items()}
+        combined[rule_cdef.id] = combined.get(rule_cdef.id, 0.0) + rule_prior
+        best_cid = max(combined.items(), key=lambda kv: kv[1])[0]
+        if best_cid != rule_cdef.id and top_knn_share >= 0.42:
+            return CLASS_BY_ID.get(best_cid, rule_cdef), eff_weak
+
+    return rule_cdef, eff_weak
+
+
+def _infer_cwe(
+    weakness: Optional[str],
+    class_id: str,
+    neighbors: Sequence[Dict[str, Any]],
+    *,
+    title: str = "",
+    description: str = "",
+) -> str:
+    """Infer CWE via explicit mention -> similarity-weighted k-NN vote -> taxonomy map -> fallback."""
+    explicit_m = _CWE_EXTRACT_RE.search(f"{weakness or ''} {title}")
+    if explicit_m:
+        return explicit_m.group(1).upper()
+
     cwe_fn = getattr(taxonomy_mod, "cwe_for_weakness", None)
-    if callable(cwe_fn) and weakness:
+    rule_cwe = ""
+    if callable(cwe_fn) and weakness and class_of(weakness).id == class_id:
         try:
             hit = cwe_fn(weakness)
             if hit:
-                return str(hit)
+                rule_cwe = str(hit).upper()
         except Exception:
-            pass
-    for n in neighbors:
-        c = n.get("cwe_id") or n.get("cwe")
-        if isinstance(c, str) and c.upper().startswith("CWE-"):
-            return c.upper()
+            rule_cwe = ""
+
+    # Similarity-weighted k-NN vote over top-12 neighbors (preferring neighbors matching predicted class)
+    class_votes: Dict[str, float] = collections.defaultdict(float)
+    all_votes: Dict[str, float] = collections.defaultdict(float)
+    for idx, n in enumerate(neighbors[:12]):
+        c = str(n.get("cwe_id") or n.get("cwe") or "").strip().upper()
+        if not c.startswith("CWE-"):
+            # Try mapping neighbor's weakness to CWE if cwe_id column was null
+            nw = n.get("weakness")
+            if callable(cwe_fn) and nw:
+                try:
+                    mapped = cwe_fn(str(nw))
+                    if mapped and str(mapped).upper().startswith("CWE-"):
+                        c = str(mapped).upper()
+                except Exception:
+                    c = ""
+        if not c.startswith("CWE-"):
+            continue
+        w = _neighbor_weight(n, idx)
+        all_votes[c] += w
+        ncid = str(n.get("class_id") or class_of(n.get("weakness") or n.get("vuln_class")).id).upper()
+        if ncid == class_id:
+            class_votes[c] += w
+
+    votes = class_votes if class_votes else all_votes
+    if votes:
+        tot = sum(votes.values()) or 1.0
+        scored = {k: v / tot for k, v in votes.items()}
+        if rule_cwe:
+            scored[rule_cwe] = scored.get(rule_cwe, 0.0) + 0.45
+        best_cwe = max(scored.items(), key=lambda kv: kv[1])[0]
+        return best_cwe
+
+    if rule_cwe:
+        return rule_cwe
     return _CLASS_FALLBACK_CWE.get(class_id, "")
 
 
-def _infer_severity(severity_claim: Optional[str], neighbors: Sequence[Dict[str, Any]], class_id: str) -> str:
+def _infer_severity(
+    severity_claim: Optional[str],
+    neighbors: Sequence[Dict[str, Any]],
+    class_id: str,
+    *,
+    cvss_score: Optional[float] = None,
+    prog_sev_counts: Optional[Dict[str, int]] = None,
+    global_sev_counts: Optional[Dict[str, int]] = None,
+) -> str:
+    """Prior-calibrated similarity-weighted severity estimator minimizing upward bias and MAE."""
     claim = (severity_claim or "").strip().lower()
-    if claim in ("none", "low", "medium", "high", "critical"):
+    if claim in _SEV_RANK_MAP:
         return claim
-    ranks = {"none": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
-    rev = {v: k for k, v in ranks.items()}
-    seen = sorted(
-        ranks[str(n.get("severity")).lower()]
-        for n in neighbors
-        if str(n.get("severity") or "").lower() in ranks
+    if cvss_score is not None:
+        from_cvss = _severity_from_cvss(cvss_score)
+        if from_cvss:
+            return from_cvss
+
+    # Build similarity-weighted k-NN severity distribution over top-12 neighbors (preferring same-class)
+    knn_dist: Dict[str, float] = {s: 0.0 for s in _SEV_ORDER}
+    knn_total = 0.0
+    for idx, n in enumerate(neighbors[:12]):
+        sv = str(n.get("severity") or "").strip().lower()
+        if sv not in _SEV_RANK_MAP:
+            continue
+        w = _neighbor_weight(n, idx)
+        ncid = str(n.get("class_id") or class_of(n.get("weakness") or n.get("vuln_class")).id).upper()
+        if ncid == class_id:
+            w *= 1.4
+        knn_dist[sv] += w
+        knn_total += w
+
+    # Empirical prior distribution from (program, class_id) -> global class_id
+    prior_src = (
+        prog_sev_counts
+        if (prog_sev_counts and sum(prog_sev_counts.values()) >= 5)
+        else (global_sev_counts or {})
     )
-    if seen:
-        return rev[seen[len(seen) // 2]]
-    if class_id in ("RCE", "SQLI", "SSRF"):
-        return "high"
+    prior_total = float(sum(prior_src.values()))
+
+    if knn_total <= 0.0 and prior_total <= 0.0:
+        if class_id in ("RCE", "SQLI", "SSRF"):
+            return "high"
+        return "medium"
+
+    # Combine normalized k-NN distribution (0.65) + empirical class prior (0.35)
+    # and pick weighted median rank (minimizes L1 MAE on ordinal severities!)
+    combined: Dict[str, float] = {}
+    for s in _SEV_ORDER:
+        p_knn = (knn_dist[s] / knn_total) if knn_total > 0 else 0.0
+        p_pri = (float(prior_src.get(s, 0)) / prior_total) if prior_total > 0 else 0.0
+        if knn_total > 0 and prior_total > 0:
+            combined[s] = 0.65 * p_knn + 0.35 * p_pri
+        elif knn_total > 0:
+            combined[s] = p_knn
+        else:
+            combined[s] = p_pri
+
+    # Compute cumulative distribution to select exact L1-optimal weighted median
+    cum = 0.0
+    for s in _SEV_ORDER:
+        cum += combined[s]
+        if cum >= 0.50:
+            return s
     return "medium"
+
+
+def _hierarchical_bounty_quartiles(
+    db: Database,
+    *,
+    neighbors: Sequence[Dict[str, Any]],
+    program: Optional[str],
+    class_id: str,
+    severity: str,
+    priors: Dict[str, Any],
+) -> Dict[str, int]:
+    """Hierarchical empirical bounty fallback: neighbors -> (program, class) -> (class, severity) -> global."""
+    neigh_b = [float(h["bounty_usd"]) for h in neighbors[:12] if h.get("bounty_usd") and float(h["bounty_usd"]) > 0]
+
+    # Query (program, class_id) paid bounties if program is provided
+    prog_cls_b: List[float] = []
+    if program and program.strip():
+        try:
+            pat = escape_like(program.strip())
+            rows = db.fetchall(
+                f"SELECT {WEAK_SQL} AS w, bounty FROM reports "
+                f"WHERE ({PROGRAM_SQL} LIKE ? ESCAPE '\\' OR program LIKE ? ESCAPE '\\') AND bounty > 0 LIMIT 500",
+                (pat, pat),
+            )
+            prog_cls_b = [float(r["bounty"]) for r in rows if class_of(r["w"]).id == class_id]
+        except Exception:
+            prog_cls_b = []
+
+    fallback_q: Optional[Dict[str, int]] = None
+    if len(prog_cls_b) >= 3:
+        fallback_q = _quartiles(prog_cls_b)
+    elif (class_id, severity) in priors["b_cls_sev"]:
+        fallback_q = priors["b_cls_sev"][(class_id, severity)]
+    elif class_id in priors["b_cls"]:
+        fallback_q = priors["b_cls"][class_id]
+    elif severity in priors["b_sev"]:
+        fallback_q = priors["b_sev"][severity]
+    elif priors["b_all"]["max"] > 0:
+        fallback_q = priors["b_all"]
+
+    if len(neigh_b) >= 3:
+        q = _quartiles(neigh_b)
+        if q["min"] == q["max"] and fallback_q and fallback_q["max"] > 0:
+            return {
+                "min": min(q["min"], fallback_q["p25"] or q["min"]),
+                "p25": min(q["p25"], fallback_q["p25"] or q["p25"]),
+                "median": q["median"],
+                "p75": max(q["p75"], fallback_q["p75"] or q["p75"]),
+                "max": max(q["max"], fallback_q["p75"] or q["max"]),
+            }
+        return q
+
+    if len(neigh_b) in (1, 2):
+        nq = _quartiles(neigh_b)
+        if fallback_q and fallback_q["max"] > 0:
+            lo = min(nq["min"], fallback_q["p25"] or fallback_q["min"])
+            hi = max(nq["max"], fallback_q["p75"] or fallback_q["max"])
+            med = int(round(0.5 * nq["median"] + 0.5 * fallback_q["median"]))
+            p25 = min(med, max(lo, int(round(0.5 * nq["min"] + 0.5 * (fallback_q["p25"] or lo)))))
+            p75 = max(med, min(hi, int(round(0.5 * nq["max"] + 0.5 * (fallback_q["p75"] or hi)))))
+            return {"min": lo, "p25": p25, "median": med, "p75": p75, "max": hi}
+        # Expand single-point neighbor estimate conservatively
+        med = nq["median"]
+        return {
+            "min": max(50, int(round(med * 0.5))),
+            "p25": max(50, int(round(med * 0.75))),
+            "median": med,
+            "p75": int(round(med * 1.5)),
+            "max": int(round(med * 2.0)),
+        }
+
+    if fallback_q and fallback_q["max"] > 0:
+        return dict(fallback_q)
+    return {"min": 0, "p25": 0, "median": 0, "p75": 0, "max": 0}
 
 
 def _bugcrowd_priority(sev: str) -> str:
@@ -1144,6 +1665,104 @@ def _bugcrowd_priority(sev: str) -> str:
     }.get(sev.lower(), "P3 (Moderate)")
 
 
+def _format_cvss_display(cvss_score: Optional[float], cvss_vector: Optional[str]) -> Optional[str]:
+    if cvss_score is None and not (cvss_vector and cvss_vector.strip()):
+        return None
+    parts: List[str] = []
+    if cvss_score is not None:
+        band = (_severity_from_cvss(cvss_score) or "none").upper()
+        parts.append(f"**{float(cvss_score):.1f}** ({band})")
+    if cvss_vector and cvss_vector.strip():
+        parts.append(f"`{_escape_md_cell(cvss_vector.strip(), 120)}`")
+    return " - ".join(parts)
+
+
+def build_jira_wiki_draft(
+    *,
+    title: str,
+    description: str,
+    program: Optional[str],
+    verdict: Dict[str, Any],
+    neighbors: Sequence[Dict[str, Any]],
+    owasp_fixes: Sequence[Dict[str, Any]],
+    prog_profile: Optional[Dict[str, Any]] = None,
+    cvss_vector: Optional[str] = None,
+    cvss_score: Optional[float] = None,
+) -> str:
+    """Render optional Jira Wiki Markup (`h1.`, `h2.`, `*`, `||`) for operators pasting into Jira Server/DC."""
+    eff_vec = (cvss_vector if cvss_vector is not None else verdict.get("cvss_vector")) or None
+    eff_score = cvss_score if cvss_score is not None else verdict.get("cvss_score")
+    if eff_score is None and eff_vec:
+        eff_score = _compute_cvss_base_score(eff_vec)
+
+    cwe = _escape_md_cell(verdict.get("predicted_cwe") or "CWE-TBD", 32)
+    sev_raw = str(verdict.get("predicted_severity") or "medium").lower()
+    sev = sev_raw.upper()
+    cls_name = _escape_md_cell(verdict.get("predicted_class_name") or verdict.get("predicted_class") or "Unknown", 80)
+    cls_id = _escape_md_cell(verdict.get("predicted_class") or "OTHER", 32)
+    prog_lbl = _escape_md_cell(program or (prog_profile["program"] if prog_profile else "Target Program"), 120)
+    safe_title = _escape_md_cell(title, 200)
+    summary_text = _sanitize_md_block(
+        str(verdict.get("verdict_summary") or f"Security vulnerability affecting {prog_lbl}.").strip()
+    )
+    repro_text = _sanitize_md_block(description.strip()) if (description and description.strip()) else "Add minimal PoC steps."
+    jira_prio = {"critical": "Highest (P0)", "high": "High (P1)", "medium": "Medium (P2)", "low": "Low (P3)"}.get(
+        sev_raw, "Low (P3)"
+    )
+
+    lines = [
+        f"h1. [SECURITY] {safe_title}",
+        "",
+        "||Jira Field||Value||",
+        "|*Issue Type*|Security Bug|",
+        f"|*Priority*|*{jira_prio}*|",
+        f"|*Component / Service*|{prog_lbl}|",
+        f"|*Labels*|{{{{security}}}}, {{{{{cls_id.lower()}}}}}, {{{{{cwe.lower()}}}}}|",
+        f"|*Severity*|{sev}|",
+    ]
+    if eff_score is not None or eff_vec:
+        cvss_bits = []
+        if eff_score is not None:
+            cvss_bits.append(f"*{float(eff_score):.1f}* ({(_severity_from_cvss(eff_score) or 'none').upper()})")
+        if eff_vec:
+            cvss_bits.append(f"{{{{{_escape_md_cell(eff_vec, 120)}}}}}")
+        lines.append(f"|*CVSS*|{' '.join(cvss_bits)}|")
+    lines.extend(
+        [
+            "",
+            "h2. Problem Statement",
+            summary_text,
+            "",
+            "h2. Reproduction Steps",
+            repro_text,
+            "",
+            "h2. Security Impact",
+            f"{cls_name} ({{{{{cwe}}}}}) affecting *{prog_lbl}* ({sev}).",
+            "",
+            "h2. Acceptance Criteria",
+            "* Root cause remediated server-side with strict boundary validation.",
+            "* Unit/integration regression test fails before fix and passes after fix.",
+            "* Security verification re-run confirms PoC no longer succeeds.",
+            *[f"* {_sanitize_md_block(str(s))}" for s in (verdict.get("impact_strengthening_steps") or [])[:3]],
+        ]
+    )
+    if owasp_fixes:
+        lines.extend(["", "h2. Recommended Remediation (OWASP)"])
+        for fix in owasp_fixes[:3]:
+            snip = _escape_md_cell((fix.get("snippet") or "").replace("\n", " "), 220)
+            ftitle = _escape_md_cell(fix.get("title") or fix.get("topic") or "Remediation", 120)
+            lines.append(f"* *{ftitle}*: {snip}")
+    if neighbors:
+        lines.extend(["", "h2. Reference Disclosures"])
+        for n in neighbors[:4]:
+            b_str = f", ${int(n['bounty_usd']):,}" if n.get("bounty_usd") else ""
+            lines.append(
+                f"* *#{n['id']}* {_escape_md_cell(n.get('title') or '', 140)} "
+                f"({_escape_md_cell(n.get('program') or 'unknown', 60)}, {n.get('severity') or 'n/a'}{b_str})"
+            )
+    return "\n".join(lines).strip() + "\n"
+
+
 def build_finding_draft_md(
     *,
     title: str,
@@ -1154,11 +1773,19 @@ def build_finding_draft_md(
     owasp_fixes: Sequence[Dict[str, Any]],
     prog_profile: Optional[Dict[str, Any]],
     template: str = "h1",
+    cvss_vector: Optional[str] = None,
+    cvss_score: Optional[float] = None,
 ) -> str:
-    """Build a submission-ready Markdown disclosure draft in `h1|bugcrowd|intigriti|jira|ghsa` format."""
+    """Build a sanitized submission-ready Markdown disclosure draft in `h1|bugcrowd|intigriti|jira|ghsa` format."""
     tmpl = (template or "h1").strip().lower()
     if tmpl not in VALID_TRIAGE_TEMPLATES:
         raise ValueError(f"Unsupported triage template {template!r}. Expected one of: {', '.join(VALID_TRIAGE_TEMPLATES)}.")
+
+    eff_vec = (cvss_vector if cvss_vector is not None else verdict.get("cvss_vector")) or None
+    eff_score = cvss_score if cvss_score is not None else verdict.get("cvss_score")
+    if eff_score is None and eff_vec:
+        eff_score = _compute_cvss_base_score(eff_vec)
+    cvss_md = _format_cvss_display(eff_score, eff_vec)
 
     b = verdict["estimated_bounty_usd"]
     cwe = _escape_md_cell(verdict.get("predicted_cwe") or "CWE-TBD", 32)
@@ -1168,9 +1795,11 @@ def build_finding_draft_md(
     cls_id = _escape_md_cell(verdict.get("predicted_class") or "OTHER", 32)
     prog_lbl = _escape_md_cell(program or (prog_profile["program"] if prog_profile else "Target Program"), 120)
     safe_title = _escape_md_cell(title, 200)
-    summary_text = str(verdict.get("verdict_summary") or f"Security vulnerability affecting {prog_lbl}.").strip()
+    summary_text = _sanitize_md_block(
+        str(verdict.get("verdict_summary") or f"Security vulnerability affecting {prog_lbl}.").strip()
+    )
     repro_text = (
-        description.strip()
+        _sanitize_md_block(description.strip())
         if description and description.strip()
         else (
             "1. Identify the affected endpoint or parameter.\n"
@@ -1178,7 +1807,7 @@ def build_finding_draft_md(
             "3. Observe the unauthorized response or state change."
         )
     )
-    steps_list = verdict.get("impact_strengthening_steps") or []
+    steps_list = [_sanitize_md_block(str(s)) for s in (verdict.get("impact_strengthening_steps") or [])]
 
     def _owasp_lines() -> List[str]:
         if not owasp_fixes:
@@ -1202,6 +1831,8 @@ def build_finding_draft_md(
             out_l.append(f"- **#{n['id']}** {ntitle} ({nprog}, {n.get('severity') or 'n/a'}{b_str})")
         return out_l
 
+    cvss_row = [f"| **CVSS v3.1** | {cvss_md} |"] if cvss_md else []
+
     if tmpl == "bugcrowd":
         lines = [
             f"# [Bugcrowd Submission] {safe_title}",
@@ -1212,6 +1843,7 @@ def build_finding_draft_md(
             f"| **VRT Category** | {cls_name} (`{cls_id}`) |",
             f"| **CWE** | `{cwe}` |",
             f"| **Bugcrowd Priority** | **{_bugcrowd_priority(sev_raw)}** |",
+            *cvss_row,
             f"| **Empirical Payout Signal** | ${b['min']:,} - ${b['max']:,} (median ${b['median']:,}) |",
             f"| **Pre-Flight Risk** | Duplicate {verdict['duplicate_risk']}% / Informative {verdict['informative_risk']}% |",
             "",
@@ -1246,6 +1878,7 @@ def build_finding_draft_md(
             f"| **Program** | {prog_lbl} |",
             f"| **Vulnerability Type** | {cls_name} (`{cwe}`) |",
             f"| **Severity** | **{sev}** |",
+            *cvss_row,
             f"| **Estimated Bounty Range** | ${b['min']:,} - ${b['max']:,} (median ${b['median']:,}) |",
             f"| **Duplicate / Informative Signal** | {verdict['duplicate_risk']}% / {verdict['informative_risk']}% |",
             "",
@@ -1285,6 +1918,7 @@ def build_finding_draft_md(
             f"| **Component / Service** | {prog_lbl} |",
             f"| **Labels** | `security`, `{cls_id.lower()}`, `{cwe.lower()}` |",
             f"| **Severity** | {sev} |",
+            *cvss_row,
             "",
             "## Problem Statement",
             summary_text,
@@ -1317,6 +1951,7 @@ def build_finding_draft_md(
             f"| **Affected Component** | {prog_lbl} |",
             f"| **Weakness (CWE)** | `{cwe}` ({cls_name}) |",
             f"| **Severity** | **{sev}** |",
+            *cvss_row,
             f"| **Duplicate / Quality Signal** | {verdict['duplicate_risk']}% dup / {verdict['informative_risk']}% info |",
             "",
             "### Summary",
@@ -1348,6 +1983,7 @@ def build_finding_draft_md(
         f"| **Vulnerability Class** | {cls_name} (`{cls_id}`) |",
         f"| **Weakness (CWE)** | `{cwe}` |",
         f"| **Proposed Severity** | **{sev}** |",
+        *cvss_row,
         f"| **Estimated Bounty Range** | ${b['min']:,} - ${b['max']:,} (median ${b['median']:,}) |",
         f"| **Pre-Flight Signal** | Duplicate Risk {verdict['duplicate_risk']}% / Informative Risk {verdict['informative_risk']}% |",
         "",
@@ -1383,6 +2019,23 @@ def build_finding_draft_md(
     return "\n".join(lines).strip() + "\n"
 
 
+def _resolve_predicted_class_def(raw_class: Any, fallback_cdef: Any) -> Any:
+    """Resolve an LLM or heuristic class token (ID or name) cleanly into a canonical ClassDef."""
+    s = str(raw_class or "").strip()
+    if not s:
+        return fallback_cdef
+    up = s.upper()
+    if up in CLASS_BY_ID:
+        return CLASS_BY_ID[up]
+    by_name = next((c for c in CLASS_BY_ID.values() if c.name.lower() == s.lower()), None)
+    if by_name is not None:
+        return by_name
+    matched = class_of(s)
+    if matched.id != "OTHER":
+        return matched
+    return fallback_cdef
+
+
 async def run_triage(
     rt: ToolRuntime,
     llm: Optional[AsmieRuntime],
@@ -1392,11 +2045,14 @@ async def run_triage(
     program: Optional[str] = None,
     weakness: Optional[str] = None,
     severity_claim: Optional[str] = None,
+    cvss_vector: Optional[str] = None,
+    cvss_score: Optional[float] = None,
     template: str = "h1",
     engagement: Optional[str] = None,
     cancel_event: Optional[threading.Event] = None,
+    read_executor: Optional[concurrent.futures.Executor] = None,
 ) -> Dict[str, Any]:
-    """Pre-submission triage supporting both live ASMIE LLM (`mode='llm'`) and offline deterministic heuristics (`mode='deterministic'`)."""
+    """Pre-submission triage supporting both live ASMIE LLM (`mode='llm'`) and calibrated offline heuristics."""
     t0 = time.perf_counter()
     req_nonce = _new_request_nonce()
     eff_template = (template or "h1").strip().lower()
@@ -1405,51 +2061,127 @@ async def run_triage(
             f"Unsupported triage template {template!r}. Expected one of: {', '.join(VALID_TRIAGE_TEMPLATES)}."
         )
 
+    clean_cvss_vec = (cvss_vector or "").strip()[:128] or None
+    eff_cvss_score: Optional[float] = None
+    if cvss_score is not None:
+        try:
+            sc_val = float(cvss_score)
+            if math.isfinite(sc_val):
+                eff_cvss_score = round(max(0.0, min(10.0, sc_val)), 1)
+        except (TypeError, ValueError):
+            eff_cvss_score = None
+    if eff_cvss_score is None and clean_cvss_vec:
+        eff_cvss_score = _compute_cvss_base_score(clean_cvss_vec)
+
     query_text = f"{title} {description[:500]}".strip()
 
-    # 1) Nearest disclosed neighbors (program-scoped + global)
-    prog_hits = (
-        rt.search_engine.hybrid_search(query_text, scope="reports", mode="hybrid", program=program, limit=6)["results"]
-        if program
-        else []
-    )
-    global_hits = rt.search_engine.hybrid_search(query_text, scope="reports", mode="hybrid", limit=8)["results"]
-    seen_ids = {h["id"] for h in prog_hits}
-    neighbors = prog_hits + [h for h in global_hits if h["id"] not in seen_ids]
-    neighbors = neighbors[:8]
+    def _gather_triage_evidence() -> Dict[str, Any]:
+        # 1) Nearest disclosed neighbors (program-scoped + global, top-12 for k-NN calibration)
+        prog_hits = (
+            rt.search_engine.hybrid_search(
+                query_text, scope="reports", mode="hybrid", program=program, limit=8
+            )["results"]
+            if program
+            else []
+        )
+        global_hits = rt.search_engine.hybrid_search(
+            query_text, scope="reports", mode="hybrid", limit=12
+        )["results"]
+        seen_ids = {h["id"] for h in prog_hits}
+        raw_neighbors = (prog_hits + [h for h in global_hits if h["id"] not in seen_ids])[:12]
+        hydrated = _hydrate_triage_neighbors(rt.db, raw_neighbors)
 
-    # 2) Rejected precedents (duplicate / informative / not-applicable)
-    rejected_precedents: List[Dict[str, Any]] = []
-    for st in ("duplicate", "informative", "na"):
-        try:
-            r = rt._search_reports(query=title[:120], program=program, status=st, in_writeups=True, limit=3)
-            for item in (r["reports"] + r["close"])[:2]:
-                rejected_precedents.append(item)
-        except Exception:
-            pass
+        # 2) Rejected precedents (duplicate / informative / not-applicable)
+        rej_precs: List[Dict[str, Any]] = []
+        for st in ("duplicate", "informative", "na"):
+            try:
+                r = rt._search_reports(query=title[:120], program=program, status=st, in_writeups=True, limit=3)
+                for item in (r["reports"] + r["close"])[:2]:
+                    rej_precs.append(item)
+            except Exception:
+                pass
 
-    # 3) Empirical bounty quartiles, class guess (with body fallback if available), and CWE inference
-    try:
-        guessed_w = guess_weakness(title, description[:500])  # type: ignore[call-arg]
-    except TypeError:
-        guessed_w = guess_weakness(title)
-    eff_weak = weakness or guessed_w or None
-    cdef = class_of(eff_weak)
-    bounties = [float(h["bounty_usd"]) for h in neighbors if h.get("bounty_usd")]
-    b_q = _quartiles(bounties)
+        # 3) Similarity-weighted k-NN class ensemble + CWE + priors
+        priors = _load_triage_corpus_priors(rt.db)
+        cdef_ens, eff_w = _infer_class_ensemble(
+            title=title,
+            description=description,
+            weakness=weakness,
+            neighbors=hydrated,
+        )
+
+        # Program severity counts for (program, class_id) prior calibration
+        prog_sev_counts: Dict[str, int] = collections.defaultdict(int)
+        if program and program.strip():
+            try:
+                pat = escape_like(program.strip())
+                for r in rt.db.fetchall(
+                    f"SELECT {WEAK_SQL} AS w, severity FROM reports "
+                    f"WHERE ({PROGRAM_SQL} LIKE ? ESCAPE '\\' OR program LIKE ? ESCAPE '\\') LIMIT 500",
+                    (pat, pat),
+                ):
+                    if class_of(r["w"]).id == cdef_ens.id:
+                        sv = str(r["severity"] or "").strip().lower()
+                        if sv in _SEV_RANK_MAP:
+                            prog_sev_counts[sv] += 1
+            except Exception:
+                pass
+
+        p_profile: Optional[Dict[str, Any]] = None
+        if program:
+            try:
+                p_profile = rt.execute(
+                    "boresight_get_program_history",
+                    {"program": program, "limit": 5},
+                    caller="triage",
+                    record_audit=False,
+                )["data"]
+            except ToolError:
+                p_profile = None
+
+        h_sev = _infer_severity(
+            severity_claim,
+            hydrated,
+            cdef_ens.id,
+            cvss_score=eff_cvss_score,
+            prog_sev_counts=dict(prog_sev_counts),
+            global_sev_counts=priors["sev_by_cls"].get(cdef_ens.id),
+        )
+        h_cwe = _infer_cwe(eff_w, cdef_ens.id, hydrated, title=title, description=description)
+        b_q_hier = _hierarchical_bounty_quartiles(
+            rt.db,
+            neighbors=hydrated,
+            program=program,
+            class_id=cdef_ens.id,
+            severity=h_sev,
+            priors=priors,
+        )
+        mem_rows = recall_agent_memory(
+            rt.db, program=program, engagement=engagement, vuln_class=cdef_ens.id, limit=4
+        )
+        return {
+            "neighbors": hydrated,
+            "rejected": rej_precs,
+            "cdef": cdef_ens,
+            "eff_weak": eff_w,
+            "heur_sev": h_sev,
+            "heur_cwe": h_cwe,
+            "b_q": b_q_hier,
+            "prog_profile": p_profile,
+            "recalled_mem": mem_rows,
+        }
+
+    ev_bundle = await _run_blocking(read_executor, _gather_triage_evidence)
+    neighbors: List[Dict[str, Any]] = ev_bundle["neighbors"]
+    rejected_precedents: List[Dict[str, Any]] = ev_bundle["rejected"]
+    cdef = ev_bundle["cdef"]
+    eff_weak = ev_bundle["eff_weak"]
+    heur_sev = ev_bundle["heur_sev"]
+    heur_cwe = ev_bundle["heur_cwe"]
+    b_q = ev_bundle["b_q"]
     b_min, b_med, b_max = b_q["min"], b_q["median"], b_q["max"]
-
-    prog_profile: Optional[Dict[str, Any]] = None
-    if program:
-        try:
-            prog_profile = rt.execute(
-                "boresight_get_program_history",
-                {"program": program, "limit": 5},
-                caller="triage",
-                record_audit=False,
-            )["data"]
-        except ToolError:
-            prog_profile = None
+    prog_profile = ev_bundle["prog_profile"]
+    recalled_mem = ev_bundle["recalled_mem"]
 
     # Heuristic baseline signals (used directly in deterministic mode and as fallback in LLM mode)
     top_sim = float(neighbors[0].get("semantic_score") or 0.0) if neighbors else 0.0
@@ -1467,8 +2199,6 @@ async def run_triage(
                 of_n = max(1, int(rej.get("of") or 1))
                 heur_inf = max(heur_inf, min(90, int(round(100.0 * int(rej.get("informative_or_na") or 0) / of_n))))
 
-    heur_cwe = _infer_cwe(eff_weak, cdef.id, neighbors)
-    heur_sev = _infer_severity(severity_claim, neighbors, cdef.id)
     default_steps = [
         "Include a minimal, deterministic reproduction script or raw HTTP request/response pair.",
         "Demonstrate concrete security impact against real user data or privilege boundaries.",
@@ -1478,11 +2208,6 @@ async def run_triage(
         default_steps.append(
             f"Address {prog_profile['program']}'s frequent Informative/N/A closures by proving non-theoretical exploitability."
         )
-
-    # Recall scoped episodic analyst memory (strictly fenced)
-    recalled_mem = recall_agent_memory(
-        rt.db, program=program, engagement=engagement, vuln_class=cdef.id, limit=4
-    )
 
     use_llm = llm is not None and llm.available
     parsed: Dict[str, Any] = {}
@@ -1501,7 +2226,9 @@ async def run_triage(
             f"Program: {program or 'unspecified'}\n"
             f"Claimed Weakness: {weakness or eff_weak or 'unspecified'}\n"
             f"Claimed Severity: {severity_claim or 'unspecified'}\n"
-            f"Description:\n{description[:900]}"
+            + (f"CVSS Score: {eff_cvss_score}\n" if eff_cvss_score is not None else "")
+            + (f"CVSS Vector: {clean_cvss_vec}\n" if clean_cvss_vec else "")
+            + f"Description:\n{description[:900]}"
         )
         mem_block = _format_memory_block(recalled_mem, nonce=req_nonce)
 
@@ -1533,7 +2260,7 @@ async def run_triage(
                 cancel_event=cancel_event,
             ),
         )
-        parsed = raw_parsed or {}
+        parsed = raw_parsed if isinstance(raw_parsed, dict) else {}
         triage_mode = "llm"
 
     def _clamp_pct(v: Any, dflt: int) -> int:
@@ -1545,7 +2272,7 @@ async def run_triage(
             return dflt
 
     pred_sev = str(parsed.get("predicted_severity") or heur_sev).lower().strip()
-    if pred_sev not in ("none", "low", "medium", "high", "critical"):
+    if pred_sev not in _SEV_RANK_MAP:
         pred_sev = heur_sev
 
     steps = parsed.get("impact_strengthening_steps")
@@ -1560,7 +2287,9 @@ async def run_triage(
         est_max = est_min
     est_med = b_med or ((est_min + est_max) // 2)
 
-    pred_class = str(parsed.get("predicted_class") or cdef.id).strip() or cdef.id
+    # ENG-P2-04: Always resolve pred_cdef from CLASS_BY_ID so predicted_class_name matches LLM override!
+    pred_cdef = _resolve_predicted_class_def(parsed.get("predicted_class"), cdef)
+    pred_class = pred_cdef.id
     pred_cwe = str(parsed.get("predicted_cwe") or heur_cwe).strip()
 
     verdict = {
@@ -1569,9 +2298,11 @@ async def run_triage(
         "duplicate_risk": _clamp_pct(parsed.get("duplicate_risk"), heur_dup),
         "informative_risk": _clamp_pct(parsed.get("informative_risk"), heur_inf),
         "predicted_class": pred_class,
-        "predicted_class_name": cdef.name,
+        "predicted_class_name": pred_cdef.name,
         "predicted_cwe": pred_cwe,
         "predicted_severity": pred_sev,
+        "cvss_score": eff_cvss_score,
+        "cvss_vector": clean_cvss_vec,
         "estimated_bounty_usd": {
             "min": est_min,
             "p25": b_q["p25"] or est_min,
@@ -1582,27 +2313,29 @@ async def run_triage(
         "verdict_summary": str(
             parsed.get("verdict_summary")
             or (
-                f"Deterministic triage classified finding as {cdef.name} ({pred_cwe or 'CWE-TBD'}, {pred_sev}) "
+                f"Deterministic triage classified finding as {pred_cdef.name} ({pred_cwe or 'CWE-TBD'}, {pred_sev}) "
                 f"across {len(neighbors)} local precedents (duplicate risk {heur_dup}%, informative risk {heur_inf}%)."
                 if triage_mode == "deterministic"
-                else f"Classified as {cdef.name} based on {len(neighbors)} local precedents."
+                else f"Classified as {pred_cdef.name} based on {len(neighbors)} local precedents."
             )
         ),
         "impact_strengthening_steps": steps,
     }
 
-    owasp_fixes: List[Dict[str, Any]] = []
-    try:
-        owasp_res = rt.search_engine.hybrid_search(
-            f"{verdict['predicted_class_name']} {verdict['predicted_cwe']} {title[:120]}".strip(),
-            scope="techniques",
-            source="OWASP-CheatSheets",
-            mode="hybrid",
-            limit=3,
-        )
-        owasp_fixes = owasp_res.get("results", [])
-    except Exception:
-        owasp_fixes = []
+    def _fetch_owasp() -> List[Dict[str, Any]]:
+        try:
+            owasp_res = rt.search_engine.hybrid_search(
+                f"{verdict['predicted_class_name']} {verdict['predicted_cwe']} {title[:120]}".strip(),
+                scope="techniques",
+                source="OWASP-CheatSheets",
+                mode="hybrid",
+                limit=3,
+            )
+            return owasp_res.get("results", [])
+        except Exception:
+            return []
+
+    owasp_fixes = await _run_blocking(read_executor, _fetch_owasp)
 
     finding_draft_md = build_finding_draft_md(
         title=title,
@@ -1613,41 +2346,63 @@ async def run_triage(
         owasp_fixes=owasp_fixes,
         prog_profile=prog_profile,
         template=eff_template,
+        cvss_vector=clean_cvss_vec,
+        cvss_score=eff_cvss_score,
+    )
+    jira_wiki = (
+        build_jira_wiki_draft(
+            title=title,
+            description=description,
+            program=program,
+            verdict=verdict,
+            neighbors=neighbors,
+            owasp_fixes=owasp_fixes,
+            prog_profile=prog_profile,
+            cvss_vector=clean_cvss_vec,
+            cvss_score=eff_cvss_score,
+        )
+        if eff_template == "jira"
+        else None
     )
 
     dur_ms = int((time.perf_counter() - t0) * 1000)
-    receipt = record_receipt(
-        rt.db,
-        caller="triage",
-        tool_name="boresight_triage",
-        args={
-            "title": title,
-            "program": program,
-            "weakness": weakness,
-            "severity_claim": severity_claim,
-            "template": eff_template,
-            "mode": triage_mode,
-        },
-        result=verdict,
-        duration_ms=dur_ms,
-        summary=verdict["verdict_summary"][:512],
-    )
 
-    # Persist triage verdict into episodic agent_memory when writable
-    if _can_write_state(rt.db) and (engagement or program or cdef.id != "OTHER"):
-        mem_scope = "engagement" if engagement else ("program" if program else "class")
-        mem_key = engagement or program or cdef.id
-        record_agent_memory(
+    def _record_triage_audit() -> Dict[str, Any]:
+        rcpt = record_receipt(
             rt.db,
-            scope=mem_scope,
-            scope_key=mem_key,
-            kind="triage_verdict",
-            content=(
-                f"Triage [{triage_mode}] '{title[:120]}' -> {pred_class} ({pred_cwe or 'n/a'}), "
-                f"sev={pred_sev}, dup={verdict['duplicate_risk']}%, inf={verdict['informative_risk']}%"
-            ),
-            source_report_ids=[int(n["id"]) for n in neighbors[:5] if isinstance(n.get("id"), int)],
+            caller="triage",
+            tool_name="boresight_triage",
+            args={
+                "title": title,
+                "program": program,
+                "weakness": weakness,
+                "severity_claim": severity_claim,
+                "cvss_vector": clean_cvss_vec,
+                "cvss_score": eff_cvss_score,
+                "template": eff_template,
+                "mode": triage_mode,
+            },
+            result=verdict,
+            duration_ms=dur_ms,
+            summary=verdict["verdict_summary"][:512],
         )
+        if _can_write_state(rt.db) and (engagement or program or pred_cdef.id != "OTHER"):
+            mem_scope = "engagement" if engagement else ("program" if program else "class")
+            mem_key = engagement or program or pred_cdef.id
+            record_agent_memory(
+                rt.db,
+                scope=mem_scope,
+                scope_key=mem_key,
+                kind="triage_verdict",
+                content=(
+                    f"Triage [{triage_mode}] '{title[:120]}' -> {pred_class} ({pred_cwe or 'n/a'}), "
+                    f"sev={pred_sev}, dup={verdict['duplicate_risk']}%, inf={verdict['informative_risk']}%"
+                ),
+                source_report_ids=[int(n["id"]) for n in neighbors[:5] if isinstance(n.get("id"), int)],
+            )
+        return rcpt
+
+    receipt = await _run_blocking(read_executor, _record_triage_audit)
 
     telemetry = (
         {
@@ -1671,16 +2426,19 @@ async def run_triage(
         }
     )
 
-    return {
+    out_payload: Dict[str, Any] = {
         **verdict,
         "finding_draft_md": finding_draft_md,
         "owasp_fixes": owasp_fixes,
-        "nearest_neighbors": neighbors,
+        "nearest_neighbors": neighbors[:8],
         "rejected_precedents": rejected_precedents[:6],
         "program_profile": prog_profile,
         "receipt": receipt,
         "telemetry": telemetry,
     }
+    if jira_wiki is not None:
+        out_payload["jira_wiki"] = jira_wiki
+    return out_payload
 
 
 # ---------------------------------------------------------------------------

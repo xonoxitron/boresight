@@ -1,14 +1,19 @@
 import { describe, expect, it } from "vitest";
 import {
   buildEnrichCsv,
+  buildEnrichDiffCsv,
   buildLassoMarkdown,
   buildNotesCsv,
   buildReportsCsv,
+  buildSemanticHitsCsv,
   buildTriageDraftFallback,
   csvEscapeCell,
+  markdownToJiraWiki,
+  normalizeJiraDraftToMarkdown,
   safeSlug,
   toCsv,
 } from "@/lib/export";
+import { buildEngagementMarkdown } from "@/pages/WorkspacePage";
 import type { EnrichedFinding, SemanticMapPoint, TriageResponse, TriageTemplate } from "@/lib/types";
 
 describe("RFC 4180 CSV encoder & formula-injection hardening", () => {
@@ -124,12 +129,72 @@ describe("multi-platform triage draft & lasso markdown exports", () => {
       { title: "SSRF", description: "Desc", template: "jira" },
       sampleResult,
     );
-    expect(jira).toContain("h1. [SECURITY/HIGH]");
+    expect(jira).toContain("# [SECURITY/HIGH] SSRF");
+    expect(jira).toContain("| Jira Field | Value |");
+    const jiraWiki = markdownToJiraWiki(jira);
+    expect(jiraWiki).toContain("h1. [SECURITY/HIGH] SSRF");
+    expect(jiraWiki).toContain("h2. Technical Reproduction");
+    expect(jiraWiki).toContain("* Capture IMDS token proof safely");
+    const legacyNormalized = normalizeJiraDraftToMarkdown("h1. [HIGH] Legacy\n\nh2. Summary\n* Bullet\n");
+    expect(legacyNormalized).toContain("# [HIGH] Legacy");
+    expect(legacyNormalized).toContain("## Summary");
+    expect(legacyNormalized).toContain("- Bullet");
     const ghsa = buildTriageDraftFallback(
       { title: "SSRF", description: "Desc", template: "ghsa" },
       sampleResult,
     );
     expect(ghsa).toContain("# Security Advisory:");
+  });
+
+  it("exports diff CSV, semantic-hits CSV, and preserves blank lines in engagement Markdown", () => {
+    const diffCsv = buildEnrichDiffCsv([
+      {
+        status: "ESCALATED",
+        fingerprint: "fp_abc",
+        previous_priority: "P2-MED",
+        previous_severity: "medium",
+        reason: "P2-MED -> P0 · added to CISA KEV",
+        epss_delta: 0.35,
+        finding: {
+          priority: "P0",
+          title: "=FormulaTitle",
+          target: "https://edge.example",
+          severity: "critical",
+          cve_id: "CVE-2024-3400",
+          kev: true,
+          epss: 0.91,
+          h1_precedents: [],
+          attack_techniques: [],
+          owasp_refs: [],
+          sigma_rules: [],
+        },
+      },
+    ]);
+    expect(diffCsv).toContain("Status,Priority,Previous_Priority,KEV,Title");
+    expect(diffCsv).toContain("ESCALATED,P0,P2-MED,YES,'=FormulaTitle");
+
+    const semCsv = buildSemanticHitsCsv([
+      {
+        kind: "report",
+        id: 341876,
+        report_id: 341876,
+        title: "SSRF Metadata",
+        program: "Shopify",
+        severity: "high",
+        bounty: 5000,
+        score: 0.88,
+        semantic_score: 0.88,
+      },
+    ]);
+    expect(semCsv).toContain("Kind,ID,Title,Source,Program");
+    expect(semCsv).toContain("report,341876,SSRF Metadata,,Shopify");
+
+    const engMd = buildEngagementMarkdown({
+      engagement: { slug: "acme-q2", name: "Acme Q2", program: "Acme", status: "active" },
+      artifacts: [{ id: 1, kind: "note", title: "Finding 1", content_md: "Details here" }],
+    });
+    // Blank line MUST precede `---` so Markdown parsers never turn `- **Artifacts**` into a Setext <h2>
+    expect(engMd).toContain("- **Artifacts**: 1\n\n---\n\n## [NOTE] Finding 1");
   });
 
   it("summarizes lasso multi-selections into Markdown", () => {

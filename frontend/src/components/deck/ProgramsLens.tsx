@@ -142,6 +142,7 @@ export default function ProgramsLens({
   metric,
   colorMode,
   searchQuery,
+  tableView = false,
   selection,
   onVisibleCount,
   onSelect,
@@ -153,6 +154,7 @@ export default function ProgramsLens({
   metric: ProgramMetric;
   colorMode: ProgramColorMode;
   searchQuery: string;
+  tableView?: boolean;
   selection: DeckSelection;
   onVisibleCount: (visible: number, total: number) => void;
   onSelect: (sel: DeckSelection) => void;
@@ -225,6 +227,7 @@ export default function ProgramsLens({
           className={s.treemapInner}
           onMouseLeave={() => setHovered(null)}
           role="region"
+          aria-hidden={tableView}
           aria-label="Program Attack-Surface Squarified Treemap"
         >
           {tiles.map((t) => {
@@ -245,6 +248,7 @@ export default function ProgramsLens({
               <button
                 key={t.row.handle || t.row.name}
                 type="button"
+                tabIndex={tableView ? -1 : 0}
                 className={`${s.tile} ${isSel ? s.tileSelected : ""}`}
                 style={{
                   left: t.x,
@@ -265,6 +269,14 @@ export default function ProgramsLens({
                     y: e.clientY - rect.top,
                   });
                 }}
+                onFocus={() => {
+                  setHovered({
+                    row: t.row,
+                    x: t.x + t.w * 0.5,
+                    y: t.y + t.h * 0.5,
+                  });
+                }}
+                onBlur={() => setHovered(null)}
                 onClick={() => onSelect({ kind: "program", name: t.row.name, row: t.row })}
               >
                 {showCompact && (
@@ -335,6 +347,57 @@ export default function ProgramsLens({
         </div>
       </div>
 
+      {tableView && !loading && !error && (
+        <div className={s.tableViewWrap} role="region" aria-label="Programs Matrix Accessible Table">
+          <div className={s.tableViewHead}>
+            <span>
+              <strong>{num(filtered.length)}</strong> programs shown (of {num(programs.length)})
+            </span>
+            <span>Click any program row to inspect in Live Intelligence Rail</span>
+          </div>
+          <table className={s.deckTable}>
+            <thead>
+              <tr>
+                <th>Program</th>
+                <th>Reports</th>
+                <th>Total Bounty</th>
+                <th>Valid %</th>
+                <th>Top Class</th>
+                <th>Subdomains</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filtered.map((row) => (
+                <tr
+                  key={row.handle || row.name}
+                  onClick={() => onSelect({ kind: "program", name: row.name, row })}
+                >
+                  <td>{row.name}</td>
+                  <td className="mono">{num(row.reports)}</td>
+                  <td className="mono">{money(row.total_bounty) || "$0"}</td>
+                  <td className="mono">{pct(row.valid_rate, 0)}</td>
+                  <td className="mono">{row.top_class}</td>
+                  <td className="mono">{num(row.subdomains)}</td>
+                  <td>
+                    <button
+                      type="button"
+                      className={s.deckTableBtn}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        onSelect({ kind: "program", name: row.name, row });
+                      }}
+                    >
+                      Inspect
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
       {loading && (
         <div className={s.lensCenterMsg} role="status" aria-live="polite">
           <strong>Loading Program Attack-Surface Matrix...</strong>
@@ -360,6 +423,7 @@ export default function ProgramsLens({
         </div>
       )}
 
+      {!tableView && (
       <div className={s.legendHud}>
         <span className={s.legendItem}>
           Area: <strong style={{ color: "var(--ink)" }}>{metric === "bounty" ? "Total Bounty $" : metric === "subdomains" ? "Chaos Subdomains" : "Disclosed Reports"}</strong>
@@ -369,6 +433,7 @@ export default function ProgramsLens({
         </span>
         <span>Click any program tile for breakdown + 1-click profile</span>
       </div>
+      )}
     </div>
   );
 }

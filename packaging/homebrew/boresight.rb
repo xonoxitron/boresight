@@ -3,10 +3,12 @@ class Boresight < Formula
 
   desc "100% local offensive-security intelligence engine powered by ASMIE v0.4.0"
   homepage "https://github.com/xonoxitron/boresight"
+  # Tracks the annotated v0.5.0 release tag. When publishing to xonoxitron/homebrew-tap,
+  # add `revision: "<git rev-parse v0.5.0^{commit}>"` and generate pinned `resource`
+  # stanzas (`poet boresight`) for air-gapped bottle builds (`virtualenv_install_with_resources`).
   url "https://github.com/xonoxitron/boresight.git",
-      tag:      "v0.4.0",
-      revision: "HEAD"
-  version "0.4.0"
+      tag: "v0.5.0"
+  version "0.5.0"
   license "MIT"
   head "https://github.com/xonoxitron/boresight.git", branch: "main"
 
@@ -30,43 +32,50 @@ class Boresight < Formula
 
     # 2. Build portable C99 Int8 SIMD search kernel (runtime NEON/AVX2 dispatch)
     simd_src = buildpath/"backend/boresight/native/boresight_simd.c"
+    simd_lib_name = OS.mac? ? "libboresight_simd.dylib" : "libboresight_simd.so"
     if simd_src.exist?
-      ext = OS.mac? ? "dylib" : "so"
-      flags = OS.mac? ? ["-dynamiclib", "-fPIC"] : ["-shared", "-fPIC"]
-      flags << "-march=armv8.2-a+dotprod" if OS.mac? && Hardware::CPU.arm?
-      simd_out = buildpath/"backend/boresight/native/libboresight_simd.#{ext}"
+      flags = OS.mac? ? ["-dynamiclib", "-fPIC"] : ["-shared", "-fPIC", "-pthread"]
+      flags << "-march=armv8.2-a+dotprod" if Hardware::CPU.arm?
+      simd_out = buildpath/"backend/boresight/native/#{simd_lib_name}"
       system ENV.cc, "-O3", "-std=c99", "-fno-math-errno", *flags,
              "-o", simd_out, simd_src, "-lm"
       lib.install simd_out
     end
 
-    # 3. Install canonical SQLite schema & ASMIE Python bindings into pkgshare
+    # 3. Install canonical SQLite schema, ASMIE Python bindings & prebuilt offline SPA into pkgshare
     (pkgshare/"db").install "db/schema.sql"
     if (buildpath/"asmie/bindings/python/asmie.py").exist?
       (pkgshare/"asmie/bindings/python").install "asmie/bindings/python/asmie.py"
     end
     if (buildpath/"frontend/dist/index.html").exist?
-      (pkgshare/"frontend").install "frontend/dist"
+      (pkgshare/"frontend/dist").install Dir["frontend/dist/*"]
     end
 
     # 4. Install Boresight Python package into an isolated Homebrew virtualenv
     venv = virtualenv_create(libexec, "python3.12")
     venv.pip_install buildpath
 
-    # 5. Emit offline-by-default CLI wrapper pointing at Homebrew native libraries
+    # 5. Emit offline-by-default CLI wrapper storing mutable data/models in XDG data dir
+    #    (never inside the version-ephemeral Homebrew Cellar).
     asmie_lib_name = OS.mac? ? "libasmie.dylib" : "libasmie.so"
     (bin/"boresight").write_env_script(
       libexec/"bin/boresight",
       BORESIGHT_OFFLINE:      "${BORESIGHT_OFFLINE:-1}",
       BORESIGHT_ROOT:         pkgshare.to_s,
+      BORESIGHT_DATA_DIR:     "${BORESIGHT_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/boresight}",
+      BORESIGHT_MODELS_DIR:   "${BORESIGHT_MODELS_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/boresight/models}",
+      BORESIGHT_DB:           "${BORESIGHT_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/boresight/boresight.db}",
       BORESIGHT_ASMIE_LIB:    (lib/asmie_lib_name).to_s,
       BORESIGHT_ASMIE_PY_DIR: (pkgshare/"asmie/bindings/python").to_s,
+      BORESIGHT_SIMD_LIB:     (lib/simd_lib_name).to_s,
     )
   end
 
   def caveats
     <<~EOS
       Boresight runs 100% offline by default (BORESIGHT_OFFLINE=1).
+      Mutable corpora, models, and state default to:
+        ${XDG_DATA_HOME:-$HOME/.local/share}/boresight
       Bootstrap local models and verify the installation:
         boresight init --embedder-only
         boresight doctor --fast --embedder-only
@@ -76,7 +85,7 @@ class Boresight < Formula
   end
 
   test do
-    assert_match "0.4.0", shell_output("#{bin}/boresight --version")
+    assert_match "0.5.0", shell_output("#{bin}/boresight --version")
     output = shell_output("BORESIGHT_OFFLINE=1 #{bin}/boresight models list --json")
     assert_match "all-MiniLM-L6-v2", output
   end

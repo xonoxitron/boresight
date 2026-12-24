@@ -128,25 +128,40 @@ CHAT_TEMPLATES: Dict[str, ChatTemplateSpec] = {
 }
 
 _INVISIBLE_UNICODE_RE = re.compile(
-    r"[\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]"
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f"
+    r"\u00ad\u061c\u115f\u1160\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f"
+    r"\u3164\ufe00-\ufe0f\ufeff\uffa0"
+    r"\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
 )
 
 _ALL_CONTROL_TOKEN_RE = re.compile(
-    r"<\s*\|([^|>\n]{1,48})\|\s*>|<\s*(start_of_turn|end_of_turn|bos|eos)\s*>",
+    r"<\s*\|([^|>\n]{1,48})\|\s*>"
+    r"|<\s*(/?)\s*(start_of_turn|end_of_turn|bos|eos|think|tool_call|tool_response|s)\s*>"
+    r"|\[\s*(/?)\s*(INST)\s*\]",
     re.IGNORECASE,
 )
 
 
 def neutralize_template_tokens(text: str) -> str:
-    """Strip invisible zero-width/bidi Unicode and neutralize ChatML/Llama-3/Gemma-3/Phi-4 control tokens."""
-    cleaned = _INVISIBLE_UNICODE_RE.sub("", text or "")
+    """Iteratively strip invisible Unicode/control chars and neutralize ChatML/Qwen3/Llama3/Gemma3/Phi4 control tokens."""
+    cleaned = text or ""
 
     def _repl(m: re.Match[str]) -> str:
         if m.group(1) is not None:
-            return f"< |{m.group(1)}| >"
-        return f"< {m.group(2)} >"
+            return f"[|{m.group(1)}|]"
+        if m.group(3) is not None:
+            slash = m.group(2) or ""
+            return f"[{slash}{m.group(3)}]"
+        slash = m.group(4) or ""
+        return f"({slash}{m.group(5)})"
 
-    return _ALL_CONTROL_TOKEN_RE.sub(_repl, cleaned)
+    for _ in range(8):
+        nxt = _INVISIBLE_UNICODE_RE.sub("", cleaned)
+        nxt = _ALL_CONTROL_TOKEN_RE.sub(_repl, nxt)
+        if nxt == cleaned:
+            break
+        cleaned = nxt
+    return cleaned
 
 
 def infer_chat_template(model_id_or_path: str) -> str:
@@ -612,8 +627,13 @@ def verify_models(
     *,
     profile: str = "full",
     fast: bool = False,
+    allow_unpinned: bool = False,
 ) -> Dict[str, Any]:
-    """Verify presence and SHA-256 checksums of all artifacts in a profile (100% offline)."""
+    """Verify presence and SHA-256 checksums of all artifacts in a profile (100% offline).
+
+    Unpinned artifacts (`sha256 == ""`) are explicitly marked `unpinned: True` and NEVER
+    reported as cryptographically verified `ok: True` unless `allow_unpinned=True`.
+    """
     cfg = settings or get_settings()
     arts = artifacts_for_profile(profile)
     results: List[Dict[str, Any]] = []
@@ -624,18 +644,31 @@ def verify_models(
         sz = p.stat().st_size if exists else 0
         sha_actual: Optional[str] = None
         sha_match: Optional[bool] = None
+        is_unpinned = not bool(art.sha256)
+        reason: Optional[str] = None
         if exists:
-            if not art.sha256:
+            if is_unpinned:
                 sha_actual = None if fast else sha256_file(p)
-                ok = sz > 0 and (art.expected_bytes <= 0 or sz <= art.expected_bytes)
+                sha_match = None
+                size_ok = sz > 0 and (art.expected_bytes <= 0 or sz <= art.expected_bytes)
+                ok = bool(allow_unpinned and size_ok)
+                if not allow_unpinned:
+                    reason = "unpinned_sha256"
+                elif not size_ok:
+                    reason = "size_out_of_bounds"
             elif fast and art.expected_bytes > 100_000_000:
                 ok = sz == art.expected_bytes
+                if not ok:
+                    reason = "size_mismatch"
             else:
                 sha_actual = sha256_file(p)
                 sha_match = hmac.compare_digest(sha_actual, art.sha256)
                 ok = sha_match
+                if not ok:
+                    reason = "sha256_mismatch"
         else:
             ok = False
+            reason = "missing"
         if not ok:
             all_ok = False
         results.append(
@@ -649,12 +682,15 @@ def verify_models(
                 "expected_sha256": art.sha256,
                 "actual_sha256": sha_actual,
                 "sha256_match": sha_match,
+                "unpinned": is_unpinned,
+                "reason": reason,
                 "ok": ok,
             }
         )
     return {
         "profile": profile,
         "fast": bool(fast),
+        "allow_unpinned": bool(allow_unpinned),
         "passed": all_ok,
         "models_dir": str(cfg.models_dir),
         "artifacts": results,
@@ -875,11 +911,65 @@ def pull_models(
     }
 
 
+_SHA256SUMS_MAX_BYTES = 1024 * 1024  # 1 MiB cap for SHA256SUMS manifest fetches
+_SHA256SUMS_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
+
+
+def resolve_sha256_from_sums(sums_text: str, filename: str) -> Optional[str]:
+    """Parse a standard `SHA256SUMS` document and return the lowercase 64-hex digest matching `filename`."""
+    target_name = Path((filename or "").strip()).name
+    if not target_name:
+        return None
+    for line in (sums_text or "").splitlines():
+        ln = line.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        m = _SHA256SUMS_LINE_RE.match(ln)
+        if not m:
+            continue
+        digest = m.group(1).lower()
+        cand_raw = m.group(2).strip().lstrip("./")
+        cand_name = Path(cand_raw).name
+        if cand_raw == target_name or cand_name == target_name:
+            return digest if _HEX64_RE.match(digest) else None
+    return None
+
+
+def fetch_sha256_from_sums_url(
+    sha256sums_url: str,
+    filename: str,
+    *,
+    allowed_hosts: Optional[Sequence[str]] = None,
+    allow_insecure_localhost: bool = False,
+) -> str:
+    """Fetch a verified-host `SHA256SUMS` file and resolve the 64-hex SHA-256 digest for `filename`."""
+    req = urllib.request.Request(sha256sums_url, headers={"User-Agent": USER_AGENT})
+    with _open_verified_url(
+        req,
+        allowed_hosts=allowed_hosts,
+        allow_insecure_localhost=allow_insecure_localhost,
+        timeout=30,
+    ) as resp:
+        raw = resp.read(_SHA256SUMS_MAX_BYTES + 1)
+        if len(raw) > _SHA256SUMS_MAX_BYTES:
+            raise ValueError(
+                f"SHA256SUMS response from {sha256sums_url!r} exceeds {_SHA256SUMS_MAX_BYTES:,} byte cap."
+            )
+    text = raw.decode("utf-8", errors="replace")
+    digest = resolve_sha256_from_sums(text, filename)
+    if not digest or not _HEX64_RE.match(digest):
+        raise ValueError(
+            f"SHA256SUMS at {sha256sums_url!r} does not contain a valid 64-character hex digest for {filename!r}."
+        )
+    return digest
+
+
 def pull_portable_pack(
     url: str,
     dest_dir: Optional[Path | str] = None,
     *,
-    expected_sha256: str,
+    expected_sha256: str = "",
+    sha256sums_url: Optional[str] = None,
     expected_bytes: int = 0,
     filename: Optional[str] = None,
     allowed_hosts: Optional[Sequence[str]] = None,
@@ -889,14 +979,12 @@ def pull_portable_pack(
     progress_cb: Optional[Callable[[str, int, int], None]] = None,
     settings: Optional[BoresightSettings] = None,
 ) -> Dict[str, Any]:
-    """Download a Portable Knowledge Pack archive with HTTPS allowlist, Range resume, atomic .part, & strict SHA-256."""
-    cfg = settings or get_settings()
-    clean_sha = (expected_sha256 or "").strip().lower()
-    if not _HEX64_RE.match(clean_sha):
-        raise ValueError(
-            "pull_portable_pack requires a valid 64-character lowercase hex expected_sha256 digest."
-        )
+    """Download a Portable Knowledge Pack archive with HTTPS allowlist, Range resume, atomic .part, & strict SHA-256.
 
+    Accepts either an explicit 64-hex `expected_sha256` or an HTTPS `sha256sums_url` (e.g. official
+    release `SHA256SUMS`), failing closed if neither yields a valid 64-hex digest.
+    """
+    cfg = settings or get_settings()
     parsed = _validate_download_url(
         url,
         allowed_hosts=allowed_hosts,
@@ -907,6 +995,32 @@ def pull_portable_pack(
     if not safe_name or safe_name in (".", "..") or "/" in raw_name or "\\" in raw_name or "\x00" in raw_name:
         raise ValueError(f"Invalid portable pack filename: {raw_name!r}")
 
+    clean_sha = (expected_sha256 or "").strip().lower()
+    clean_sums_url = (sha256sums_url or "").strip() or None
+    if clean_sha:
+        if not _HEX64_RE.match(clean_sha):
+            raise ValueError(
+                "pull_portable_pack requires a valid 64-character lowercase hex expected_sha256 digest."
+            )
+    elif clean_sums_url:
+        _validate_download_url(
+            clean_sums_url,
+            allowed_hosts=allowed_hosts,
+            allow_insecure_localhost=allow_insecure_localhost,
+        )
+        if not dry_run:
+            clean_sha = fetch_sha256_from_sums_url(
+                clean_sums_url,
+                safe_name,
+                allowed_hosts=allowed_hosts,
+                allow_insecure_localhost=allow_insecure_localhost,
+            )
+    else:
+        raise ValueError(
+            "pull_portable_pack requires a valid 64-character lowercase hex expected_sha256 digest "
+            "(or a verified sha256sums_url)."
+        )
+
     out_dir = Path(dest_dir).expanduser().resolve() if dest_dir is not None else (
         (cfg.portable_dir or (cfg.data_dir / "portable")).resolve()
     )
@@ -916,7 +1030,7 @@ def pull_portable_pack(
     except ValueError as exc:
         raise ValueError(f"Destination path escapes target directory: {dest_path}") from exc
 
-    if dest_path.is_file() and not force:
+    if clean_sha and dest_path.is_file() and not force:
         actual = sha256_file(dest_path)
         if hmac.compare_digest(actual, clean_sha):
             return {
@@ -926,6 +1040,7 @@ def pull_portable_pack(
                 "path": str(dest_path),
                 "bytes": dest_path.stat().st_size,
                 "sha256": actual,
+                "sha256sums_url": clean_sums_url,
                 "status": "present_verified",
             }
 
@@ -937,8 +1052,14 @@ def pull_portable_pack(
             "path": str(dest_path),
             "bytes": int(expected_bytes),
             "sha256": clean_sha,
+            "sha256sums_url": clean_sums_url,
             "status": "would_download",
         }
+
+    if not _HEX64_RE.match(clean_sha):
+        raise ValueError(
+            "pull_portable_pack failed closed: neither expected_sha256 nor sha256sums_url yielded a 64-hex digest."
+        )
 
     sz, sha = _download_with_resume(
         url,
@@ -958,5 +1079,6 @@ def pull_portable_pack(
         "path": str(dest_path),
         "bytes": sz,
         "sha256": sha,
+        "sha256sums_url": clean_sums_url,
         "status": "downloaded_verified",
     }

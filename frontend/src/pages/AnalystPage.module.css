@@ -356,6 +356,25 @@
   border-left-color: var(--local);
 }
 
+.toolRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.toolDetails {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.toolReceipt {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+}
+
 .toolSummary {
   cursor: pointer;
   display: flex;

@@ -190,6 +190,13 @@ _EXPANDED_WEAKNESS_TO_CWE: dict[str, str] = {
     "Plaintext Storage of a Password": "CWE-256",
     "Unprotected Transport of Credentials": "CWE-523",
     "Assumed-Immutable Data": "CWE-371",
+    "LLM01: Prompt Injection": "CWE-77",
+    "LLM05: Supply Chain Vulnerabilities": "CWE-1395",
+    "Eval Injection": "CWE-95",
+    "External Control of Critical State Data": "CWE-642",
+    "Data Amplification": "CWE-400",
+    "File Manipulation": "CWE-73",
+    "Embedded Malicious Code": "CWE-506",
 }
 
 WEAKNESS_TO_CWE: dict[str, str] = {
@@ -225,6 +232,515 @@ def cwe_for_weakness(weakness: str | None) -> str | None:
             return c
     w = weakness.strip()
     return WEAKNESS_TO_CWE.get(w) or _WEAKNESS_TO_CWE_LOWER.get(w.lower())
+
+
+# Deterministic CWE -> Boresight 17-class map (complementing `core.taxonomy.class_for_cwe`)
+_BUILTIN_CWE_TO_CLASS: dict[str, str] = {}
+for _w_name, _cwe_code in WEAKNESS_TO_CWE.items():
+    _cdef = _core_taxonomy.class_of(_w_name)
+    if _cdef.id != "OTHER" and _cwe_code not in _BUILTIN_CWE_TO_CLASS:
+        _BUILTIN_CWE_TO_CLASS[_cwe_code] = _cdef.id
+
+_BUILTIN_CWE_TO_CLASS.update(
+    {
+        "CWE-20": "INJ",
+        "CWE-22": "TRAV",
+        "CWE-23": "TRAV",
+        "CWE-24": "TRAV",
+        "CWE-25": "TRAV",
+        "CWE-26": "TRAV",
+        "CWE-27": "TRAV",
+        "CWE-28": "TRAV",
+        "CWE-29": "TRAV",
+        "CWE-30": "TRAV",
+        "CWE-31": "TRAV",
+        "CWE-32": "TRAV",
+        "CWE-33": "TRAV",
+        "CWE-34": "TRAV",
+        "CWE-35": "TRAV",
+        "CWE-36": "TRAV",
+        "CWE-37": "TRAV",
+        "CWE-38": "TRAV",
+        "CWE-39": "TRAV",
+        "CWE-40": "TRAV",
+        "CWE-41": "TRAV",
+        "CWE-59": "TRAV",
+        "CWE-61": "TRAV",
+        "CWE-73": "TRAV",
+        "CWE-74": "INJ",
+        "CWE-75": "INJ",
+        "CWE-76": "INJ",
+        "CWE-77": "RCE",
+        "CWE-78": "RCE",
+        "CWE-79": "XSS",
+        "CWE-80": "XSS",
+        "CWE-81": "XSS",
+        "CWE-83": "XSS",
+        "CWE-84": "XSS",
+        "CWE-85": "XSS",
+        "CWE-86": "XSS",
+        "CWE-87": "XSS",
+        "CWE-88": "INJ",
+        "CWE-89": "SQLI",
+        "CWE-90": "INJ",
+        "CWE-91": "INJ",
+        "CWE-93": "INJ",
+        "CWE-94": "RCE",
+        "CWE-95": "RCE",
+        "CWE-96": "RCE",
+        "CWE-97": "RCE",
+        "CWE-98": "RCE",
+        "CWE-99": "INJ",
+        "CWE-113": "INJ",
+        "CWE-116": "INJ",
+        "CWE-117": "INJ",
+        "CWE-119": "MEM",
+        "CWE-120": "MEM",
+        "CWE-121": "MEM",
+        "CWE-122": "MEM",
+        "CWE-123": "MEM",
+        "CWE-124": "MEM",
+        "CWE-125": "MEM",
+        "CWE-126": "MEM",
+        "CWE-127": "MEM",
+        "CWE-128": "MEM",
+        "CWE-129": "MEM",
+        "CWE-131": "MEM",
+        "CWE-134": "MEM",
+        "CWE-170": "MEM",
+        "CWE-189": "MEM",
+        "CWE-190": "MEM",
+        "CWE-191": "MEM",
+        "CWE-193": "MEM",
+        "CWE-194": "MEM",
+        "CWE-195": "MEM",
+        "CWE-196": "MEM",
+        "CWE-197": "MEM",
+        "CWE-415": "MEM",
+        "CWE-416": "MEM",
+        "CWE-476": "MEM",
+        "CWE-562": "MEM",
+        "CWE-680": "MEM",
+        "CWE-787": "MEM",
+        "CWE-788": "MEM",
+        "CWE-805": "MEM",
+        "CWE-822": "MEM",
+        "CWE-823": "MEM",
+        "CWE-824": "MEM",
+        "CWE-825": "MEM",
+        "CWE-843": "MEM",
+        "CWE-908": "MEM",
+        "CWE-200": "INFO",
+        "CWE-201": "INFO",
+        "CWE-203": "INFO",
+        "CWE-204": "INFO",
+        "CWE-208": "INFO",
+        "CWE-209": "INFO",
+        "CWE-212": "INFO",
+        "CWE-213": "INFO",
+        "CWE-214": "INFO",
+        "CWE-215": "INFO",
+        "CWE-359": "INFO",
+        "CWE-497": "INFO",
+        "CWE-525": "INFO",
+        "CWE-532": "INFO",
+        "CWE-538": "INFO",
+        "CWE-540": "INFO",
+        "CWE-548": "INFO",
+        "CWE-598": "INFO",
+        "CWE-250": "ACL",
+        "CWE-256": "AUTH",
+        "CWE-257": "AUTH",
+        "CWE-259": "AUTH",
+        "CWE-260": "AUTH",
+        "CWE-266": "ACL",
+        "CWE-267": "ACL",
+        "CWE-268": "ACL",
+        "CWE-269": "ACL",
+        "CWE-270": "ACL",
+        "CWE-271": "ACL",
+        "CWE-272": "ACL",
+        "CWE-273": "ACL",
+        "CWE-274": "ACL",
+        "CWE-276": "ACL",
+        "CWE-277": "ACL",
+        "CWE-278": "ACL",
+        "CWE-279": "ACL",
+        "CWE-280": "ACL",
+        "CWE-281": "ACL",
+        "CWE-282": "ACL",
+        "CWE-283": "ACL",
+        "CWE-284": "ACL",
+        "CWE-285": "ACL",
+        "CWE-286": "ACL",
+        "CWE-287": "AUTH",
+        "CWE-288": "AUTH",
+        "CWE-289": "AUTH",
+        "CWE-290": "AUTH",
+        "CWE-294": "AUTH",
+        "CWE-302": "AUTH",
+        "CWE-303": "AUTH",
+        "CWE-304": "AUTH",
+        "CWE-305": "AUTH",
+        "CWE-306": "AUTH",
+        "CWE-307": "AUTH",
+        "CWE-308": "AUTH",
+        "CWE-384": "AUTH",
+        "CWE-425": "ACL",
+        "CWE-521": "AUTH",
+        "CWE-522": "AUTH",
+        "CWE-523": "AUTH",
+        "CWE-565": "AUTH",
+        "CWE-602": "ACL",
+        "CWE-613": "AUTH",
+        "CWE-614": "CONF",
+        "CWE-620": "AUTH",
+        "CWE-639": "IDOR",
+        "CWE-640": "AUTH",
+        "CWE-732": "ACL",
+        "CWE-798": "AUTH",
+        "CWE-862": "ACL",
+        "CWE-863": "ACL",
+        "CWE-926": "ACL",
+        "CWE-1004": "CONF",
+        "CWE-295": "CRYPTO",
+        "CWE-296": "CRYPTO",
+        "CWE-297": "CRYPTO",
+        "CWE-298": "CRYPTO",
+        "CWE-299": "CRYPTO",
+        "CWE-300": "CRYPTO",
+        "CWE-310": "CRYPTO",
+        "CWE-311": "CRYPTO",
+        "CWE-312": "INFO",
+        "CWE-319": "CRYPTO",
+        "CWE-321": "CRYPTO",
+        "CWE-322": "CRYPTO",
+        "CWE-323": "CRYPTO",
+        "CWE-324": "CRYPTO",
+        "CWE-325": "CRYPTO",
+        "CWE-326": "CRYPTO",
+        "CWE-327": "CRYPTO",
+        "CWE-328": "CRYPTO",
+        "CWE-329": "CRYPTO",
+        "CWE-330": "CRYPTO",
+        "CWE-331": "CRYPTO",
+        "CWE-332": "CRYPTO",
+        "CWE-335": "CRYPTO",
+        "CWE-336": "CRYPTO",
+        "CWE-337": "CRYPTO",
+        "CWE-338": "CRYPTO",
+        "CWE-345": "CRYPTO",
+        "CWE-346": "CONF",
+        "CWE-347": "CRYPTO",
+        "CWE-348": "AUTH",
+        "CWE-349": "CONF",
+        "CWE-350": "CRYPTO",
+        "CWE-757": "CRYPTO",
+        "CWE-759": "CRYPTO",
+        "CWE-760": "CRYPTO",
+        "CWE-916": "CRYPTO",
+        "CWE-352": "CSRF",
+        "CWE-362": "LOGIC",
+        "CWE-363": "LOGIC",
+        "CWE-364": "LOGIC",
+        "CWE-366": "LOGIC",
+        "CWE-367": "LOGIC",
+        "CWE-368": "LOGIC",
+        "CWE-371": "LOGIC",
+        "CWE-377": "CONF",
+        "CWE-400": "DOS",
+        "CWE-401": "DOS",
+        "CWE-404": "DOS",
+        "CWE-405": "DOS",
+        "CWE-406": "DOS",
+        "CWE-407": "DOS",
+        "CWE-409": "DOS",
+        "CWE-426": "TRAV",
+        "CWE-427": "TRAV",
+        "CWE-434": "RCE",
+        "CWE-444": "INJ",
+        "CWE-451": "CONF",
+        "CWE-470": "RCE",
+        "CWE-489": "INFO",
+        "CWE-494": "RCE",
+        "CWE-502": "RCE",
+        "CWE-506": "RCE",
+        "CWE-601": "REDIR",
+        "CWE-611": "INJ",
+        "CWE-642": "LOGIC",
+        "CWE-643": "INJ",
+        "CWE-657": "CONF",
+        "CWE-674": "DOS",
+        "CWE-693": "CONF",
+        "CWE-697": "LOGIC",
+        "CWE-706": "TRAV",
+        "CWE-749": "RCE",
+        "CWE-755": "CONF",
+        "CWE-770": "DOS",
+        "CWE-776": "DOS",
+        "CWE-778": "CONF",
+        "CWE-807": "ACL",
+        "CWE-829": "RCE",
+        "CWE-834": "DOS",
+        "CWE-835": "DOS",
+        "CWE-840": "LOGIC",
+        "CWE-841": "LOGIC",
+        "CWE-915": "IDOR",
+        "CWE-917": "RCE",
+        "CWE-918": "SSRF",
+        "CWE-922": "INFO",
+        "CWE-942": "CONF",
+        "CWE-943": "SQLI",
+        "CWE-1007": "CONF",
+        "CWE-1021": "CONF",
+        "CWE-1022": "XSS",
+        "CWE-1035": "CONF",
+        "CWE-1104": "CONF",
+        "CWE-1236": "INJ",
+        "CWE-1321": "INJ",
+        "CWE-1333": "DOS",
+        "CWE-1336": "RCE",
+        "CWE-1395": "CONF",
+    }
+)
+
+_CWE_EXTRACT_RE = re.compile(r"\bCWE-(\d+)\b", re.IGNORECASE)
+
+_TECHNIQUE_CLASS_HINTS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bxss\b|cross[- ]site scripting|dom[- ]based|dom clobber|css injection|tabnabbing|window\.opener|html injection|script injection|content security policy|\bcsp\b", re.I), "XSS"),
+    (re.compile(r"\bcsrf\b|cross[- ]site request forgery|\bxsrf\b", re.I), "CSRF"),
+    (re.compile(r"\bssrf\b|server[- ]side request forgery|dns rebinding|metadata service|169\.254|\bimds\b", re.I), "SSRF"),
+    (re.compile(r"\bsqli\b|sql injection|nosql injection|orm (?:leak|injection)|hibernate|hql|jpql|cypher injection|sqlite|postgres|mysql|mssql|oracle sql", re.I), "SQLI"),
+    (re.compile(r"\bidor\b|\bbola\b|\bbfla\b|insecure direct object|mass assignment|object[- ]level authorization", re.I), "IDOR"),
+    (
+        re.compile(
+            r"\brce\b|remote code|command execution|command injection|deserialization|unserializ|pickle|yaml\.load|"
+            r"\bssti\b|template injection|ognl|spel|el injection|string interpolation|log4shell|jndi|file upload|"
+            r"webshell|reverse[- ]shell|bind[- ]shell|code execution|arbitrary code|arbitrary java|arbitrary command|"
+            r"\beval\b|\bexec\b|scripting|powershell|shellcode|java rmi|server side include|\bssi\b|latex|xslt|"
+            r"scheduled task|cron|\bwmi\b|remote root|embedded payload|malware|backdoor|trojan|supply chain|plugin execution|"
+            r"unsafe reflection|dynamic loading|process injection|dll injection|rootkit|bootkit|implant|\bc2\b|command and control",
+            re.I,
+        ),
+        "RCE",
+    ),
+    (
+        re.compile(
+            r"path traversal|directory traversal|\blfi\b|\brfi\b|file inclusion|zip slip|symlink|link following|"
+            r"arbitrary file|file read|file write|file download|file manipulation|search path|unquoted service|"
+            r"pathname|file system|directory indexing",
+            re.I,
+        ),
+        "TRAV",
+    ),
+    (
+        re.compile(
+            r"authentication|credential|password|oauth|oidc|saml|\bjwt\b|json web token|session|\bmfa\b|\b2fa\b|totp|"
+            r"brute[- ]force|kerberos|ntlm|pass[- ]the[- ]hash|login|logon|\bsso\b|account takeover|cookie|"
+            r"token|api key|secret|bearer|biometric|identity|kerberoast|as-rep|golden ticket|silver ticket|"
+            r"credential dumping|lsass|mimikatz|shadow file|keychain|vault",
+            re.I,
+        ),
+        "AUTH",
+    ),
+    (
+        re.compile(
+            r"privilege escalation|authorization|access control|unauthorized|unauthorised|sudo|suid|sgid|capabilities|"
+            r"\buac\b|\brbac\b|\babac\b|\bacl\b|impersonat|lateral movement|defense evasion|defense impairment|"
+            r"persistence|\biam\b|role|permission|ownership|sandbox escape|container escape|breakout|middleware bypass|"
+            r"trust boundary|isolation|multi[- ]tenant|tenant|admin|\broot\b|hijack|bypass|escalation|policy|"
+            r"push protection|branch protection|exempt repository",
+            re.I,
+        ),
+        "ACL",
+    ),
+    (
+        re.compile(
+            r"information disclosure|information exposure|data exposure|sensitive|\bpii\b|privacy|directory listing|"
+            r"source code|enumeration|reconnaissance|discovery|exfiltration|collection|eavesdropping|sniffing|"
+            r"interception|wiretap|fingerprinting|banner|metadata|debug|stack trace|error message|log file|"
+            r"backup file|env file|\.git\b|leak|disclos|expose|excavation|footprinting|osint|\brecon\b|\bscan\b",
+            re.I,
+        ),
+        "INFO",
+    ),
+    (re.compile(r"open redirect|url redirect|redirection", re.I), "REDIR"),
+    (re.compile(r"phishing|homograph|homoglyph|spoof|typosquat|pharming|ui redress|clickjacking|frame|overlay", re.I), "CONF"),
+    (
+        re.compile(
+            r"business logic|race condition|toctou|concurrency|deadlock|\block\b|synchronization|thread|mutex|"
+            r"atomic|state machine|workflow|payment|coupon|billing|quota|comparison|incomplete comparison|"
+            r"duplicate validation|order of operations|state data|time[- ]of[- ]check|replay|idempotenc|consent|logic",
+            re.I,
+        ),
+        "LOGIC",
+    ),
+    (
+        re.compile(
+            r"buffer|heap|stack|overflow|underflow|use[- ]after[- ]free|out[- ]of[- ]bounds|memory|pointer|"
+            r"null deref|double free|format string|integer|numeric|truncation|sign extension|type confusion|"
+            r"off[- ]by[- ]one|uninitialized|allocation|\bfree\b|malloc|memcpy|linear memory|webassembly|wasm|"
+            r"return value|unchecked|\bcast\b|bounds|corrupt|segfault|crash|unhandled exception",
+            re.I,
+        ),
+        "MEM",
+    ),
+    (
+        re.compile(
+            r"denial of service|\bdos\b|\bddos\b|redos|regular expression|resource consumption|resource exhaustion|"
+            r"flood|amplification|recursion|infinite loop|starvation|throttl|rate limit|zip bomb|"
+            r"billion laughs|entity expansion|\bcpu\b|memory leak|disk space|availability|shutdown|wipe|ransomware|impact",
+            re.I,
+        ),
+        "DOS",
+    ),
+    (
+        re.compile(
+            r"\bxxe\b|xml external|request smuggling|\bcrlf\b|header injection|response splitting|ldap injection|"
+            r"xpath injection|xquery|graphql|parameter pollution|prototype pollution|http/2|websocket|prompt injection|"
+            r"csv injection|formula injection|email injection|smtp|argument injection|input validation|"
+            r"neutralization|sanitiz|encod|decod|parser|desync|injection|escape|delimiter|unicode|charset|mime|content[- ]type",
+            re.I,
+        ),
+        "INJ",
+    ),
+    (
+        re.compile(
+            r"cryptograph|\btls\b|\bssl\b|cipher|certificate|x\.?509|hash|hmac|random|prng|\brng\b|entropy|"
+            r"encryption|decryption|padding oracle|signature|key exchange|key management|\baes\b|\brsa\b|ecdsa|ed25519|"
+            r"diffie|pkcs|jwt sign|type juggling|timing attack|side[- ]channel|weak algorithm|md5|sha1",
+            re.I,
+        ),
+        "CRYPTO",
+    ),
+    (
+        re.compile(
+            r"misconfiguration|\bcors\b|cache poisoning|subdomain takeover|hardening|headers|docker|kubernetes|"
+            r"\bk8s\b|\baws\b|azure|\bgcp\b|\bs3\b|cloud|\bdns\b|\bsmb\b|\bssh\b|\bftp\b|snmp|logging|siem|proxy|"
+            r"reverse proxy|virtual host|management interface|dependency|component|package|ci/cd|pipeline|"
+            r"browser extension|mobile|android|\bios\b|api security|\bllm\b|\bai\b|machine learning|architecture|"
+            r"design|configuration|default|interface|network|protocol|service|server|web|application|client|"
+            r"environment variable|testing|methodology|security|audit|compliance|monitoring|detection|alert|"
+            r"rule|hacktool|agent|multiple vulnerabilities",
+            re.I,
+        ),
+        "CONF",
+    ),
+]
+
+_ATTACK_TACTIC_CLASS: dict[str, str] = {
+    "execution": "RCE",
+    "command and control": "RCE",
+    "stealth": "ACL",
+    "persistence": "ACL",
+    "privilege escalation": "ACL",
+    "defense evasion": "ACL",
+    "defense impairment": "ACL",
+    "lateral movement": "ACL",
+    "credential access": "AUTH",
+    "discovery": "INFO",
+    "collection": "INFO",
+    "exfiltration": "INFO",
+    "reconnaissance": "INFO",
+    "impact": "DOS",
+    "inhibit response function": "DOS",
+    "impair process control": "DOS",
+    "initial access": "CONF",
+    "resource development": "CONF",
+}
+
+
+def class_for_cwe(cwe_id: str | None) -> str | None:
+    """Resolve a CWE identifier (`CWE-NNN` or `NNN`) to a canonical Boresight class ID."""
+    if not cwe_id:
+        return None
+    core_fn = getattr(_core_taxonomy, "class_for_cwe", None)
+    if callable(core_fn):
+        res = core_fn(cwe_id)
+        if res and res != "OTHER":
+            return str(res)
+    s = str(cwe_id).strip().upper()
+    if s.isdigit():
+        s = f"CWE-{s}"
+    m = _CWE_EXTRACT_RE.search(s)
+    if not m:
+        return None
+    return _BUILTIN_CWE_TO_CLASS.get(f"CWE-{m.group(1)}")
+
+
+def classify_technique(
+    topic: str | None,
+    path: str | None = None,
+    text: str | None = None,
+    *,
+    source: str | None = None,
+) -> str | None:
+    """Classify a `techniques` row using `(topic + path + first 400 chars)` + `class_for_cwe()`."""
+    t_str = (topic or "").strip()
+    p_str = (path or "").strip()
+    head = (text or "").strip()[:400]
+    src = (source or "").strip()
+
+    # 1. Explicit CWE ID lookup in path or first 400 chars of body
+    for blob in (p_str, head):
+        if not blob:
+            continue
+        for cwe_num in _CWE_EXTRACT_RE.findall(blob):
+            cid = class_for_cwe(f"CWE-{cwe_num}")
+            if cid:
+                return cid
+
+    # 2. Canonical core taxonomy CLASSES patterns on (topic + path), then + first 400 chars
+    hdr_hay = f"{t_str} {p_str}".strip()
+    full_hay = f"{t_str} {p_str} {head}".strip()
+    for hay in (hdr_hay, full_hay):
+        if not hay:
+            continue
+        for cid, _name, pat in CLASSES:
+            if pat.search(hay):
+                return cid
+
+    # 3. Expanded infosec keyword rules on (topic + path) first, then (topic + path + first 400 chars)
+    for hay in (hdr_hay, full_hay):
+        if not hay:
+            continue
+        for pat, cid in _TECHNIQUE_CLASS_HINTS:
+            if pat.search(hay):
+                return cid
+
+    # 4. MITRE ATT&CK tactic fallback
+    if src == "MITRE-ATTACK" or t_str.lower().startswith("att&ck"):
+        tactic_part = t_str.split("/", 1)[-1].strip().lower()
+        if tactic_part in _ATTACK_TACTIC_CLASS:
+            return _ATTACK_TACTIC_CLASS[tactic_part]
+
+    return None
+
+
+def reindex_null_techniques(conn: sqlite3.Connection, *, batch_size: int = 500) -> int:
+    """Backfill `techniques.class_id` for NULL rows using `(topic + path + first 400 chars)`."""
+    null_rows = conn.execute(
+        "SELECT id, source, topic, path, substr(text, 1, 450) AS head FROM techniques WHERE class_id IS NULL ORDER BY id"
+    ).fetchall()
+    if not null_rows:
+        return 0
+    updates: list[tuple[str, int]] = []
+    for r in null_rows:
+        cid = classify_technique(r["topic"], r["path"], r["head"], source=r["source"])
+        if cid:
+            updates.append((cid, int(r["id"])))
+    if not updates:
+        return 0
+    for start in range(0, len(updates), batch_size):
+        chunk = updates[start : start + batch_size]
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.executemany("UPDATE techniques SET class_id = ? WHERE id = ?", chunk)
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    return len(updates)
 
 
 # ---------------------------------------------------------------------------
@@ -790,6 +1306,7 @@ def run_full_index(
                 run.last_cursor = str(chunk_ids[-1])
                 run.flush()
 
+            techniques_classified = reindex_null_techniques(conn)
             entity_link_counts = materialize_entity_links(conn)
 
             conn.execute("BEGIN IMMEDIATE")
@@ -813,6 +1330,7 @@ def run_full_index(
             "report_tags": tot_tags,
             "bypass_reports": bypass_reports,
             "report_refs": tot_refs,
+            "techniques_classified": techniques_classified,
             "entity_links": entity_link_counts,
         }
     finally:

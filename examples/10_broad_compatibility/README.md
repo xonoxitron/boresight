@@ -1,6 +1,6 @@
-# 10 - Broad Ecosystem Compatibility & Integrations (`v0.4.0`)
+# 10 - Broad Ecosystem Compatibility & Integrations (`v0.5.0`)
 
-Boresight (`v0.4.0`) speaks every major local AI protocol (including incremental streaming function/tool calling across OpenAI, Anthropic, and Ollama, Anthropic `/v1/messages/count_tokens`, and MCP `2025-06-18` `boresight://*` resources), native binary vector formats, and pentest/SBOM enrichment pipelines out of the box while maintaining a **100% offline runtime boundary (`BORESIGHT_OFFLINE=1`, zero outbound sockets)**.
+Boresight (`v0.5.0`) speaks every major local AI protocol (including incremental streaming function/tool calling across OpenAI, Anthropic, and Ollama, Anthropic `/v1/messages/count_tokens`, and MCP `2025-06-18` `boresight://*` resources), native binary vector formats, and pentest/SBOM enrichment pipelines out of the box while maintaining a **100% offline runtime boundary (`BORESIGHT_OFFLINE=1`, zero outbound sockets)**.
 
 Point your existing chat UI, coding assistant, agent framework, Rust binary, vulnerability scanner, or CI runner at `http://127.0.0.1:8787` (or directly at `data/boresight.db` / `data/portable/latest/vectors/asmie_rag_v1.bin` with zero server) in seconds.
 
@@ -18,7 +18,7 @@ Point your existing chat UI, coding assistant, agent framework, Rust binary, vul
 | **`xonoxitron` Ecosystem** (`metamorph`, `bounty-report-studio`, `ebpf-sentinel`) | Prior-art JSON, disclosure draft Markdown, ATT&CK + SigmaHQ YAML | `BoresightKB("data/boresight.db", readonly=True)` | **No** (in-process) | [`05_xonoxitron_ecosystem_bridge.py`](05_xonoxitron_ecosystem_bridge.py) |
 | **Docker / Compose & systemd CI** | Hardened non-root container (`65532:65532`), `BORESIGHT_READONLY=1`, loopback `127.0.0.1`, seccomp units | [`deploy/Dockerfile`](../../deploy/Dockerfile) & [`deploy/docker-compose.yml`](../../deploy/docker-compose.yml) | **No** (default audit) | [`06_docker_and_ci_quickstart.sh`](06_docker_and_ci_quickstart.sh) |
 | **`v0.3.0` Tool Calling, MCP Resources & Hunt/Enrich APIs** | OpenAI/Anthropic/Ollama `tools`, `/v1/messages/count_tokens`, MCP `resources/*`, `/api/v1/hunt`, `/api/v1/enrich` (5 formats + XXE guard) | `http://127.0.0.1:8787` | Yes (`boresight serve`) | [`07_tool_calling_and_mcp_resources.py`](07_tool_calling_and_mcp_resources.py) |
-| **GitHub Action CI Enrichment** | Composite Action (`action.yml`) -> `boresight enrich` offline + Job Summary + SARIF upload | `uses: xonoxitron/boresight@v0.4.0` | **No** (CI runner) | [`github_action_enrich_sarif.yml`](github_action_enrich_sarif.yml) |
+| **GitHub Action CI Enrichment** | Composite Action (`action.yml`) -> `boresight enrich` offline + Job Summary + SARIF upload | `uses: xonoxitron/boresight@v0.5.0` | **No** (CI runner) | [`github_action_enrich_sarif.yml`](github_action_enrich_sarif.yml) |
 
 ---
 
@@ -69,7 +69,7 @@ docker run --rm --network host \
 #### Continue.dev (`~/.continue/config.yaml`)
 ```yaml
 name: Boresight Local Security Analyst
-version: 0.4.0
+version: 0.5.0
 schema: v1
 models:
   - name: Boresight Analyst (Local RAG)

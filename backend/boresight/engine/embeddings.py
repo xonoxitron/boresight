@@ -9,6 +9,7 @@ import os
 import re
 import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -445,11 +446,15 @@ class _ScopeMatrix:
     def score_query(self, q_f32: np.ndarray) -> np.ndarray:
         """Score all rows directly against Int8 matrix via native C99 SIMD (zero FP32 matrix allocation)."""
         n = self.matrix.shape[0]
+        q = np.asarray(q_f32, dtype=np.float32).reshape(-1)
+        if int(q.shape[0]) != self.dim:
+            raise ValueError(
+                f"Query vector dim {q.shape[0]} does not match scope '{self.scope}' dim {self.dim}"
+            )
         if n == 0:
             return np.zeros((0,), dtype=np.float32)
-        q = np.asarray(q_f32, dtype=np.float32).reshape(-1)
         if self.dtype == "int8":
-            return simd_native.dot_i8_all(self.matrix, self.scales, q)
+            return simd_native.dot_i8_all(self.matrix, self.scales, q, norms=self.norms)
         if self.dtype == "fp32":
             return (self.matrix @ q) * self.scales
         # Chunked fp16 fallback to avoid full FP32 allocation
@@ -462,12 +467,16 @@ class _ScopeMatrix:
     def score_topk(self, q_f32: np.ndarray, top_k: int) -> Tuple[np.ndarray, np.ndarray]:
         """Return `(row_indices, scores)` for top-K hits via native SIMD min-heap kernel."""
         n = self.matrix.shape[0]
+        q = np.asarray(q_f32, dtype=np.float32).reshape(-1)
+        if int(q.shape[0]) != self.dim:
+            raise ValueError(
+                f"Query vector dim {q.shape[0]} does not match scope '{self.scope}' dim {self.dim}"
+            )
         k = min(max(int(top_k), 0), n)
         if k == 0:
             return np.zeros((0,), dtype=np.uint32), np.zeros((0,), dtype=np.float32)
-        q = np.asarray(q_f32, dtype=np.float32).reshape(-1)
         if self.dtype == "int8":
-            return simd_native.dot_i8_topk(self.matrix, self.scales, q, k)
+            return simd_native.dot_i8_topk(self.matrix, self.scales, q, k, norms=self.norms)
         scores = self.score_query(q)
         if k < n:
             idx = np.argpartition(scores, -k)[-k:]
@@ -492,6 +501,13 @@ _SCOPE_TABLES: Dict[str, Tuple[str, str, Optional[str]]] = {
     "cves": ("cve_embeddings", "cve_id", None),
     "custom_docs": ("custom_doc_embeddings", "doc_id", None),
 }
+
+
+def _shutdown_executor_quietly(pool: ThreadPoolExecutor) -> None:
+    try:
+        pool.shutdown(wait=False, cancel_futures=True)
+    except Exception:
+        pass
 
 
 class HybridSearchEngine:
@@ -531,13 +547,32 @@ class HybridSearchEngine:
         self._smap_bytes_cache: Dict[Tuple[Any, ...], bytes] = {}
         self._entity_links_present_cache: Optional[Tuple[str, bool]] = None
         self._custom_docs_nonempty_cache: Optional[Tuple[str, bool]] = None
-        self._search_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bs-search")
+        self._pool_lock = threading.Lock()
+        self._search_pool: Optional[ThreadPoolExecutor] = None
+        self._pool_finalizer: Optional[weakref.finalize] = None
+
+    def _get_search_pool(self) -> ThreadPoolExecutor:
+        pool = self._search_pool
+        if pool is not None:
+            return pool
+        with self._pool_lock:
+            pool = self._search_pool
+            if pool is None:
+                pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bs-search")
+                self._search_pool = pool
+                self._pool_finalizer = weakref.finalize(self, _shutdown_executor_quietly, pool)
+            return pool
 
     def close(self) -> None:
-        try:
-            self._search_pool.shutdown(wait=False, cancel_futures=True)
-        except Exception:
-            pass
+        with self._pool_lock:
+            pool = self._search_pool
+            self._search_pool = None
+            fin = self._pool_finalizer
+            self._pool_finalizer = None
+        if fin is not None:
+            fin.detach()
+        if pool is not None:
+            _shutdown_executor_quietly(pool)
 
     def _active_model_id(self, table: str) -> Optional[str]:
         # Prefer DB default model matching our local embedder, else any populated model_id
@@ -589,44 +624,84 @@ class HybridSearchEngine:
             if not model_id:
                 return None
 
-            sel_cols = (
-                f"{id_col}, {parent_col}, dim, dtype, vector, scale"
-                if parent_col
-                else f"{id_col}, dim, dtype, vector, scale"
-            )
-            rows = self.db.fetchall(
-                f"SELECT {sel_cols} FROM {table} WHERE model_id = ? ORDER BY {id_col}",
+            meta_row = self.db.fetchone(
+                f"SELECT COUNT(*) AS n, MIN(dim) AS dim, MIN(dtype) AS dtype "
+                f"FROM {table} WHERE model_id = ?",
                 (model_id,),
             )
-            if not rows:
+            n_est = int(meta_row["n"] or 0) if meta_row else 0
+            if n_est <= 0 or meta_row["dim"] is None:
                 return None
-            dim = int(rows[0]["dim"])
-            dtype = str(rows[0]["dtype"] or "int8")
+            dim = int(meta_row["dim"])
+            dtype = str(meta_row["dtype"] or "int8")
             np_dtype = np.int8 if dtype == "int8" else (np.float16 if dtype == "fp16" else np.float32)
             expected_bytes = dim * np.dtype(np_dtype).itemsize
 
+            # Pre-allocate contiguous arrays and copy directly from streaming SQLite cursor
+            # (eliminates fetchall() + b"".join() 3x peak RSS spike and honors DB `norm`).
+            mat = np.empty((n_est, dim), dtype=np_dtype)
+            scales = np.empty((n_est,), dtype=np.float32)
+            norms: Optional[np.ndarray] = np.empty((n_est,), dtype=np.float32) if dtype == "int8" else None
             ids: List[Any] = []
             parent_ids: Optional[List[int]] = [] if parent_col else None
-            scales_list: List[float] = []
-            raw_chunks: List[bytes] = []
+            id_to_row: Dict[Any, int] = {}
 
-            for r in rows:
-                blob = bytes(r["vector"])
-                if len(blob) != expected_bytes:
-                    continue
-                ids.append(r[id_col])
-                if parent_ids is not None and parent_col:
-                    parent_ids.append(int(r[parent_col]))
-                scales_list.append(float(r["scale"] or 1.0))
-                raw_chunks.append(blob)
-
-            if not ids:
-                return None
-            mat = np.ascontiguousarray(
-                np.frombuffer(b"".join(raw_chunks), dtype=np_dtype).reshape(len(ids), dim).copy()
+            sel_cols = (
+                f"{id_col}, {parent_col}, vector, scale, norm"
+                if parent_col
+                else f"{id_col}, vector, scale, norm"
             )
-            scales = np.ascontiguousarray(np.asarray(scales_list, dtype=np.float32))
-            id_to_row = {item_id: idx for idx, item_id in enumerate(ids)}
+            cur = self.db.conn().cursor()
+            cur.row_factory = None
+            idx = 0
+            try:
+                # Static table/column identifiers exclusively from `_SCOPE_TABLES`.
+                cur.execute(
+                    f"SELECT {sel_cols} FROM {table} WHERE model_id = ? ORDER BY {id_col}",  # nosec B608
+                    (model_id,),
+                )
+                for row in cur:
+                    if idx >= n_est:
+                        break
+                    if parent_col:
+                        item_id, p_id, blob_raw, sc_raw, nm_raw = row
+                    else:
+                        item_id, blob_raw, sc_raw, nm_raw = row
+                        p_id = None
+                    if blob_raw is None:
+                        continue
+                    mv = memoryview(blob_raw)
+                    if mv.nbytes != expected_bytes:
+                        continue
+                    row_vec = np.frombuffer(mv, dtype=np_dtype)
+                    mat[idx] = row_vec
+                    sc_val = float(sc_raw) if sc_raw is not None else 1.0
+                    scales[idx] = sc_val
+                    if norms is not None:
+                        nm_val = float(nm_raw) if nm_raw is not None else 0.0
+                        if (
+                            not math.isfinite(nm_val)
+                            or nm_val <= 1e-12
+                            or (abs(nm_val - 1.0) < 1e-6 and sc_val < 0.1)
+                        ):
+                            nm_val = float(np.linalg.norm(row_vec.astype(np.float32)))
+                        norms[idx] = nm_val
+                    ids.append(item_id)
+                    if parent_ids is not None and p_id is not None:
+                        parent_ids.append(int(p_id))
+                    id_to_row[item_id] = idx
+                    idx += 1
+            finally:
+                cur.close()
+
+            if idx == 0:
+                return None
+            if idx < n_est:
+                mat = np.ascontiguousarray(mat[:idx])
+                scales = np.ascontiguousarray(scales[:idx])
+                if norms is not None:
+                    norms = np.ascontiguousarray(norms[:idx])
+
             sm = _ScopeMatrix(
                 scope=scope,
                 model_id=model_id,
@@ -639,6 +714,7 @@ class HybridSearchEngine:
                 id_to_row=id_to_row,
                 version_sig=sig,
                 loaded_at=time.time(),
+                norms=norms,
             )
             with self._lock:
                 self._matrices[scope] = sm
@@ -874,23 +950,30 @@ class HybridSearchEngine:
         min_severity: Optional[str],
         status: Optional[str],
         source: Optional[str],
+        q_terms: Optional[Sequence[str]] = None,
+        soft_boosts_out: Optional[Dict[Tuple[str, Any], Tuple[float, str]]] = None,
     ) -> List[Dict[str, Any]]:
-        """Extract explicit security IDs embedded inside longer natural-language queries."""
-        import re
+        """Extract explicit security IDs embedded inside longer natural-language queries.
 
+        Reserves `0.96` fast-path pinning for specific instance IDs (`CVE-*`, `T1xxx`,
+        `CAPEC-*`, `WSTG-*`, `EDB-*`, `#report_id`) OR short CWE queries (`len(q_terms) <= 5`).
+        For longer multi-clause symptom/product queries containing `(CWE-NNN)`, populates
+        `soft_boosts_out` with a soft `+0.004` additive RRF boost instead of hijacking Rank #1.
+        """
         found_ids: List[Tuple[str, str]] = []
         seen_ids: set[Tuple[str, str]] = set()
         patterns = (
-            ("cve", re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)),
-            ("cwe", re.compile(r"\bCWE-\d{1,5}\b", re.IGNORECASE)),
-            ("attack", re.compile(r"\bT\d{4}(?:\.\d{3})?\b")),
-            ("capec", re.compile(r"\bCAPEC-\d{1,4}\b", re.IGNORECASE)),
-            ("wstg", re.compile(r"\bWSTG-[A-Z]{4}-\d{2}\b", re.IGNORECASE)),
-            ("edb", re.compile(r"\bEDB-\d{3,6}\b", re.IGNORECASE)),
+            ("cve", re.compile(r"\b(CVE-\d{4}-\d{4,7})\b", re.IGNORECASE)),
+            ("cwe", re.compile(r"\b(CWE-\d{1,5})\b", re.IGNORECASE)),
+            ("attack", re.compile(r"\b(T\d{4}(?:\.\d{3})?)\b")),
+            ("capec", re.compile(r"\b(CAPEC-\d{1,4})\b", re.IGNORECASE)),
+            ("wstg", re.compile(r"\b(WSTG-[A-Z]{4}-\d{2})\b", re.IGNORECASE)),
+            ("edb", re.compile(r"\b(EDB-\d{3,7})\b", re.IGNORECASE)),
+            ("report", re.compile(r"(?:^|\s)#(\d{4,8})\b")),
         )
         for kind, rx in patterns:
             for m in rx.finditer(query or ""):
-                val = m.group(0).upper()
+                val = m.group(1).upper()
                 key = (kind, val)
                 if key not in seen_ids:
                     seen_ids.add(key)
@@ -903,6 +986,7 @@ class HybridSearchEngine:
         if not found_ids:
             return []
 
+        terms_count = len(q_terms) if q_terms is not None else len(_clean_words(query))
         scope_set = set(scopes)
         out: List[Dict[str, Any]] = []
         seen_out: set[Tuple[str, Any]] = set()
@@ -922,8 +1006,22 @@ class HybridSearchEngine:
                 out.append(it)
 
         for ekind, eid in found_ids:
-            if ekind == "cve" and "cves" in scope_set:
-                row = self.db.fetchone("SELECT id FROM cves WHERE upper(id) = ?", (eid,))
+            if ekind == "report" and "reports" in scope_set:
+                rid = int(eid)
+                row = self.db.fetchone("SELECT id FROM reports WHERE id = ?", (rid,))
+                if row:
+                    hyd = self._hydrate_scope(
+                        "reports",
+                        [rid],
+                        program=program,
+                        topic=topic,
+                        min_severity=min_severity,
+                        status=status,
+                        source=source,
+                    )
+                    _push(hyd, 0.96)
+            elif ekind == "cve" and "cves" in scope_set:
+                row = self.db.fetchone("SELECT id FROM cves WHERE id = ?", (eid,))
                 if row:
                     hyd = self._hydrate_scope(
                         "cves",
@@ -935,7 +1033,27 @@ class HybridSearchEngine:
                         source=source,
                     )
                     _push(hyd, 0.96)
-            elif ekind in ("cwe", "attack", "capec", "wstg", "edb") and "techniques" in scope_set:
+            elif ekind == "cwe" and "techniques" in scope_set:
+                trows = self.db.exact_technique_rows("cwe", eid, limit=3)
+                if trows:
+                    if terms_count <= 5:
+                        hyd = self._hydrate_scope(
+                            "techniques",
+                            [int(r["id"]) for r in trows],
+                            program=program,
+                            topic=topic,
+                            min_severity=min_severity,
+                            status=status,
+                            source=source,
+                        )
+                        _push(hyd, 0.96)
+                    elif soft_boosts_out is not None:
+                        for r in trows:
+                            k = ("techniques", int(r["id"]))
+                            prev = soft_boosts_out.get(k)
+                            if prev is None or 0.004 > prev[0]:
+                                soft_boosts_out[k] = (0.004, eid)
+            elif ekind in ("attack", "capec", "wstg", "edb") and "techniques" in scope_set:
                 trows = self.db.exact_technique_rows(ekind, eid, limit=3)
                 if trows:
                     hyd = self._hydrate_scope(
@@ -987,7 +1105,12 @@ class HybridSearchEngine:
         analysis: Dict[str, Any],
         scopes: Sequence[str],
     ) -> Dict[Tuple[str, Any], Tuple[float, str]]:
-        """1-hop deterministic graph boost over `entity_links` (<1 ms when populated)."""
+        """1-hop deterministic graph boost over `entity_links` using exact composite B-tree seeks.
+
+        Applies `ORDER BY weight DESC` with a per-target-type quota (max 20 per type) so huge
+        hubs (e.g. `CWE-79`) never starve rare cross-framework hops (`capec`, `attack`, `sigma`,
+        `exploitdb`), and activates all `sigma` and `exploitdb` edges.
+        """
         if not self._has_entity_links():
             return {}
         sec_ids: List[Tuple[str, str]] = analysis.get("security_ids") or []
@@ -995,60 +1118,99 @@ class HybridSearchEngine:
             return {}
         scope_set = set(scopes)
         boosts: Dict[Tuple[str, Any], Tuple[float, str]] = {}
+
+        # Canonicalize seed types for exact composite index lookup (map 'edb' -> 'exploitdb' too)
+        seed_pairs: List[Tuple[str, str]] = []
+        seen_seeds: set[Tuple[str, str]] = set()
+        for kind, ident in sec_ids[:4]:
+            k_low = kind.lower()
+            ident_up = ident.upper()
+            for q_kind in (("exploitdb", "edb") if k_low == "edb" else (k_low,)):
+                pair = (q_kind, ident_up)
+                if pair not in seen_seeds:
+                    seen_seeds.add(pair)
+                    seed_pairs.append(pair)
+
+        rows: List[Any] = []
         try:
-            conds: List[str] = []
-            args: List[Any] = []
-            for kind, ident in sec_ids[:4]:
-                conds.append("(src_type = ? AND upper(src_id) = ?)")
-                args.extend([kind, ident.upper()])
-                conds.append("(dst_type = ? AND upper(dst_id) = ?)")
-                args.extend([kind, ident.upper()])
-            rows = self.db.fetchall(
-                f"SELECT src_type, src_id, rel, dst_type, dst_id, weight FROM entity_links "
-                f"WHERE {' OR '.join(conds)} LIMIT 80",
-                tuple(args),
+            q_out = (
+                "SELECT src_type, src_id, rel, dst_type, dst_id, weight FROM ("
+                "  SELECT src_type, src_id, rel, dst_type, dst_id, weight, "
+                "         ROW_NUMBER() OVER (PARTITION BY dst_type ORDER BY weight DESC, dst_id ASC) AS rn "
+                "  FROM entity_links WHERE src_type = ? AND src_id = ?"
+                ") WHERE rn <= 20"
             )
+            q_in = (
+                "SELECT src_type, src_id, rel, dst_type, dst_id, weight FROM ("
+                "  SELECT src_type, src_id, rel, dst_type, dst_id, weight, "
+                "         ROW_NUMBER() OVER (PARTITION BY src_type ORDER BY weight DESC, src_id ASC) AS rn "
+                "  FROM entity_links WHERE dst_type = ? AND dst_id = ?"
+                ") WHERE rn <= 20"
+            )
+            for s_type, s_id in seed_pairs:
+                rows.extend(self.db.fetchall(q_out, (s_type, s_id)))
+                rows.extend(self.db.fetchall(q_in, (s_type, s_id)))
         except Exception:
             return {}
         if not rows:
             return {}
 
-        seed_set = {(k, v.upper()) for k, v in sec_ids}
+        # Sort merged multi-seed edges descending by weight and enforce max-20 quota per target type
+        rows.sort(key=lambda r: float(r["weight"] or 1.0), reverse=True)
+        seed_set = set(seed_pairs)
+        per_type_counts: Dict[str, int] = {}
         tech_lookups: List[Tuple[str, str, float, str]] = []
+
         for r in rows:
             st, sid = str(r["src_type"]), str(r["src_id"])
             dt, did = str(r["dst_type"]), str(r["dst_id"])
-            w = float(r["weight"] or 1.0)
+            w = min(2.0, float(r["weight"] or 1.0))
             rel = str(r["rel"] or "linked")
-            if (st, sid.upper()) in seed_set:
+            if (st, sid) in seed_set:
                 target_type, target_id, origin = dt, did, f"{sid}->{rel}"
             else:
                 target_type, target_id, origin = st, sid, f"{did}<-{rel}"
+
+            cnt = per_type_counts.get(target_type, 0)
+            if cnt >= 20:
+                continue
+            per_type_counts[target_type] = cnt + 1
+
             if target_type == "report" and "reports" in scope_set:
                 try:
                     key = ("reports", int(target_id))
                     prev = boosts.get(key)
                     if prev is None or w > prev[0]:
-                        boosts[key] = (min(2.0, w), origin)
+                        boosts[key] = (w, origin)
                 except ValueError:
                     pass
             elif target_type == "cve" and "cves" in scope_set:
                 key = ("cves", target_id.upper())
                 prev = boosts.get(key)
                 if prev is None or w > prev[0]:
-                    boosts[key] = (min(2.0, w), origin)
+                    boosts[key] = (w, origin)
             elif target_type == "technique" and "techniques" in scope_set:
                 try:
                     key = ("techniques", int(target_id))
                     prev = boosts.get(key)
                     if prev is None or w > prev[0]:
-                        boosts[key] = (min(2.0, w), origin)
+                        boosts[key] = (w, origin)
                 except ValueError:
                     pass
+            elif target_type == "sigma" and "techniques" in scope_set:
+                if target_id.isdigit():
+                    key = ("techniques", int(target_id))
+                    prev = boosts.get(key)
+                    if prev is None or w > prev[0]:
+                        boosts[key] = (w, origin)
+                else:
+                    tech_lookups.append(("sigma", target_id, w, origin))
+            elif target_type == "exploitdb" and "techniques" in scope_set:
+                tech_lookups.append(("edb", target_id.upper(), w, origin))
             elif target_type in ("cwe", "capec", "attack", "wstg", "edb") and "techniques" in scope_set:
-                tech_lookups.append((target_type, target_id.upper(), min(2.0, w), origin))
+                tech_lookups.append((target_type, target_id.upper(), w, origin))
 
-        for tkind, tid_str, w, origin in tech_lookups[:10]:
+        for tkind, tid_str, w, origin in tech_lookups[:40]:
             for tr in self.db.exact_technique_rows(tkind, tid_str, limit=2):
                 key = ("techniques", int(tr["id"]))
                 prev = boosts.get(key)
@@ -1354,10 +1516,12 @@ class HybridSearchEngine:
 
         # 0. Deterministic <1 ms query analysis (security IDs, acronyms, tech versions, classes)
         analysis = analyze_security_query(q)
+        q_terms = _clean_words(q)
 
         # 1. Exact security identifier fast-path (standalone OR embedded in NL query)
         exact_items: List[Dict[str, Any]] = []
         exact_keys: set[Tuple[str, Any]] = set()
+        soft_cwe_boosts: Dict[Tuple[str, Any], Tuple[float, str]] = {}
         if req_mode in ("hybrid", "lexical"):
             exact_items = self._exact_id_hits(
                 q,
@@ -1377,6 +1541,8 @@ class HybridSearchEngine:
                     min_severity=min_severity,
                     status=status,
                     source=src_filter,
+                    q_terms=q_terms,
+                    soft_boosts_out=soft_cwe_boosts,
                 )
             for item in exact_items:
                 ek = item.pop("_exact_key", None)
@@ -1400,7 +1566,6 @@ class HybridSearchEngine:
         # 3. Collect candidates concurrently in GIL-free C (AVX2/NEON SIMD + SQLite WAL FTS5),
         #    then hydrate viable candidates sequentially on the main thread (avoids 3x Python GIL thrashing!).
         candidate_depth = max(lim * 8, 80)
-        q_terms = _clean_words(q)
         focus_terms = _discriminative_terms(q, q_terms, max_terms=4)
         n_q_terms = max(1, len(q_terms))
         multi_scope = len(scopes) > 1
@@ -1473,7 +1638,8 @@ class HybridSearchEngine:
             return sc, has_vecs, vec_hits, lex_hits
 
         if multi_scope:
-            futures = [self._search_pool.submit(_score_one_scope, sc) for sc in scopes]
+            pool = self._get_search_pool()
+            futures = [pool.submit(_score_one_scope, sc) for sc in scopes]
             raw_scope_results = [f.result() for f in futures]
         else:
             raw_scope_results = [_score_one_scope(scopes[0])]
@@ -1546,17 +1712,19 @@ class HybridSearchEngine:
                     l_rank += 1
                     lex_meta[key] = (bm25_val, is_and, l_rank)
 
-        # Optional 1-hop entity_links graph boost when `entity_links` is populated
+        # Optional 1-hop entity_links graph boost + soft long-query CWE boosts
         graph_boosts = self._entity_links_boost_map(analysis, scopes)
-        if graph_boosts:
+        extra_boost_keys = list(graph_boosts.keys()) + list(soft_cwe_boosts.keys())
+        if extra_boost_keys:
             missing_by_scope: Dict[str, List[Any]] = {}
-            for sc_g, iid_g in graph_boosts:
+            for sc_g, iid_g in extra_boost_keys:
                 if (sc_g, iid_g) not in hydrated_by_key and (sc_g, iid_g) not in exact_keys:
                     missing_by_scope.setdefault(sc_g, []).append(iid_g)
             for sc_g, miss_ids in missing_by_scope.items():
+                dedup_ids = list(dict.fromkeys(miss_ids))[:12]
                 for item in self._hydrate_scope(
                     sc_g,
-                    miss_ids[:10],
+                    dedup_ids,
                     program=program,
                     topic=topic,
                     min_severity=min_severity,
@@ -1694,6 +1862,12 @@ class HybridSearchEngine:
             if gb is not None:
                 rrf += 0.0025 * gb[0]
                 item["graph_linked_from"] = gb[1]
+
+            # Apply soft additive RRF boost (+0.004) for CWE IDs inside long multi-clause queries
+            scb = soft_cwe_boosts.get(key)
+            if scb is not None:
+                rrf += scb[0]
+                item["cwe_soft_boost"] = scb[1]
 
             # Mild blue-team preference when query explicitly asks for Sigma/SIEM detection rules
             if analysis["prefer_blue_team"] and (item.get("source") or "").lower() == "sigmahq":
@@ -2167,13 +2341,28 @@ class HybridSearchEngine:
         cls_vec_sum = np.zeros((len(CLASS_ORDER), dim_in), dtype=np.float64)
 
         if rep_sm is not None and rep_sm.matrix.shape[0] > 0:
-            X = rep_sm.matrix.astype(np.float32) * rep_sm.scales[:, None]
-            mean = X.mean(axis=0, dtype=np.float64).astype(np.float32)
-            Xc = X - mean
-            n_rep = Xc.shape[0]
+            n_rep = int(rep_sm.matrix.shape[0])
+            pca_chunk = 2048
+            # Pass 1: streaming mean in 2,048-row chunks (avoids 23.5 MB monolithic FP32 copy)
+            mean_acc = np.zeros((dim_in,), dtype=np.float64)
+            for start in range(0, n_rep, pca_chunk):
+                end = min(n_rep, start + pca_chunk)
+                x_blk = rep_sm.matrix[start:end].astype(np.float32) * rep_sm.scales[start:end, None]
+                mean_acc += x_blk.sum(axis=0, dtype=np.float64)
+            mean = (mean_acc / float(n_rep)).astype(np.float32)
+
             if n_rep >= 2 and dim_in >= 2:
-                cov = (Xc.T @ Xc) / float(n_rep)
-                eigvals, eigvecs = np.linalg.eigh(cov.astype(np.float64))
+                # Pass 2: streaming covariance Xc^T Xc in 2,048-row chunks (<3.2 MB transient RAM)
+                cov = np.zeros((dim_in, dim_in), dtype=np.float64)
+                for start in range(0, n_rep, pca_chunk):
+                    end = min(n_rep, start + pca_chunk)
+                    xc_blk = (
+                        rep_sm.matrix[start:end].astype(np.float32) * rep_sm.scales[start:end, None]
+                    ) - mean
+                    cov += xc_blk.T @ xc_blk
+                cov /= float(n_rep)
+
+                eigvals, eigvecs = np.linalg.eigh(cov)
                 order = np.argsort(eigvals)[::-1]
                 eigvals = np.maximum(eigvals[order], 0.0)
                 comps = eigvecs[:, order[:2]].astype(np.float32)
@@ -2189,7 +2378,13 @@ class HybridSearchEngine:
                         round(float(eigvals[0] / total_var), 4),
                         round(float(eigvals[1] / total_var), 4),
                     ]
-                raw_proj = Xc @ comps
+                raw_proj = np.empty((n_rep, 2), dtype=np.float32)
+                for start in range(0, n_rep, pca_chunk):
+                    end = min(n_rep, start + pca_chunk)
+                    xc_blk = (
+                        rep_sm.matrix[start:end].astype(np.float32) * rep_sm.scales[start:end, None]
+                    ) - mean
+                    raw_proj[start:end] = xc_blk @ comps
                 q25_x, med_x, q75_x = np.percentile(raw_proj[:, 0], [25.0, 50.0, 75.0])
                 q25_y, med_y, q75_y = np.percentile(raw_proj[:, 1], [25.0, 50.0, 75.0])
                 cx = float(med_x)
@@ -2216,8 +2411,7 @@ class HybridSearchEngine:
             h1_src_idx = src_to_idx["HackerOne"]
             weak_to_cidx: Dict[Optional[str], int] = {}
             coords_rounded = np.round(coords.astype(np.float64), 4).tolist()
-            matched_rows: List[int] = []
-            matched_cidx: List[int] = []
+            row_cidx_arr = np.full((n_rep,), -1, dtype=np.int32)
 
             for row_i, raw_id in enumerate(rep_sm.ids):
                 rid = int(raw_id)
@@ -2244,8 +2438,7 @@ class HybridSearchEngine:
                 cls_bounties[c_idx] += bounty_f
                 cls_xs[c_idx].append(x_val)
                 cls_ys[c_idx].append(y_val)
-                matched_rows.append(row_i)
-                matched_cidx.append(c_idx)
+                row_cidx_arr[row_i] = c_idx
                 cwe = r["cwe_id"]
                 if cwe:
                     cls_cwes[c_idx][cwe] = cls_cwes[c_idx].get(cwe, 0) + 1
@@ -2254,14 +2447,17 @@ class HybridSearchEngine:
                     [rid, x_val, y_val, c_idx, s_idx, bounty_val, votes_val, 0, prog_str, title_short, h1_src_idx]
                 )
 
-            if matched_rows:
-                m_rows_arr = np.asarray(matched_rows, dtype=np.int64)
-                m_cidx_arr = np.asarray(matched_cidx, dtype=np.int64)
-                X_matched = X[m_rows_arr]
+            # Accumulate per-class 384d centroids in 2,048-row streaming chunks
+            for start in range(0, n_rep, pca_chunk):
+                end = min(n_rep, start + pca_chunk)
+                c_blk = row_cidx_arr[start:end]
+                if not np.any(c_blk >= 0):
+                    continue
+                x_blk = rep_sm.matrix[start:end].astype(np.float32) * rep_sm.scales[start:end, None]
                 for ci in range(len(CLASS_ORDER)):
-                    mask = m_cidx_arr == ci
+                    mask = c_blk == ci
                     if mask.any():
-                        cls_vec_sum[ci] = X_matched[mask].sum(axis=0, dtype=np.float64)
+                        cls_vec_sum[ci] += x_blk[mask].sum(axis=0, dtype=np.float64)
 
         # Precompute L2-normalized class centroid matrix (18, dim) once
         centroids = np.zeros((len(CLASS_ORDER), dim_in), dtype=np.float32)

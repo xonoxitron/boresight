@@ -62,6 +62,55 @@ export function annularArcPath(
   return `M ${x0.toFixed(2)} ${y0.toFixed(2)} A ${rOut.toFixed(2)} ${rOut.toFixed(2)} 0 ${large} 1 ${x1.toFixed(2)} ${y1.toFixed(2)} L ${x2.toFixed(2)} ${y2.toFixed(2)} A ${rIn.toFixed(2)} ${rIn.toFixed(2)} 0 ${large} 0 ${x3.toFixed(2)} ${y3.toFixed(2)} Z`;
 }
 
+/**
+ * Allocate proportional arc spans with a minimum angle floor, iteratively renormalizing
+ * flexible arcs so `sum(spans) + pad * count === totalAngle` (exact 2*PI with zero overlap!).
+ */
+export function allocatePolarArcs(
+  values: number[],
+  totalAngle: number,
+  minSpan: number,
+  pad: number,
+): number[] {
+  const n = values.length;
+  if (n === 0) return [];
+  const usable = Math.max(0.01, totalAngle - pad * n);
+  const effMin = Math.min(minSpan, usable / n);
+  const weights = values.map((v) => Math.max(0, Number.isFinite(v) ? v : 0));
+  const clamped = new Array<boolean>(n).fill(false);
+  const spans = new Array<number>(n).fill(0);
+
+  for (let iter = 0; iter < n + 1; iter++) {
+    let clampedCount = 0;
+    let flexWeight = 0;
+    for (let i = 0; i < n; i++) {
+      if (clamped[i]) clampedCount++;
+      else flexWeight += weights[i];
+    }
+    const remaining = Math.max(0, usable - clampedCount * effMin);
+    const flexCount = n - clampedCount;
+    let newlyClamped = false;
+
+    for (let i = 0; i < n; i++) {
+      if (clamped[i]) {
+        spans[i] = effMin;
+        continue;
+      }
+      const share = flexWeight > 0 ? (weights[i] / flexWeight) * remaining : remaining / Math.max(1, flexCount);
+      if (share < effMin - 1e-12) {
+        clamped[i] = true;
+        spans[i] = effMin;
+        newlyClamped = true;
+      } else {
+        spans[i] = share;
+      }
+    }
+    if (!newlyClamped) break;
+  }
+
+  return spans;
+}
+
 function meanSevIndex(c: GraphClass): number {
   if (!c.weaknesses.length) return 1;
   let wSum = 0;
@@ -118,6 +167,7 @@ export default function OpticalPolarLens({
   metric,
   colorMode,
   focusedClassId,
+  tableView = false,
   selection,
   onFocusClass,
   onSelect,
@@ -129,6 +179,7 @@ export default function OpticalPolarLens({
   metric: PolarMetric;
   colorMode: PolarColor;
   focusedClassId: string | null;
+  tableView?: boolean;
   selection: DeckSelection;
   onFocusClass: (classId: string | null) => void;
   onSelect: (sel: DeckSelection) => void;
@@ -207,11 +258,17 @@ export default function OpticalPolarLens({
       });
 
       const pad = weaks.length > 1 ? Math.min(0.022, (Math.PI * 0.35) / weaks.length) : 0;
-      const usable = Math.PI * 2 - pad * weaks.length;
+      const spans = allocatePolarArcs(
+        weaks.map((w) => valOfWeak(w)),
+        Math.PI * 2,
+        0.012,
+        pad,
+      );
       let cursor = startOffset;
-      for (const w of weaks) {
+      for (let i = 0; i < weaks.length; i++) {
+        const w = weaks[i];
         const v = valOfWeak(w);
-        const span = Math.max(0.012, (v / total) * usable);
+        const span = spans[i];
         const a0 = cursor;
         const a1 = cursor + span;
         cursor = a1 + pad;
@@ -234,13 +291,19 @@ export default function OpticalPolarLens({
     }
 
     const total = classes.reduce((t, c) => t + valOfClass(c), 0) || 1;
-    const pad = 0.022;
-    const usable = Math.PI * 2 - pad * classes.length;
+    const pad = classes.length > 1 ? Math.min(0.022, (Math.PI * 0.35) / classes.length) : 0;
+    const classSpans = allocatePolarArcs(
+      classes.map((c) => valOfClass(c)),
+      Math.PI * 2,
+      0.032,
+      pad,
+    );
     let cursor = startOffset;
 
-    for (const c of classes) {
+    for (let ci = 0; ci < classes.length; ci++) {
+      const c = classes[ci];
       const cv = valOfClass(c);
-      const span = Math.max(0.032, (cv / total) * usable);
+      const span = classSpans[ci];
       const a0 = cursor;
       const a1 = cursor + span;
       cursor = a1 + pad;
@@ -499,6 +562,7 @@ export default function OpticalPolarLens({
           className={s.svgCanvas}
           viewBox={`0 0 ${size.w} ${size.h}`}
           role="group"
+          aria-hidden={tableView}
           aria-label="Boresight Concentric Optical Polar Vulnerability Sunburst"
           onMouseLeave={() => setHovered(null)}
         >
@@ -559,7 +623,7 @@ export default function OpticalPolarLens({
                   strokeWidth={isSel ? 2 : isHov ? 1.5 : 1}
                   style={{ cursor: "pointer", transition: "fill-opacity 0.14s" }}
                   role="button"
-                  tabIndex={0}
+                  tabIndex={tableView ? -1 : 0}
                   aria-pressed={isSel}
                   aria-label={`Class ${seg.cls.id}: ${seg.cls.name}, ${num(seg.cls.count)} reports, ${money(seg.cls.bounty) || "$0"} bounties`}
                   onMouseEnter={() => setHovered(seg)}
@@ -598,7 +662,7 @@ export default function OpticalPolarLens({
                   strokeWidth={isSel ? 1.8 : isHov ? 1.4 : 0.8}
                   style={{ cursor: "pointer", transition: "fill-opacity 0.14s" }}
                   role="button"
-                  tabIndex={0}
+                  tabIndex={tableView ? -1 : 0}
                   aria-pressed={isSel}
                   aria-label={`Weakness ${seg.label} in ${seg.cls.id}: ${num(seg.weakness?.count ?? 0)} reports`}
                   onMouseEnter={() => setHovered(seg)}
@@ -698,8 +762,8 @@ export default function OpticalPolarLens({
               <g
                 style={{ cursor: "pointer" }}
                 role="button"
-                tabIndex={0}
-                aria-label="Step out to all 18 vulnerability classes"
+                tabIndex={tableView ? -1 : 0}
+                aria-label="All 18 classes: step out from focused class"
                 onClick={() => {
                   onFocusClass(null);
                   onSelect(null);
@@ -747,7 +811,7 @@ export default function OpticalPolarLens({
                   key={c.key}
                   style={{ cursor: "pointer" }}
                   role="button"
-                  tabIndex={0}
+                  tabIndex={tableView ? -1 : 0}
                   aria-label={`${c.label} (${c.countText})`}
                   onMouseEnter={() => setHovered(c.seg)}
                   onMouseLeave={() => setHovered(null)}
@@ -783,7 +847,83 @@ export default function OpticalPolarLens({
         </svg>
       </div>
 
+      {tableView && !loading && !error && (
+        <div className={s.tableViewWrap} role="region" aria-label="Optical Polar Accessible Data Table">
+          <div className={s.tableViewHead}>
+            <span>
+              {focusedClass ? (
+                <>
+                  <strong>{focusedClass.id}</strong> · {focusedClass.name} ({num(focusedClass.weaknesses.length)}{" "}
+                  weaknesses)
+                </>
+              ) : (
+                <>
+                  <strong>{num(innerArcs.length)}</strong> vulnerability classes · {num(graph.total)} reports
+                </>
+              )}
+            </span>
+            <span>
+              {focusedClass ? (
+                <button
+                  type="button"
+                  className={s.deckTableBtn}
+                  onClick={() => {
+                    onFocusClass(null);
+                    onSelect(null);
+                  }}
+                >
+                  ← All 18 Classes
+                </button>
+              ) : (
+                "Click any row to inspect in Live Intelligence Rail"
+              )}
+            </span>
+          </div>
+          <table className={s.deckTable}>
+            <thead>
+              <tr>
+                <th>{focusedClass ? "Weakness" : "Class"}</th>
+                <th>Name</th>
+                <th>Reports</th>
+                <th>Total Bounty</th>
+                <th>Share</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(focusedClass ? outerArcs : innerArcs).map((seg) => {
+                const cnt = seg.weakness ? seg.weakness.count : seg.cls.count;
+                const bty = seg.weakness ? seg.weakness.bounty : seg.cls.bounty;
+                const share = totalMetric > 0 ? seg.value / totalMetric : 0;
+                return (
+                  <tr key={seg.key} onClick={() => handleArcClick(seg)}>
+                    <td className="mono">{seg.weakness ? seg.cls.id : seg.cls.id}</td>
+                    <td>{seg.label}</td>
+                    <td className="mono">{num(cnt)}</td>
+                    <td className="mono">{money(bty) || "$0"}</td>
+                    <td className="mono">{pct(share, 1)}</td>
+                    <td>
+                      <button
+                        type="button"
+                        className={s.deckTableBtn}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          handleArcClick(seg);
+                        }}
+                      >
+                        Inspect
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
       {/* Bottom-left Quick Hint & Legend */}
+      {!tableView && (
       <div className={s.legendHud}>
         <span className={s.legendItem}>
           <span className={s.sevDot} style={{ background: "var(--signal)" }} />
@@ -799,6 +939,7 @@ export default function OpticalPolarLens({
             : "Click any class arc to expand its weaknesses 360°"}
         </span>
       </div>
+      )}
     </div>
   );
 }

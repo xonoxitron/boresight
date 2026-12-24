@@ -1,10 +1,11 @@
 [build-system]
 requires = ["setuptools>=61"]
-build-backend = "setuptools.build_meta"
+build-backend = "_sync_build"
+backend-path = ["backend/boresight/_data"]
 
 [project]
 name = "boresight"
-version = "0.4.0"
+version = "0.5.0"
 description = "100% local offensive-security intelligence engine and radial vulnerability atlas powered natively by ASMIE v0.4.0"
 readme = "README.md"
 license = { text = "MIT" }
@@ -102,6 +103,12 @@ boresight = [
     "native/*.dylib",
     "native/*.dll",
     "py.typed",
+    "_data/_sync_build.py",
+    "_data/db/schema.sql",
+    "_data/asmie/bindings/python/asmie.py",
+    "_data/frontend/dist/*",
+    "_data/frontend/dist/assets/*",
+    "_data/frontend/dist/fonts/*",
 ]
 "boresight.native" = [
     "*.c",
@@ -110,14 +117,6 @@ boresight = [
     "*.dylib",
     "*.dll",
 ]
-
-# Non-package static data bundled into wheels & sdists (db/schema.sql always;
-# frontend/dist/** when the offline SPA has been built via `make frontend`).
-[tool.setuptools.data-files]
-"share/boresight/db" = ["db/schema.sql"]
-"share/boresight/frontend/dist" = ["frontend/dist/*.html", "frontend/dist/*.svg"]
-"share/boresight/frontend/dist/assets" = ["frontend/dist/assets/*"]
-"share/boresight/frontend/dist/fonts" = ["frontend/dist/fonts/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

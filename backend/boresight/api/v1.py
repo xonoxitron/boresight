@@ -7,30 +7,33 @@ from __future__ import annotations
 import asyncio
 import functools
 import hashlib
+import hmac
+import html
 import importlib
 import inspect
+import io
 import json
+import logging
 import re
-import sqlite3
 import threading
 import time
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, AsyncIterator, Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Body, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .. import APP_NAME, __version__
 from ..core.custom_docs import delete_custom_doc, get_custom_doc, list_custom_docs, upsert_custom_doc
 from ..core.db import Database
-from ..core.taxonomy import class_of, guess_weakness
+from ..core.ecosystem import export_ecosystem
 from ..core.tools import INSTRUCTIONS, TOOLS, ToolError, ToolRuntime
 from ..core.workflows import MAX_ENRICH_BYTES, enrich_findings, hunt_target
 from ..engine import receipts as receipts_mod
 from ..engine.agent import (
-    build_finding_draft_md,
     delete_session,
     get_session_detail,
     list_sessions,
@@ -46,9 +49,55 @@ from ..engine.receipts import list_receipts, record_receipt, verify_session_chai
 _VALID_TRIAGE_TEMPLATES = ("h1", "bugcrowd", "intigriti", "jira", "ghsa")
 _VALID_ENGAGEMENT_STATUSES = ("active", "paused", "completed", "archived")
 _VALID_ARTIFACT_KINDS = ("hunt", "enrich", "triage", "report", "cve", "note", "session", "custom")
+_VALID_ECOSYSTEM_TARGETS = ("metamorph", "bounty-report-studio", "ebpf-sentinel")
 _SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _PRIORITY_RANK = {"P0-KEV": 4, "P0": 4, "P1-HIGH": 3, "P1": 3, "P2-MED": 2, "P2": 2, "P3-INFO": 1, "P3": 1}
 _SEV_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0, "none": 0}
+_PRIVATE_ALLOWED_SCOPES: FrozenSet[str] = frozenset({"write", "private", "admin"})
+_WIN_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_POSIX_HOST_PREFIX_RE = re.compile(r"^/(?:home|Users|var|opt|tmp|etc|run|srv)/")
+_AUDIT_LOGGER = logging.getLogger("boresight.audit")
+
+
+def _record_pool_timeout(request: Request) -> None:
+    metrics = getattr(request.app.state, "metrics", None)
+    inc_fn = getattr(metrics, "inc_asmie_pool_timeout", None)
+    if callable(inc_fn):
+        inc_fn()
+
+
+def _caller_has_private_scope(request: Request) -> bool:
+    if not bool(getattr(request.app.state, "auth_enabled", False)):
+        return True
+    scopes = getattr(request.state, "auth_scopes", frozenset())
+    return bool(scopes & _PRIVATE_ALLOWED_SCOPES)
+
+
+def _caller_is_admin(request: Request) -> bool:
+    if not bool(getattr(request.app.state, "auth_enabled", False)):
+        return True
+    scopes = getattr(request.state, "auth_scopes", frozenset())
+    return "admin" in scopes
+
+
+def _strip_host_paths(obj: Any, *, parent_key: str = "") -> Any:
+    """Recursively redact absolute host filesystem paths from health telemetry for non-admin callers."""
+    if isinstance(obj, dict):
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            out[k] = _strip_host_paths(v, parent_key=str(k).lower())
+        return out
+    if isinstance(obj, list):
+        return [_strip_host_paths(x, parent_key=parent_key) for x in obj]
+    if isinstance(obj, str):
+        s = obj.strip()
+        is_abs = s.startswith("/") or bool(_WIN_PATH_RE.match(s))
+        if is_abs and (
+            any(tok in parent_key for tok in ("path", "dir", "file", "root", "socket", "pack"))
+            or bool(_POSIX_HOST_PREFIX_RE.match(s))
+        ):
+            return Path(s).name or "redacted"
+    return obj
 
 
 def _now_iso() -> str:
@@ -127,7 +176,10 @@ class TriageBody(BaseModel):
     program: Optional[str] = Field(default=None, max_length=200)
     weakness: Optional[str] = Field(default=None, max_length=200)
     severity_claim: Optional[str] = Field(default=None, max_length=32)
+    cvss_vector: Optional[str] = Field(default=None, max_length=160)
+    cvss_score: Optional[float] = Field(default=None, ge=0.0, le=10.0)
     template: str = Field(default="h1", max_length=32)
+    engagement: Optional[str] = Field(default=None, max_length=128)
 
 
 class HuntBody(BaseModel):
@@ -184,6 +236,16 @@ class EngagementCreateBody(BaseModel):
     notes: Optional[str] = Field(default=None, max_length=50_000)
 
 
+class EngagementUpdateBody(BaseModel):
+    name: Optional[str] = Field(default=None, max_length=240)
+    title: Optional[str] = Field(default=None, max_length=240)
+    target: Optional[str] = Field(default=None, max_length=240)
+    program: Optional[str] = Field(default=None, max_length=200)
+    scope: Optional[Any] = None
+    status: Optional[str] = Field(default=None, max_length=32)
+    notes: Optional[str] = Field(default=None, max_length=50_000)
+
+
 class EngagementArtifactBody(BaseModel):
     kind: str = Field(default="custom", max_length=32)
     title: str = Field(..., min_length=1, max_length=400)
@@ -192,202 +254,69 @@ class EngagementArtifactBody(BaseModel):
     content_md: Optional[str] = Field(default=None, max_length=200_000)
 
 
+class ReceiptRotateBody(BaseModel):
+    label: Optional[str] = Field(default=None, max_length=64)
+
+
+class EcosystemExportBody(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    target_name: Optional[str] = Field(default=None, alias="target", max_length=200)
+    program: Optional[str] = Field(default=None, max_length=200)
+    vuln_class: Optional[str] = Field(default=None, max_length=100)
+    protection: Optional[str] = Field(default=None, max_length=100)
+    focus: Optional[str] = Field(default=None, max_length=240)
+    technologies: Optional[List[str]] = Field(default=None, max_length=15)
+    scenario: Optional[str] = Field(default=None, max_length=2000)
+    engagement: Optional[str] = Field(default=None, max_length=128)
+    limit: int = Field(default=3, ge=1, le=20)
+    validate_schema: bool = Field(default=True, alias="validate")
+
+
 # ---------------------------------------------------------------------------
-# Deterministic Triage & Diff Helpers (Graceful Peer Duck-Typing)
+# Diff Helpers (Policy Gate + Escalation Delta Normalization)
 # ---------------------------------------------------------------------------
 
 
-def _format_template_draft(
-    template: str,
-    *,
-    title: str,
-    description: str,
-    program: Optional[str],
-    verdict: Dict[str, Any],
-    neighbors: Sequence[Dict[str, Any]],
-    owasp_fixes: Sequence[Dict[str, Any]],
-    prog_profile: Optional[Dict[str, Any]],
-) -> str:
-    base_md = build_finding_draft_md(
-        title=title,
-        description=description,
-        program=program,
-        verdict=verdict,
-        neighbors=neighbors,
-        owasp_fixes=owasp_fixes,
-        prog_profile=prog_profile,
+def _normalize_escalated_item(item: Dict[str, Any], prev: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    d = dict(item)
+    prev_pri = d.get("previous_priority") or d.get("prev_priority") or (prev.get("priority") if prev else None)
+    cur_pri = d.get("priority")
+    prev_sev = d.get("previous_severity") or (
+        (prev.get("effective_severity") or prev.get("severity")) if prev else None
     )
-    tpl = (template or "h1").strip().lower()
-    if tpl == "h1":
-        return base_md
-    cwe = verdict.get("predicted_cwe") or "CWE-TBD"
-    sev = str(verdict.get("predicted_severity") or "medium").upper()
-    prog_lbl = program or (prog_profile["program"] if prog_profile else "Target")
-    if tpl == "jira":
-        return (
-            f"h1. [{sev}] {title.strip()}\n\n"
-            f"*Target:* {prog_lbl} | *Class:* {verdict.get('predicted_class_name')} ({cwe})\n"
-            f"*Pre-Flight Risk:* Duplicate {verdict['duplicate_risk']}% / Informative {verdict['informative_risk']}%\n\n"
-            f"h2. Summary\n{verdict.get('verdict_summary') or ''}\n\n"
-            f"h2. Reproduction\n{description.strip() or 'Add minimal PoC steps.'}\n\n"
-            + "h2. Acceptance Criteria & Remediation\n"
-            + "\n".join(f"* {s}" for s in (verdict.get("impact_strengthening_steps") or []))
-            + "\n"
-        )
-    if tpl == "ghsa":
-        return (
-            f"# GitHub Security Advisory Draft: {title.strip()}\n\n"
-            f"- **Affected Product / Target**: `{prog_lbl}`\n"
-            f"- **Severity**: `{sev}`\n"
-            f"- **Weakness**: `{cwe}` ({verdict.get('predicted_class_name')})\n\n"
-            f"## Impact\n{verdict.get('verdict_summary') or ''}\n\n"
-            f"## Technical Details\n{description.strip() or 'Describe root cause and PoC.'}\n\n"
-            f"## Patches & Workarounds\n"
-            + "\n".join(f"- {s}" for s in (verdict.get("impact_strengthening_steps") or []))
-            + "\n"
-        )
-    header_tag = "Bugcrowd VRT Submission" if tpl == "bugcrowd" else "Intigriti Researcher Submission"
-    return f"<!-- Template: {header_tag} -->\n{base_md}"
+    cur_sev = d.get("effective_severity") or d.get("severity")
+    prev_kev = bool(d.get("previous_kev_active")) if "previous_kev_active" in d else bool(prev.get("kev_active") if prev else False)
+    cur_kev = bool(d.get("kev_active"))
 
+    if prev_pri is not None:
+        d["previous_priority"] = prev_pri
+        d["prev_priority"] = prev_pri
+    if prev_sev is not None:
+        d["previous_severity"] = prev_sev
+    d["previous_kev_active"] = prev_kev
 
-def _run_deterministic_triage_sync(
-    rt: ToolRuntime,
-    *,
-    title: str,
-    description: str,
-    program: Optional[str],
-    weakness: Optional[str],
-    severity_claim: Optional[str],
-    template: str,
-) -> Dict[str, Any]:
-    """100% deterministic offline triage when local ASMIE LLM weights are absent."""
-    t0 = time.perf_counter()
-    query_text = f"{title} {description[:500]}".strip()
+    if "epss_delta" not in d and prev is not None:
+        p_epss = prev.get("max_epss_pct") if prev.get("max_epss_pct") is not None else prev.get("epss_pct")
+        c_epss = d.get("max_epss_pct") if d.get("max_epss_pct") is not None else d.get("epss_pct")
+        if p_epss is not None and c_epss is not None:
+            try:
+                d["epss_delta"] = round(float(c_epss) - float(p_epss), 2)
+            except (TypeError, ValueError):
+                pass
 
-    prog_hits = (
-        rt.search_engine.hybrid_search(query_text, scope="reports", mode="hybrid", program=program, limit=6)["results"]
-        if program
-        else []
-    )
-    global_hits = rt.search_engine.hybrid_search(query_text, scope="reports", mode="hybrid", limit=8)["results"]
-    seen_ids = {h["id"] for h in prog_hits}
-    neighbors = (prog_hits + [h for h in global_hits if h["id"] not in seen_ids])[:8]
-
-    rejected_precedents: List[Dict[str, Any]] = []
-    for st in ("duplicate", "informative", "na"):
-        try:
-            r = rt._search_reports(query=title[:120], program=program, status=st, in_writeups=True, limit=3)
-            for item in (r["reports"] + r["close"])[:2]:
-                rejected_precedents.append(item)
-        except Exception:
-            pass
-
-    eff_weak = weakness or guess_weakness(title) or None
-    cdef = class_of(eff_weak)
-    bounties = sorted(float(h["bounty_usd"]) for h in neighbors if h.get("bounty_usd"))
-    b_min = int(bounties[0]) if bounties else 0
-    b_med = int(bounties[len(bounties) // 2]) if bounties else 0
-    b_max = int(bounties[-1]) if bounties else 0
-
-    prog_profile: Optional[Dict[str, Any]] = None
-    if program:
-        try:
-            prog_profile = rt.execute(
-                "boresight_get_program_history",
-                {"program": program, "limit": 5},
-                caller="triage",
-                record_audit=False,
-            )["data"]
-        except ToolError:
-            prog_profile = None
-
-    top_sim = float(neighbors[0].get("semantic_score") or 0.0) if neighbors else 0.0
-    dup_risk = min(95, max(10, int(round(top_sim * 100)))) if top_sim > 0 else (
-        45 if any(x.get("status") == "Duplicate" for x in rejected_precedents) else 25
-    )
-    inf_risk = 55 if any(x.get("status") in ("Informative", "N/A") for x in rejected_precedents) else 25
-
-    pred_sev = (severity_claim or "").lower().strip()
-    if pred_sev not in ("none", "low", "medium", "high", "critical"):
-        sev_votes = [str(h.get("severity") or "").lower() for h in neighbors[:5] if h.get("severity")]
-        pred_sev = max(set(sev_votes), key=sev_votes.count) if sev_votes else "medium"
-        if pred_sev not in ("none", "low", "medium", "high", "critical"):
-            pred_sev = "medium"
-
-    pred_cwe = next((str(h["cwe_id"]) for h in neighbors if h.get("cwe_id")), "")
-    steps = [
-        "Include a minimal, deterministic reproduction script or raw HTTP request/response pair.",
-        "Demonstrate concrete security impact against real user data or privilege boundaries.",
-        "Differentiate root cause and affected endpoint from nearest disclosed reports.",
-    ]
-
-    verdict = {
-        "duplicate_risk": dup_risk,
-        "informative_risk": inf_risk,
-        "predicted_class": cdef.id,
-        "predicted_class_name": cdef.name,
-        "predicted_cwe": pred_cwe,
-        "predicted_severity": pred_sev,
-        "estimated_bounty_usd": {"min": b_min, "median": b_med, "max": b_max},
-        "verdict_summary": (
-            f"Deterministic corpus triage classified this finding as {cdef.name} ({pred_sev}) "
-            f"grounded in {len(neighbors)} nearest local precedents."
-        ),
-        "impact_strengthening_steps": steps,
-    }
-
-    owasp_fixes: List[Dict[str, Any]] = []
-    try:
-        owasp_res = rt.search_engine.hybrid_search(
-            f"{verdict['predicted_class_name']} {pred_cwe} {title[:120]}".strip(),
-            scope="techniques",
-            source="OWASP-CheatSheets",
-            mode="hybrid",
-            limit=3,
-        )
-        owasp_fixes = owasp_res.get("results", [])
-    except Exception:
-        owasp_fixes = []
-
-    draft_md = _format_template_draft(
-        template,
-        title=title,
-        description=description,
-        program=program,
-        verdict=verdict,
-        neighbors=neighbors,
-        owasp_fixes=owasp_fixes,
-        prog_profile=prog_profile,
-    )
-
-    dur_ms = int((time.perf_counter() - t0) * 1000)
-    receipt = record_receipt(
-        rt.db,
-        caller="triage",
-        tool_name="boresight_triage",
-        args={"title": title, "program": program, "weakness": weakness, "severity_claim": severity_claim, "template": template, "mode": "deterministic"},
-        result=verdict,
-        duration_ms=dur_ms,
-        summary=verdict["verdict_summary"][:512],
-    )
-
-    return {
-        **verdict,
-        "mode": "deterministic",
-        "template": template,
-        "finding_draft_md": draft_md,
-        "nearest_neighbors": neighbors,
-        "rejected_precedents": rejected_precedents[:6],
-        "program_profile": prog_profile,
-        "receipt": receipt,
-        "telemetry": {
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "latency_ms": dur_ms,
-            "decode_tok_per_sec": 0.0,
-            "model": "deterministic-corpus",
-        },
-    }
+    if not d.get("reason"):
+        reasons: List[str] = []
+        if cur_kev and not prev_kev:
+            reasons.append("Added to CISA KEV")
+        if prev_pri and cur_pri and str(prev_pri) != str(cur_pri):
+            reasons.append(f"Priority {prev_pri} -> {cur_pri}")
+        if prev_sev and cur_sev and str(prev_sev).lower() != str(cur_sev).lower():
+            reasons.append(f"Severity {prev_sev} -> {cur_sev}")
+        if d.get("epss_delta") is not None and float(d["epss_delta"]) > 0:
+            reasons.append(f"EPSS +{d['epss_delta']}%")
+        d["reason"] = "; ".join(reasons) if reasons else "Risk escalated"
+    return d
 
 
 def _finding_fingerprint(f: Dict[str, Any]) -> str:
@@ -451,29 +380,28 @@ def _run_enrich_diff_sync(
     wf_diff = getattr(wf_mod, "diff_findings", None)
     diff_out: Optional[Dict[str, Any]] = None
     if callable(wf_diff):
-        try:
-            sig = inspect.signature(wf_diff)
-            kwargs: Dict[str, Any] = {}
-            if "fail_on_new" in sig.parameters:
-                kwargs["fail_on_new"] = body.fail_on_new
-            if "fail_on" in sig.parameters:
-                kwargs["fail_on"] = body.fail_on
-            cand = wf_diff(base_res, curr_res, **kwargs)
-            if isinstance(cand, dict) and "new" in cand and "fixed" in cand:
-                diff_out = dict(cand)
-        except Exception:
-            diff_out = None
+        sig = inspect.signature(wf_diff)
+        kwargs: Dict[str, Any] = {}
+        if "fail_on_new" in sig.parameters:
+            kwargs["fail_on_new"] = body.fail_on_new
+        if "fail_on" in sig.parameters:
+            kwargs["fail_on"] = body.fail_on
+        if "epss_threshold_pct" in sig.parameters:
+            kwargs["epss_threshold_pct"] = body.epss_threshold_pct
+        cand = wf_diff(base_res, curr_res, **kwargs)
+        if isinstance(cand, dict) and "new" in cand and "fixed" in cand:
+            diff_out = dict(cand)
+
+    base_findings = list(base_res.get("findings") or [])
+    curr_findings = list(curr_res.get("findings") or [])
+    base_map: Dict[str, Dict[str, Any]] = {
+        str(f.get("fingerprint") or _finding_fingerprint(f)): f for f in base_findings
+    }
+    curr_map: Dict[str, Dict[str, Any]] = {
+        str(f.get("fingerprint") or _finding_fingerprint(f)): f for f in curr_findings
+    }
 
     if diff_out is None:
-        base_findings = list(base_res.get("findings") or [])
-        curr_findings = list(curr_res.get("findings") or [])
-        base_map: Dict[str, Dict[str, Any]] = {
-            str(f.get("fingerprint") or _finding_fingerprint(f)): f for f in base_findings
-        }
-        curr_map: Dict[str, Dict[str, Any]] = {
-            str(f.get("fingerprint") or _finding_fingerprint(f)): f for f in curr_findings
-        }
-
         new_items: List[Dict[str, Any]] = []
         escalated_items: List[Dict[str, Any]] = []
         persisting_items: List[Dict[str, Any]] = []
@@ -488,15 +416,21 @@ def _run_enrich_diff_sync(
                 c_pri = _PRIORITY_RANK.get(str(cf.get("priority") or "").upper(), 0)
                 b_sev = _SEV_RANK.get(str(bf.get("effective_severity") or bf.get("severity") or "").lower(), 0)
                 c_sev = _SEV_RANK.get(str(cf.get("effective_severity") or cf.get("severity") or "").lower(), 0)
-                if c_pri > b_pri or c_sev > b_sev:
+                b_kev = bool(bf.get("kev_active"))
+                c_kev = bool(cf.get("kev_active"))
+                if c_pri > b_pri or c_sev > b_sev or (c_kev and not b_kev):
                     escalated_items.append(
-                        {
-                            **cf,
-                            "fingerprint": fp,
-                            "diff_status": "ESCALATED",
-                            "previous_priority": bf.get("priority"),
-                            "previous_severity": bf.get("effective_severity") or bf.get("severity"),
-                        }
+                        _normalize_escalated_item(
+                            {
+                                **cf,
+                                "fingerprint": fp,
+                                "diff_status": "ESCALATED",
+                                "previous_priority": bf.get("priority"),
+                                "previous_severity": bf.get("effective_severity") or bf.get("severity"),
+                                "previous_kev_active": b_kev,
+                            },
+                            bf,
+                        )
                     )
                 else:
                     persisting_items.append({**cf, "fingerprint": fp, "diff_status": "PERSISTING"})
@@ -504,34 +438,6 @@ def _run_enrich_diff_sync(
         for fp, bf in base_map.items():
             if fp not in curr_map:
                 fixed_items.append({**bf, "fingerprint": fp, "diff_status": "FIXED"})
-
-        policy_passed = bool((curr_res.get("summary") or {}).get("policy_passed", True))
-        if body.fail_on_new and (len(new_items) > 0 or len(escalated_items) > 0):
-            policy_passed = False
-
-        md_lines = [
-            "# Boresight Scan Diff Report",
-            "",
-            f"- **Baseline findings**: {len(base_findings)}",
-            f"- **Current findings**: {len(curr_findings)}",
-            f"- **New**: {len(new_items)} | **Escalated**: {len(escalated_items)} | "
-            f"**Persisting**: {len(persisting_items)} | **Fixed**: {len(fixed_items)}",
-            f"- **Policy Gate**: `{'PASS' if policy_passed else 'FAIL'}` (fail_on={body.fail_on}, fail_on_new={body.fail_on_new})",
-        ]
-        if new_items:
-            md_lines.append("\n## New Findings")
-            for item in new_items[:25]:
-                md_lines.append(f"- **[{item.get('priority')}]** {item.get('title')} (`{item.get('target') or '-'}`)")
-        if escalated_items:
-            md_lines.append("\n## Escalated Findings")
-            for item in escalated_items[:25]:
-                md_lines.append(
-                    f"- **[{item.get('previous_priority')} -> {item.get('priority')}]** {item.get('title')}"
-                )
-        if fixed_items:
-            md_lines.append("\n## Fixed Findings")
-            for item in fixed_items[:25]:
-                md_lines.append(f"- ~~{item.get('title')}~~ (`{item.get('target') or '-'}`)")
 
         diff_out = {
             "summary": {
@@ -541,9 +447,10 @@ def _run_enrich_diff_sync(
                 "escalated_count": len(escalated_items),
                 "persisting_count": len(persisting_items),
                 "fixed_count": len(fixed_items),
-                "policy_passed": policy_passed,
                 "fail_on": body.fail_on,
                 "fail_on_new": body.fail_on_new,
+                "epss_threshold_pct": body.epss_threshold_pct,
+                "policy_passed": True,
             },
             "new": new_items,
             "escalated": escalated_items,
@@ -551,81 +458,105 @@ def _run_enrich_diff_sync(
             "fixed": fixed_items,
             "baseline_summary": base_res.get("summary"),
             "current_summary": curr_res.get("summary"),
-            "markdown": "\n".join(md_lines) + "\n",
         }
+
+    # Normalize escalated deltas & enforce fail_on + epss_threshold_pct + fail_on_new gates
+    diff_out["escalated"] = [
+        _normalize_escalated_item(item, base_map.get(str(item.get("fingerprint") or "")))
+        for item in (diff_out.get("escalated") or [])
+    ]
+    summary = dict(diff_out.get("summary") or {})
+    curr_summary = curr_res.get("summary") or {}
+    curr_violations = list(curr_summary.get("policy_violations") or [])
+    diff_violations = list(diff_out.get("policy_violations") or summary.get("policy_violations") or [])
+    seen_viol = {json.dumps(v, sort_keys=True, default=str) for v in diff_violations}
+    for v in curr_violations:
+        key = json.dumps(v, sort_keys=True, default=str)
+        if key not in seen_viol:
+            seen_viol.add(key)
+            diff_violations.append(v)
+
+    if body.fail_on_new:
+        for item in list(diff_out.get("new") or []) + list(diff_out.get("escalated") or []):
+            v_item = {
+                "rule_id": item.get("rule_id") or item.get("cve_id") or item.get("fingerprint"),
+                "title": item.get("title") or "Untitled finding",
+                "priority": item.get("priority") or "P3-INFO",
+                "severity": item.get("effective_severity") or item.get("severity") or "info",
+                "target": item.get("target") or "",
+                "reason": f"{item.get('diff_status', 'NEW')} finding triggered fail_on_new gate",
+            }
+            key = json.dumps(v_item, sort_keys=True, default=str)
+            if key not in seen_viol:
+                seen_viol.add(key)
+                diff_violations.append(v_item)
+
+    curr_policy_passed = bool(curr_summary.get("policy_passed", True))
+    diff_policy_passed = bool(summary.get("policy_passed", True))
+    if not curr_policy_passed:
+        diff_policy_passed = False
+    if body.fail_on_new and (len(diff_out.get("new") or []) > 0 or len(diff_out.get("escalated") or []) > 0):
+        diff_policy_passed = False
+    if diff_violations and (body.fail_on.strip().lower() != "none" or body.fail_on_new):
+        diff_policy_passed = False
+
+    summary["fail_on"] = body.fail_on
+    summary["fail_on_new"] = bool(body.fail_on_new)
+    summary["epss_threshold_pct"] = float(body.epss_threshold_pct)
+    summary["policy_passed"] = diff_policy_passed
+    summary["policy_violations"] = diff_violations
+    diff_out["summary"] = summary
+    diff_out["policy_violations"] = diff_violations
+    diff_out.setdefault("baseline_summary", base_res.get("summary"))
+    diff_out.setdefault("current_summary", curr_res.get("summary"))
+
+    if not diff_out.get("markdown"):
+        md_lines = [
+            "# Boresight Scan Diff Report",
+            "",
+            f"- **Baseline findings**: {summary.get('baseline_count', len(base_findings))}",
+            f"- **Current findings**: {summary.get('current_count', len(curr_findings))}",
+            f"- **New**: {summary.get('new_count', 0)} | **Escalated**: {summary.get('escalated_count', 0)} | "
+            f"**Persisting**: {summary.get('persisting_count', 0)} | **Fixed**: {summary.get('fixed_count', 0)}",
+            f"- **Policy Gate**: `{'PASS' if diff_policy_passed else 'FAIL'}` "
+            f"(fail_on={body.fail_on}, fail_on_new={body.fail_on_new}, epss_threshold_pct={body.epss_threshold_pct})",
+        ]
+        if diff_out.get("new"):
+            md_lines.append("\n## New Findings")
+            for item in diff_out["new"][:25]:
+                md_lines.append(f"- **[{item.get('priority')}]** {item.get('title')} (`{item.get('target') or '-'}`)")
+        if diff_out.get("escalated"):
+            md_lines.append("\n## Escalated Findings")
+            for item in diff_out["escalated"][:25]:
+                md_lines.append(
+                    f"- **[{item.get('previous_priority')} -> {item.get('priority')}]** {item.get('title')} ({item.get('reason')})"
+                )
+        if diff_out.get("fixed"):
+            md_lines.append("\n## Fixed Findings")
+            for item in diff_out["fixed"][:25]:
+                md_lines.append(f"- ~~{item.get('title')}~~ (`{item.get('target') or '-'}`)")
+        diff_out["markdown"] = "\n".join(md_lines) + "\n"
 
     rcpt = record_receipt(
         db,
         caller="rest",
         tool_name="boresight_enrich_diff",
-        args={"format": body.format, "fail_on": body.fail_on, "fail_on_new": body.fail_on_new},
-        result=diff_out.get("summary"),
+        args={
+            "format": body.format,
+            "fail_on": body.fail_on,
+            "fail_on_new": body.fail_on_new,
+            "epss_threshold_pct": body.epss_threshold_pct,
+        },
+        result={k: v for k, v in summary.items() if k != "policy_violations"},
         duration_ms=int((time.perf_counter() - t0) * 1000),
-        summary=f"Diff: +{diff_out['summary']['new_count']} new, {diff_out['summary']['escalated_count']} escalated, -{diff_out['summary']['fixed_count']} fixed",
+        summary=f"Diff: +{summary.get('new_count', 0)} new, {summary.get('escalated_count', 0)} escalated, -{summary.get('fixed_count', 0)} fixed",
     )
     return {**diff_out, "receipt": rcpt}
 
 
 # ---------------------------------------------------------------------------
-# Engagements Workspace Helpers (Aligned with #154 Schema + Fallback)
+# Engagements Workspace Helpers (Direct `db.*` Delegation)
 # ---------------------------------------------------------------------------
-
-
-def _table_exists(db: Database, table_name: str) -> bool:
-    try:
-        row = db.fetchone("SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?", (table_name,))
-        return row is not None
-    except Exception:
-        return False
-
-
-def _ensure_engagements_tables(db: Database) -> bool:
-    """Ensure engagements & engagement_artifacts exist on writable DBs; return False if missing on readonly DB."""
-    has_state = bool(getattr(db, "has_state_db", False))
-    state_ro = bool(getattr(db, "state_readonly", db.readonly)) if has_state else db.readonly
-    if state_ro:
-        if has_state and callable(getattr(db, "state_fetchone", None)):
-            try:
-                return db.state_fetchone("SELECT 1 FROM sqlite_master WHERE type='table' AND name='engagements'") is not None
-            except Exception:
-                return False
-        return _table_exists(db, "engagements")
-
-    ddl = """
-    CREATE TABLE IF NOT EXISTS engagements (
-      id         INTEGER PRIMARY KEY AUTOINCREMENT,
-      slug       TEXT UNIQUE NOT NULL,
-      name       TEXT NOT NULL,
-      target     TEXT,
-      program    TEXT,
-      scope_json TEXT,
-      status     TEXT NOT NULL DEFAULT 'active',
-      notes      TEXT,
-      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-    );
-    CREATE INDEX IF NOT EXISTS engagements_status ON engagements(status, updated_at DESC);
-    CREATE TABLE IF NOT EXISTS engagement_artifacts (
-      id              INTEGER PRIMARY KEY AUTOINCREMENT,
-      engagement_slug TEXT NOT NULL REFERENCES engagements(slug) ON DELETE CASCADE,
-      kind            TEXT NOT NULL,
-      title           TEXT NOT NULL,
-      ref_id          TEXT,
-      payload_json    TEXT,
-      content_md      TEXT,
-      content_sha256  TEXT,
-      created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-    );
-    CREATE INDEX IF NOT EXISTS engagement_artifacts_slug ON engagement_artifacts(engagement_slug, id DESC);
-    """
-    tx_fn = getattr(db, "state_write_tx", None) if has_state else None
-    ctx_mgr = tx_fn() if callable(tx_fn) else db.write_tx()
-    with ctx_mgr as conn:
-        for stmt in ddl.strip().split(";"):
-            s = stmt.strip()
-            if s:
-                conn.execute(s)
-    return True
 
 
 def _format_engagement_row(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -674,73 +605,22 @@ def _list_engagements(
     limit: int,
     offset: int,
 ) -> Dict[str, Any]:
-    fn = getattr(db, "list_engagements", None)
-    if callable(fn):
-        try:
-            res = fn(status=status, program=program, limit=limit, offset=offset)
-            if isinstance(res, dict) and "engagements" in res:
-                return {
-                    "total": int(res.get("total", len(res["engagements"]))),
-                    "engagements": [_format_engagement_row(x) for x in res["engagements"]],
-                }
-        except Exception:
-            pass
-
-    if not _ensure_engagements_tables(db):
-        return {"total": 0, "engagements": []}
-
-    where: List[str] = []
-    args: List[Any] = []
-    if status:
-        where.append("e.status = ?")
-        args.append(status)
-    if program:
-        where.append("lower(COALESCE(e.program, '')) LIKE ?")
-        args.append(f"%{program.lower()}%")
-    w_sql = ("WHERE " + " AND ".join(where)) if where else ""
-    total = int(db.fetchone(f"SELECT COUNT(*) AS n FROM engagements e {w_sql}", tuple(args))["n"])
-    rows = db.fetchall(
-        f"""
-        SELECT e.*,
-               (SELECT COUNT(*) FROM engagement_artifacts a WHERE a.engagement_slug = e.slug) AS artifact_count
-        FROM engagements e
-        {w_sql}
-        ORDER BY e.updated_at DESC, e.id DESC
-        LIMIT ? OFFSET ?
-        """,
-        tuple(args + [limit, offset]),
-    )
-    return {"total": total, "engagements": [_format_engagement_row(dict(r)) for r in rows]}
+    """Delegate directly to canonical `db.list_engagements(status=..., program=...)` with zero silent fallbacks."""
+    res = db.list_engagements(status=status, program=program, limit=limit, offset=offset)
+    return {
+        "total": int(res.get("total", len(res.get("engagements") or []))),
+        "engagements": [_format_engagement_row(x) for x in (res.get("engagements") or [])],
+    }
 
 
 def _get_engagement(db: Database, slug: str) -> Optional[Dict[str, Any]]:
-    fn = getattr(db, "get_engagement", None)
-    if callable(fn):
-        try:
-            res = fn(slug)
-            if res is None:
-                return None
-            if isinstance(res, dict):
-                raw_eng = res.get("engagement") if isinstance(res.get("engagement"), dict) else res
-                eng = _format_engagement_row(raw_eng)
-                arts = [_format_artifact_row(a) for a in (res.get("artifacts") or [])]
-                eng["artifact_count"] = len(arts)
-                return {**eng, "engagement": eng, "artifacts": arts}
-        except Exception:
-            pass
-
-    if not _ensure_engagements_tables(db):
+    res = db.get_engagement(slug)
+    if res is None:
         return None
-
-    row = db.fetchone("SELECT * FROM engagements WHERE slug = ?", (slug,))
-    if not row:
-        return None
-    arts_rows = db.fetchall(
-        "SELECT * FROM engagement_artifacts WHERE engagement_slug = ? ORDER BY id DESC",
-        (slug,),
-    )
-    arts = [_format_artifact_row(dict(r)) for r in arts_rows]
-    eng = _format_engagement_row({**dict(row), "artifact_count": len(arts)})
+    raw_eng = res.get("engagement") if isinstance(res.get("engagement"), dict) else res
+    eng = _format_engagement_row(raw_eng)
+    arts = [_format_artifact_row(a) for a in (res.get("artifacts") or [])]
+    eng["artifact_count"] = len(arts)
     return {**eng, "engagement": eng, "artifacts": arts}
 
 
@@ -755,49 +635,42 @@ def _upsert_engagement(db: Database, body: EngagementCreateBody) -> Dict[str, An
     if status not in _VALID_ENGAGEMENT_STATUSES:
         raise ValueError(f"status must be one of {', '.join(_VALID_ENGAGEMENT_STATUSES)}.")
 
-    fn = getattr(db, "upsert_engagement", None)
-    if callable(fn):
-        try:
-            res = fn(
-                slug=body.slug,
-                name=name,
-                target=body.target,
-                program=body.program,
-                scope=body.scope,
-                status=status,
-                notes=body.notes,
-            )
-            if isinstance(res, dict):
-                return _format_engagement_row(res)
-        except PermissionError:
-            raise
-        except Exception:
-            pass
+    res = db.upsert_engagement(
+        slug=body.slug,
+        name=name,
+        target=body.target,
+        program=body.program,
+        scope=body.scope,
+        status=status,
+        notes=body.notes,
+    )
+    return _format_engagement_row(res)
 
-    _ensure_engagements_tables(db)
-    now = _now_iso()
-    scope_json = json.dumps(body.scope, ensure_ascii=False) if body.scope is not None else None
-    tx_fn = getattr(db, "state_write_tx", None) if getattr(db, "has_state_db", False) else None
-    ctx_mgr = tx_fn() if callable(tx_fn) else db.write_tx()
-    with ctx_mgr as conn:
-        conn.execute(
-            """
-            INSERT INTO engagements (slug, name, target, program, scope_json, status, notes, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(slug) DO UPDATE SET
-                name = excluded.name,
-                target = excluded.target,
-                program = excluded.program,
-                scope_json = excluded.scope_json,
-                status = excluded.status,
-                notes = excluded.notes,
-                updated_at = excluded.updated_at
-            """,
-            (body.slug, name, body.target, body.program, scope_json, status, body.notes, now, now),
-        )
-    detail = _get_engagement(db, body.slug)
-    assert detail is not None
-    return detail["engagement"]
+
+def _update_engagement(db: Database, slug: str, body: EngagementUpdateBody) -> Optional[Dict[str, Any]]:
+    if db.readonly and not (getattr(db, "has_state_db", False) and not getattr(db, "state_readonly", True)):
+        raise PermissionError("Database is opened in read-only mode")
+
+    fields_set = set(body.model_fields_set)
+    eff_name = body.name if "name" in fields_set else (body.title if "title" in fields_set else None)
+    if eff_name is not None and not eff_name.strip():
+        raise ValueError("name must be non-empty.")
+    eff_status: Optional[str] = None
+    if "status" in fields_set and body.status is not None:
+        eff_status = body.status.strip().lower()
+        if eff_status not in _VALID_ENGAGEMENT_STATUSES:
+            raise ValueError(f"status must be one of {', '.join(_VALID_ENGAGEMENT_STATUSES)}.")
+
+    res = db.update_engagement(
+        slug,
+        name=eff_name,
+        target=body.target if "target" in fields_set else None,
+        program=body.program if "program" in fields_set else None,
+        scope=body.scope if "scope" in fields_set else None,
+        status=eff_status,
+        notes=body.notes if "notes" in fields_set else None,
+    )
+    return _format_engagement_row(res) if isinstance(res, dict) else None
 
 
 def _add_engagement_artifact(db: Database, slug: str, body: EngagementArtifactBody) -> Optional[Dict[str, Any]]:
@@ -808,85 +681,504 @@ def _add_engagement_artifact(db: Database, slug: str, body: EngagementArtifactBo
     if kind not in _VALID_ARTIFACT_KINDS:
         raise ValueError(f"kind must be one of {', '.join(_VALID_ARTIFACT_KINDS)}.")
 
-    existing = _get_engagement(db, slug)
-    if existing is None:
-        return None
-
-    fn = getattr(db, "add_engagement_artifact", None)
-    if callable(fn):
-        try:
-            res = fn(
-                slug,
-                kind=kind,
-                title=body.title.strip(),
-                ref_id=body.ref_id,
-                payload=body.payload,
-                content_md=body.content_md,
-            )
-            if isinstance(res, dict):
-                return _format_artifact_row(res)
-        except PermissionError:
-            raise
-        except Exception:
-            pass
-
-    _ensure_engagements_tables(db)
-    now = _now_iso()
-    payload_json = json.dumps(body.payload, ensure_ascii=False, default=str) if body.payload is not None else None
-    hash_src = (body.content_md or payload_json or body.title).encode("utf-8", errors="replace")
-    digest = hashlib.sha256(hash_src).hexdigest()
-    tx_fn = getattr(db, "state_write_tx", None) if getattr(db, "has_state_db", False) else None
-    ctx_mgr = tx_fn() if callable(tx_fn) else db.write_tx()
-    with ctx_mgr as conn:
-        cur = conn.execute(
-            """
-            INSERT INTO engagement_artifacts (
-                engagement_slug, kind, title, ref_id, payload_json, content_md, content_sha256, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (slug, kind, body.title.strip(), body.ref_id, payload_json, body.content_md, digest, now),
+    try:
+        res = db.add_engagement_artifact(
+            slug,
+            kind=kind,
+            title=body.title.strip(),
+            ref_id=body.ref_id,
+            payload=body.payload,
+            content_md=body.content_md,
         )
-        art_id = int(cur.lastrowid)
-        conn.execute("UPDATE engagements SET updated_at = ? WHERE slug = ?", (now, slug))
-    row = db.fetchone("SELECT * FROM engagement_artifacts WHERE id = ?", (art_id,))
-    return _format_artifact_row(dict(row)) if row else None
+    except KeyError:
+        return None
+    return _format_artifact_row(res)
 
 
 def _delete_engagement(db: Database, slug: str) -> bool:
     if db.readonly and not (getattr(db, "has_state_db", False) and not getattr(db, "state_readonly", True)):
         raise PermissionError("Database is opened in read-only mode")
-
-    fn = getattr(db, "delete_engagement", None)
-    if callable(fn):
-        try:
-            return bool(fn(slug))
-        except PermissionError:
-            raise
-        except Exception:
-            pass
-
-    if not _ensure_engagements_tables(db):
-        return False
-    tx_fn = getattr(db, "state_write_tx", None) if getattr(db, "has_state_db", False) else None
-    ctx_mgr = tx_fn() if callable(tx_fn) else db.write_tx()
-    with ctx_mgr as conn:
-        cur = conn.execute("DELETE FROM engagements WHERE slug = ?", (slug,))
-        return cur.rowcount > 0
+    return bool(db.delete_engagement(slug))
 
 
 def _delete_engagement_artifact(db: Database, slug: str, artifact_id: int) -> bool:
     if db.readonly and not (getattr(db, "has_state_db", False) and not getattr(db, "state_readonly", True)):
         raise PermissionError("Database is opened in read-only mode")
-    if not _ensure_engagements_tables(db):
-        return False
-    tx_fn = getattr(db, "state_write_tx", None) if getattr(db, "has_state_db", False) else None
-    ctx_mgr = tx_fn() if callable(tx_fn) else db.write_tx()
-    with ctx_mgr as conn:
-        cur = conn.execute(
-            "DELETE FROM engagement_artifacts WHERE engagement_slug = ? AND id = ?",
-            (slug, int(artifact_id)),
+    return bool(db.delete_engagement_artifact(slug, int(artifact_id)))
+
+
+# ---------------------------------------------------------------------------
+# Signed Offline Engagement Evidence Bundle Builder (`.zip`)
+# ---------------------------------------------------------------------------
+
+_VERIFY_BUNDLE_PY = '''#!/usr/bin/env python3
+"""Zero-dependency standalone verifier for Boresight signed offline evidence bundles.
+
+Usage:
+    python3 verify_bundle.py
+    python3 verify_bundle.py --zip boresight-engagement-demo-bundle.zip
+    python3 verify_bundle.py --key-file /path/to/.receipt_key
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import json
+import sys
+import zipfile
+from pathlib import Path
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _load_files(bundle_dir: Path | None, zip_path: Path | None) -> dict[str, bytes]:
+    files: dict[str, bytes] = {}
+    if zip_path is not None:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for info in zf.infolist():
+                if not info.is_dir():
+                    files[info.filename] = zf.read(info.filename)
+        return files
+    assert bundle_dir is not None
+    for p in sorted(bundle_dir.rglob("*")):
+        if p.is_file():
+            files[p.relative_to(bundle_dir).as_posix()] = p.read_bytes()
+    return files
+
+
+def verify_bundle(files: dict[str, bytes], key_file: Path | None = None) -> int:
+    if "SHA256SUMS" not in files:
+        print("FAIL: SHA256SUMS missing from bundle", file=sys.stderr)
+        return 1
+
+    checked = 0
+    errors: list[str] = []
+    for raw_line in files["SHA256SUMS"].decode("utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            errors.append(f"Malformed SHA256SUMS line: {line!r}")
+            continue
+        expected_hex, rel_name = parts[0].lower(), parts[1].lstrip("*").strip()
+        if rel_name not in files:
+            errors.append(f"Missing file listed in SHA256SUMS: {rel_name}")
+            continue
+        actual_hex = _sha256_bytes(files[rel_name])
+        if not hmac.compare_digest(actual_hex, expected_hex):
+            errors.append(f"SHA-256 mismatch for {rel_name}: expected {expected_hex}, got {actual_hex}")
+        checked += 1
+
+    if "bundle_manifest.json" in files:
+        try:
+            manifest = json.loads(files["bundle_manifest.json"].decode("utf-8"))
+        except Exception as exc:
+            errors.append(f"Invalid bundle_manifest.json: {exc}")
+            manifest = {}
+        for fname, meta in (manifest.get("files") or {}).items():
+            if fname not in files:
+                errors.append(f"Manifest file missing: {fname}")
+                continue
+            exp_h = str(meta.get("sha256") or "").lower()
+            act_h = _sha256_bytes(files[fname])
+            if exp_h and not hmac.compare_digest(act_h, exp_h):
+                errors.append(f"Manifest digest mismatch for {fname}")
+
+        if key_file is not None and manifest.get("signed") and manifest.get("bundle_hmac_sha256"):
+            raw_key = key_file.read_bytes()
+            signing_payload = json.dumps(
+                {
+                    "schema": manifest.get("schema"),
+                    "engagement_slug": manifest.get("engagement_slug"),
+                    "generated_at": manifest.get("generated_at"),
+                    "files": manifest.get("files"),
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            exp_mac = hmac.new(raw_key, signing_payload, hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(exp_mac, str(manifest["bundle_hmac_sha256"])):
+                errors.append("HMAC-SHA256 bundle signature verification FAILED")
+
+    if errors:
+        for e in errors:
+            print(f"FAIL: {e}", file=sys.stderr)
+        return 1
+
+    print(f"OK: verified {checked} file(s) in Boresight evidence bundle.")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Verify a Boresight signed offline evidence bundle.")
+    ap.add_argument("--zip", dest="zip_path", type=Path, default=None, help="Path to bundle .zip archive")
+    ap.add_argument("--dir", dest="bundle_dir", type=Path, default=None, help="Path to extracted bundle directory")
+    ap.add_argument("--key-file", dest="key_file", type=Path, default=None, help="Optional .receipt_key for HMAC check")
+    args = ap.parse_args()
+    bundle_dir = args.bundle_dir or (None if args.zip_path else Path(__file__).resolve().parent)
+    files = _load_files(bundle_dir, args.zip_path)
+    return verify_bundle(files, key_file=args.key_file)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+def _build_engagement_bundle_zip(db: Database, slug: str) -> Optional[Tuple[bytes, str]]:
+    """Build a deterministic, signed, zero-CDN offline evidence bundle `.zip` for an engagement."""
+    detail = _get_engagement(db, slug)
+    if detail is None:
+        return None
+    eng = detail["engagement"]
+    artifacts: List[Dict[str, Any]] = list(detail.get("artifacts") or [])
+    generated_at = _now_iso()
+
+    # Collect receipt verification + recent receipts
+    receipt_verify = _verify_receipts(db, session_id=None)
+    receipts_listing = list_receipts(db, limit=200, offset=0)
+    receipt_rows = list(receipts_listing.get("receipts") or receipts_listing.get("rows") or [])
+
+    # Aggregate SARIF 2.1.0 results from pinned enrich/triage artifacts
+    sarif_results: List[Dict[str, Any]] = []
+    sarif_rules: Dict[str, Dict[str, Any]] = {}
+    kind_counts: Dict[str, int] = {}
+    priority_counts: Dict[str, int] = {"P0-KEV": 0, "P1-HIGH": 0, "P2-MED": 0, "P3-INFO": 0}
+
+    for art in artifacts:
+        k = str(art.get("kind") or "custom")
+        kind_counts[k] = kind_counts.get(k, 0) + 1
+        payload = art.get("payload")
+        if isinstance(payload, dict):
+            # Pull embedded SARIF runs if present
+            if isinstance(payload.get("sarif"), dict):
+                for run in payload["sarif"].get("runs") or []:
+                    if isinstance(run, dict):
+                        for res in run.get("results") or []:
+                            if isinstance(res, dict):
+                                sarif_results.append(res)
+            # Pull enriched findings list
+            findings = payload.get("findings")
+            if isinstance(findings, list):
+                for f in findings:
+                    if not isinstance(f, dict):
+                        continue
+                    pri = str(f.get("priority") or "P3-INFO").upper()
+                    if pri in priority_counts:
+                        priority_counts[pri] += 1
+                    rid = str(f.get("rule_id") or f.get("cve_id") or f.get("fingerprint") or "boresight-finding")
+                    if rid not in sarif_rules:
+                        sarif_rules[rid] = {
+                            "id": rid,
+                            "name": str(f.get("title") or rid)[:120],
+                            "shortDescription": {"text": str(f.get("title") or rid)[:240]},
+                        }
+                    if not payload.get("sarif"):
+                        sev = str(f.get("effective_severity") or f.get("severity") or "info").lower()
+                        level = "error" if sev in ("critical", "high") else ("warning" if sev == "medium" else "note")
+                        sarif_results.append(
+                            {
+                                "ruleId": rid,
+                                "level": level,
+                                "message": {"text": str(f.get("title") or rid)},
+                                "locations": [
+                                    {"physicalLocation": {"artifactLocation": {"uri": str(f.get("target") or slug)}}}
+                                ],
+                            }
+                        )
+
+    sarif_doc = {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": APP_NAME,
+                        "version": __version__,
+                        "rules": list(sarif_rules.values()),
+                    }
+                },
+                "results": sarif_results,
+            }
+        ],
+    }
+
+    # 1. Executive Markdown
+    md_lines: List[str] = [
+        f"# {eng['name']} - Offline Evidence Bundle",
+        "",
+        "| Field | Value |",
+        "| :--- | :--- |",
+        f"| **Engagement Slug** | `{eng['slug']}` |",
+        f"| **Status** | `{eng.get('status', 'active')}` |",
+        f"| **Target** | `{eng.get('target') or '-'}` |",
+        f"| **Program** | `{eng.get('program') or '-'}` |",
+        f"| **Pinned Artifacts** | {len(artifacts)} |",
+        f"| **Receipt Chain** | `{'VALID' if receipt_verify.get('ok') else 'INVALID'}` ({receipt_verify.get('checked', 0)} checked) |",
+        f"| **Generated (UTC)** | `{generated_at}` |",
+        "",
+    ]
+    if eng.get("notes"):
+        md_lines.extend(["## Operator Notes", "", str(eng["notes"]).strip(), ""])
+    md_lines.extend(
+        [
+            "## Artifact Inventory",
+            "",
+            "| # | Kind | Title | Ref ID | SHA-256 (16) | Created |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- |",
+        ]
+    )
+    for art in artifacts:
+        sha16 = str(art.get("content_sha256") or "")[:16] or "-"
+        t_clean = str(art.get("title") or "").replace("|", "\\|")
+        md_lines.append(
+            f"| {art.get('id', '-')} | `{art.get('kind', 'custom')}` | {t_clean} | `{art.get('ref_id') or '-'}` | `{sha16}` | `{art.get('created_at') or '-'}` |"
         )
-        return cur.rowcount > 0
+    if not artifacts:
+        md_lines.append("| - | - | No pinned artifacts yet. | - | - | - |")
+
+    for art in artifacts:
+        if art.get("content_md"):
+            md_lines.extend(
+                [
+                    "",
+                    f"## Artifact #{art.get('id')}: {art.get('title')} (`{art.get('kind')}`)",
+                    "",
+                    str(art["content_md"]).strip(),
+                ]
+            )
+    executive_md = "\n".join(md_lines).strip() + "\n"
+
+    # 2. Self-contained Print-Styled Zero-CDN HTML (with inline SVG bar chart)
+    esc = html.escape
+    max_bar = max(1, max(kind_counts.values(), default=1), max(priority_counts.values(), default=1))
+    svg_bars: List[str] = []
+    bar_items = [(k, v) for k, v in sorted(kind_counts.items())] or [("artifacts", 0)]
+    y_pos = 16
+    for lbl, cnt in bar_items[:8]:
+        w = max(4, int(220 * (cnt / max_bar))) if cnt > 0 else 4
+        svg_bars.append(
+            f'<text x="0" y="{y_pos + 12}" fill="#334155" font-size="11" font-family="monospace">{esc(lbl)}</text>'
+            f'<rect x="100" y="{y_pos}" width="{w}" height="14" rx="2" fill="#e05320" />'
+            f'<text x="{108 + w}" y="{y_pos + 11}" fill="#0f172a" font-size="11" font-family="monospace">{cnt}</text>'
+        )
+        y_pos += 22
+    svg_chart = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="380" height="{max(44, y_pos + 6)}" '
+        f'viewBox="0 0 380 {max(44, y_pos + 6)}" role="img" aria-label="Pinned artifact distribution">'
+        + "".join(svg_bars)
+        + "</svg>"
+    )
+    art_rows_html = "".join(
+        f"<tr><td>{esc(str(a.get('id', '-')))}</td><td><code>{esc(str(a.get('kind', 'custom')))}</code></td>"
+        f"<td>{esc(str(a.get('title', '')))}</td><td><code>{esc(str(a.get('ref_id') or '-'))}</code></td>"
+        f"<td><code>{esc(str(a.get('content_sha256') or '')[:16] or '-')}</code></td></tr>"
+        for a in artifacts
+    ) or '<tr><td colspan="5">No pinned artifacts recorded.</td></tr>'
+
+    executive_html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{esc(eng['name'])} - Boresight Evidence Bundle</title>
+<style>
+  :root {{ --ink: #0f172a; --muted: #475569; --line: #cbd5e1; --bg: #ffffff; --panel: #f8fafc; --accent: #c2410c; }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; padding: 28px; background: var(--bg); color: var(--ink); font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif; line-height: 1.5; }}
+  main {{ max-width: 920px; margin: 0 auto; }}
+  h1 {{ margin: 0 0 6px; font-size: 1.6rem; }}
+  h2 {{ margin: 24px 0 8px; font-size: 1.05rem; color: var(--accent); text-transform: uppercase; letter-spacing: 0.06em; }}
+  .meta {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin: 16px 0 20px; }}
+  .card {{ background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; }}
+  .card b {{ display: block; font-size: 0.72rem; text-transform: uppercase; color: var(--muted); }}
+  table {{ width: 100%; border-collapse: collapse; margin-top: 8px; }}
+  th, td {{ text-align: left; padding: 8px 10px; border: 1px solid var(--line); font-size: 0.86rem; vertical-align: top; }}
+  th {{ background: var(--panel); font-size: 0.76rem; text-transform: uppercase; color: var(--muted); }}
+  pre {{ white-space: pre-wrap; background: var(--panel); border: 1px solid var(--line); padding: 12px; border-radius: 6px; font-size: 0.84rem; }}
+  code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.84rem; }}
+  @media print {{
+    body {{ padding: 0; }}
+    .card, table, pre {{ break-inside: avoid; }}
+  }}
+</style>
+</head>
+<body>
+<main>
+  <h1>{esc(eng['name'])}</h1>
+  <p style="color: var(--muted); margin: 0;">Offline Evidence Bundle generated by {esc(APP_NAME)} v{esc(__version__)} at {esc(generated_at)}</p>
+  <div class="meta">
+    <div class="card"><b>Slug</b><code>{esc(eng['slug'])}</code></div>
+    <div class="card"><b>Status</b><code>{esc(str(eng.get('status') or 'active'))}</code></div>
+    <div class="card"><b>Target</b><code>{esc(str(eng.get('target') or '-'))}</code></div>
+    <div class="card"><b>Program</b><code>{esc(str(eng.get('program') or '-'))}</code></div>
+    <div class="card"><b>Artifacts</b>{len(artifacts)}</div>
+    <div class="card"><b>Receipt Chain</b>{'VALID' if receipt_verify.get('ok') else 'INVALID'} ({int(receipt_verify.get('checked', 0))})</div>
+  </div>
+  <h2>Artifact Distribution</h2>
+  <div>{svg_chart}</div>
+  <h2>Pinned Artifacts</h2>
+  <table>
+    <thead><tr><th>ID</th><th>Kind</th><th>Title</th><th>Ref</th><th>SHA-256</th></tr></thead>
+    <tbody>{art_rows_html}</tbody>
+  </table>
+  {f'<h2>Operator Notes</h2><pre>{esc(str(eng["notes"]))}</pre>' if eng.get('notes') else ''}
+</main>
+</body>
+</html>
+"""
+
+    engagement_json = json.dumps(
+        {"engagement": eng, "artifacts": artifacts, "generated_at": generated_at},
+        indent=2,
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    ) + "\n"
+    sarif_json = json.dumps(sarif_doc, indent=2, sort_keys=True, ensure_ascii=False, default=str) + "\n"
+    receipts_json = json.dumps(
+        {"verification": receipt_verify, "receipts": receipt_rows, "generated_at": generated_at},
+        indent=2,
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    ) + "\n"
+
+    payload_files: Dict[str, bytes] = {
+        "engagement.json": engagement_json.encode("utf-8"),
+        "executive_report.html": executive_html.encode("utf-8"),
+        "executive_report.md": executive_md.encode("utf-8"),
+        "findings.sarif.json": sarif_json.encode("utf-8"),
+        "receipts_ledger.json": receipts_json.encode("utf-8"),
+    }
+
+    manifest_files_meta = {
+        name: {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+        for name, data in sorted(payload_files.items())
+    }
+
+    # Sign bundle manifest with local receipt HMAC key when present
+    key_id: Optional[str] = None
+    bundle_hmac: Optional[str] = None
+    try:
+        key_path = receipts_mod._key_path_for(db)
+        active_kid, keys = receipts_mod.load_keyring(
+            key_path,
+            readonly=bool(getattr(db, "state_readonly", db.readonly)),
+            create_if_missing=not bool(getattr(db, "state_readonly", db.readonly)),
+        )
+        if active_kid and active_kid in keys:
+            key_id = active_kid
+            signing_payload = json.dumps(
+                {
+                    "schema": "boresight-evidence-bundle-v1",
+                    "engagement_slug": eng["slug"],
+                    "generated_at": generated_at,
+                    "files": manifest_files_meta,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            bundle_hmac = hmac.new(keys[active_kid], signing_payload, hashlib.sha256).hexdigest()
+    except Exception:
+        key_id = None
+        bundle_hmac = None
+
+    manifest_doc = {
+        "schema": "boresight-evidence-bundle-v1",
+        "product": APP_NAME,
+        "version": __version__,
+        "engagement_slug": eng["slug"],
+        "generated_at": generated_at,
+        "signed": bundle_hmac is not None,
+        "key_id": key_id,
+        "bundle_hmac_sha256": bundle_hmac,
+        "files": manifest_files_meta,
+    }
+    manifest_bytes = (json.dumps(manifest_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+    payload_files["bundle_manifest.json"] = manifest_bytes
+
+    sums_lines = [
+        f"{hashlib.sha256(payload_files[name]).hexdigest()}  {name}"
+        for name in sorted(payload_files.keys())
+    ]
+    payload_files["SHA256SUMS"] = ("\n".join(sums_lines) + "\n").encode("utf-8")
+    payload_files["verify_bundle.py"] = _VERIFY_BUNDLE_PY.encode("utf-8")
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name in sorted(payload_files.keys()):
+            zi = zipfile.ZipInfo(filename=name, date_time=(2025, 1, 1, 0, 0, 0))
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.external_attr = (0o755 if name == "verify_bundle.py" else 0o644) << 16
+            zf.writestr(zi, payload_files[name])
+
+    filename = f"boresight-engagement-{eng['slug']}-bundle.zip"
+    return buf.getvalue(), filename
+
+
+# ---------------------------------------------------------------------------
+# Ecosystem Interoperability Export Helper (`core/ecosystem.py`)
+# ---------------------------------------------------------------------------
+
+
+def _run_ecosystem_export_sync(
+    rt: ToolRuntime,
+    db: Database,
+    target_tool: str,
+    body: EcosystemExportBody,
+) -> Dict[str, Any]:
+    """Export schema-validated xonoxitron ecosystem payload via `boresight.core.ecosystem`."""
+    t0 = time.perf_counter()
+    clean_target = (target_tool or "").strip().lower()
+    if clean_target not in _VALID_ECOSYSTEM_TARGETS:
+        raise ValueError(
+            f"Unsupported export target '{target_tool}'. Expected one of: {', '.join(_VALID_ECOSYSTEM_TARGETS)}."
+        )
+
+    subject = (body.program or body.target_name or "").strip()
+    if not subject and body.engagement:
+        eng = _get_engagement(db, body.engagement)
+        if eng:
+            subject = str(eng.get("program") or eng.get("target") or eng.get("name") or "").strip()
+    if not subject:
+        subject = "Shopify"
+
+    eff_class = (body.vuln_class or body.focus or "SSRF").strip() or "SSRF"
+    eff_scenario = (
+        body.scenario
+        or body.focus
+        or f"{eff_class} security assessment and prior-art synthesis for {subject}"
+    ).strip()
+    eff_protection = (body.protection or eff_class.lower()).strip() or "ssrf"
+
+    out = export_ecosystem(
+        rt,
+        clean_target,
+        program=subject,
+        scenario=eff_scenario,
+        vuln_class=eff_class,
+        protection=eff_protection,
+        technologies=body.technologies,
+        limit=body.limit,
+        validate=body.validate_schema,
+    )
+
+    rcpt = record_receipt(
+        db,
+        caller="rest",
+        tool_name=f"boresight_export_{clean_target.replace('-', '_')}",
+        args={"target": clean_target, "program": subject, "vuln_class": eff_class},
+        result={"target": clean_target, "schema": out.get("schema") if isinstance(out, dict) else None},
+        duration_ms=int((time.perf_counter() - t0) * 1000),
+        summary=f"Exported {clean_target} payload for {subject}",
+    )
+    return {**out, "receipt": rcpt}
 
 
 # ---------------------------------------------------------------------------
@@ -1119,6 +1411,12 @@ def build_v1_router() -> APIRouter:
     async def semantic_search_post(body: SemanticSearchBody, request: Request) -> Dict[str, Any]:
         if not body.query.strip():
             raise HTTPException(status_code=400, detail="query must be non-empty.")
+        if body.scope.strip().lower() == "custom_docs" and not _caller_has_private_scope(request):
+            raise HTTPException(
+                status_code=403,
+                detail="API token lacks required 'write', 'private', or 'admin' scope for custom_docs.",
+                headers={"WWW-Authenticate": 'Bearer realm="boresight", error="insufficient_scope", scope="private"'},
+            )
         se: HybridSearchEngine = request.app.state.search_engine
         db: Database = request.app.state.db
 
@@ -1209,6 +1507,14 @@ def build_v1_router() -> APIRouter:
         if not llm.available:
             raise HTTPException(status_code=503, detail="Local ASMIE LLM model files are not available.")
 
+        read_ex = getattr(request.app.state, "read_executor", None)
+        ask_extra: Dict[str, Any] = {}
+        try:
+            if "read_executor" in inspect.signature(run_ask_stream).parameters:
+                ask_extra["read_executor"] = read_ex
+        except Exception:
+            pass
+
         if body.stream:
             async def _gen() -> AsyncIterator[str]:
                 cancel = threading.Event()
@@ -1226,9 +1532,12 @@ def build_v1_router() -> APIRouter:
                         max_tokens=body.max_tokens,
                         temperature=body.temperature,
                         cancel_event=cancel,
+                        **ask_extra,
                     ):
                         if cancel.is_set():
                             break
+                        if ev["event"] == "error" and isinstance(ev.get("data"), dict) and ev["data"].get("code") == "pool_timeout":
+                            _record_pool_timeout(request)
                         yield _sse_event(ev["event"], ev["data"])
                 finally:
                     cancel.set()
@@ -1251,8 +1560,10 @@ def build_v1_router() -> APIRouter:
                 max_tokens=body.max_tokens,
                 temperature=body.temperature,
                 cancel_event=cancel,
+                **ask_extra,
             )
         except AsmiePoolTimeoutError as exc:
+            _record_pool_timeout(request)
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         finally:
             cancel.set()
@@ -1264,6 +1575,12 @@ def build_v1_router() -> APIRouter:
     async def agent_run(body: AgentRunBody, request: Request) -> Any:
         if not body.prompt.strip():
             raise HTTPException(status_code=400, detail="prompt must be non-empty.")
+        if body.allow_private_docs and not _caller_has_private_scope(request):
+            raise HTTPException(
+                status_code=403,
+                detail="API token lacks required 'write', 'private', or 'admin' scope for allow_private_docs=True.",
+                headers={"WWW-Authenticate": 'Bearer realm="boresight", error="insufficient_scope", scope="private"'},
+            )
         rt: ToolRuntime = request.app.state.tools
         llm: AsmieRuntime = request.app.state.llm
         if not llm.available:
@@ -1271,8 +1588,11 @@ def build_v1_router() -> APIRouter:
 
         extra_kw: Dict[str, Any] = {}
         try:
-            if "allow_private_docs" in inspect.signature(run_agent_stream).parameters:
+            agent_params = inspect.signature(run_agent_stream).parameters
+            if "allow_private_docs" in agent_params:
                 extra_kw["allow_private_docs"] = body.allow_private_docs
+            if "read_executor" in agent_params:
+                extra_kw["read_executor"] = getattr(request.app.state, "read_executor", None)
         except Exception:
             pass
 
@@ -1296,6 +1616,8 @@ def build_v1_router() -> APIRouter:
                     ):
                         if cancel.is_set():
                             break
+                        if ev["event"] == "error" and isinstance(ev.get("data"), dict) and ev["data"].get("code") == "pool_timeout":
+                            _record_pool_timeout(request)
                         yield _sse_event(ev["event"], ev["data"])
                 finally:
                     cancel.set()
@@ -1326,9 +1648,12 @@ def build_v1_router() -> APIRouter:
                 elif ev["event"] == "done":
                     done_payload = ev["data"]
                 elif ev["event"] == "error":
+                    if ev["data"].get("code") == "pool_timeout":
+                        _record_pool_timeout(request)
                     status = 503 if ev["data"].get("code") == "pool_timeout" else 500
                     raise HTTPException(status_code=status, detail=ev["data"]["error"])
         except AsmiePoolTimeoutError as exc:
+            _record_pool_timeout(request)
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         finally:
             cancel.set()
@@ -1388,7 +1713,38 @@ def build_v1_router() -> APIRouter:
     ) -> Dict[str, Any]:
         return await _run_read(request, _verify_receipts, request.app.state.db, session_id)
 
-    # ---- Pre-Submission Triage (LLM + Deterministic Fallback + Templates + Disconnect Cancel) ----
+    @router.post("/receipts/rotate")
+    async def receipts_rotate(
+        request: Request,
+        body: Optional[ReceiptRotateBody] = Body(default=None),
+    ) -> Dict[str, Any]:
+        label = body.label if body is not None else None
+        try:
+            res = await _run_read(request, receipts_mod.rotate_key, db=request.app.state.db, label=label)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        _AUDIT_LOGGER.info(
+            "receipt_key_rotated",
+            extra={
+                "structured": {
+                    "event": "receipt_key_rotated",
+                    "key_id": res.get("key_id"),
+                    "previous_key_id": res.get("previous_key_id"),
+                    "token_id": getattr(request.state, "auth_token_id", None),
+                }
+            },
+        )
+        return {
+            "rotated": True,
+            "ok": True,
+            "prev_key_id": res.get("previous_key_id"),
+            **res,
+        }
+
+    # ---- Pre-Submission Triage (Strictly Delegates to Canonical `agent.run_triage()`) ----
     @router.post("/triage")
     async def triage_endpoint(body: TriageBody, request: Request) -> Dict[str, Any]:
         if not body.title.strip():
@@ -1405,67 +1761,38 @@ def build_v1_router() -> APIRouter:
         cancel = threading.Event()
         watcher = asyncio.create_task(_watch_disconnect(request, cancel))
         try:
-            sig = inspect.signature(run_triage)
-            accepts_template = "template" in sig.parameters
+            triage_params = inspect.signature(run_triage).parameters
+            triage_kw: Dict[str, Any] = {
+                "title": body.title,
+                "description": body.description,
+                "program": body.program,
+                "weakness": body.weakness,
+                "severity_claim": body.severity_claim,
+                "template": tpl,
+                "cancel_event": cancel,
+            }
+            if "cvss_vector" in triage_params:
+                triage_kw["cvss_vector"] = body.cvss_vector
+            if "cvss_score" in triage_params:
+                triage_kw["cvss_score"] = body.cvss_score
+            if "engagement" in triage_params and body.engagement:
+                triage_kw["engagement"] = body.engagement
+            if "read_executor" in triage_params:
+                triage_kw["read_executor"] = getattr(request.app.state, "read_executor", None)
 
-            if not llm.available:
-                if accepts_template:
-                    try:
-                        out = await run_triage(
-                            rt,
-                            llm,
-                            title=body.title,
-                            description=body.description,
-                            program=body.program,
-                            weakness=body.weakness,
-                            severity_claim=body.severity_claim,
-                            template=tpl,
-                            cancel_event=cancel,
-                        )
-                        out.setdefault("mode", "deterministic")
-                        out.setdefault("template", tpl)
-                        return out
-                    except FileNotFoundError:
-                        pass
-                return await _run_read(
-                    request,
-                    _run_deterministic_triage_sync,
-                    rt,
-                    title=body.title,
-                    description=body.description,
-                    program=body.program,
-                    weakness=body.weakness,
-                    severity_claim=body.severity_claim,
-                    template=tpl,
-                )
-
-            extra_triage: Dict[str, Any] = {"template": tpl} if accepts_template else {}
-            out = await run_triage(
-                rt,
-                llm,
-                title=body.title,
-                description=body.description,
-                program=body.program,
-                weakness=body.weakness,
-                severity_claim=body.severity_claim,
-                cancel_event=cancel,
-                **extra_triage,
-            )
-            if not accepts_template and tpl != "h1":
-                out["finding_draft_md"] = _format_template_draft(
-                    tpl,
-                    title=body.title,
-                    description=body.description,
-                    program=body.program,
-                    verdict=out,
-                    neighbors=out.get("nearest_neighbors") or [],
-                    owasp_fixes=[],
-                    prog_profile=out.get("program_profile"),
-                )
-            out.setdefault("mode", "llm")
+            eff_llm = llm if llm.available else None
+            out = await run_triage(rt, eff_llm, **triage_kw)
+            out.setdefault("mode", "llm" if eff_llm is not None else "deterministic")
             out.setdefault("template", tpl)
+            if body.cvss_vector is not None:
+                out.setdefault("cvss_vector", body.cvss_vector)
+            if body.cvss_score is not None:
+                out.setdefault("cvss_score", body.cvss_score)
             return out
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except AsmiePoolTimeoutError as exc:
+            _record_pool_timeout(request)
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         finally:
             cancel.set()
@@ -1595,6 +1922,61 @@ def build_v1_router() -> APIRouter:
             raise HTTPException(status_code=404, detail=f"Engagement '{slug}' not found.")
         return detail
 
+    @router.patch("/engagements/{slug}")
+    async def engagements_update(slug: str, body: EngagementUpdateBody, request: Request) -> Dict[str, Any]:
+        if not _SAFE_SLUG_RE.match(slug) or ".." in slug:
+            raise HTTPException(status_code=400, detail="Invalid engagement slug.")
+        try:
+            updated = await _run_read(request, _update_engagement, request.app.state.db, slug, body)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"Engagement '{slug}' not found.")
+        return updated
+
+    @router.post("/engagements/{slug}/bundle")
+    async def engagements_export_bundle(slug: str, request: Request) -> Response:
+        if not _SAFE_SLUG_RE.match(slug) or ".." in slug:
+            raise HTTPException(status_code=400, detail="Invalid engagement slug.")
+        res = await _run_read(request, _build_engagement_bundle_zip, request.app.state.db, slug)
+        if res is None:
+            raise HTTPException(status_code=404, detail=f"Engagement '{slug}' not found.")
+        zip_bytes, filename = res
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @router.post("/export/{target}")
+    async def ecosystem_export_endpoint(
+        target: str,
+        request: Request,
+        body: Optional[EcosystemExportBody] = Body(default=None),
+    ) -> Dict[str, Any]:
+        eff_body = body if body is not None else EcosystemExportBody()
+        try:
+            return await _run_read(
+                request,
+                _run_ecosystem_export_sync,
+                request.app.state.tools,
+                request.app.state.db,
+                target,
+                eff_body,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ModuleNotFoundError as exc:
+            raise HTTPException(status_code=501, detail=f"Ecosystem exporter module not available: {exc}") from exc
+        except ToolError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @router.post("/engagements/{slug}/artifacts")
     async def engagements_add_artifact(
         slug: str,
@@ -1675,14 +2057,19 @@ def build_v1_router() -> APIRouter:
             if not isinstance(sandbox_layers, list):
                 sandbox_layers = []
                 asmie_info["sandbox_layers"] = sandbox_layers
+            sandbox_active = bool(asmie_info.get("sandbox_active", bool(sandbox_layers)))
+            asmie_info["sandbox_active"] = sandbox_active
 
-            return {
+            payload: Dict[str, Any] = {
                 "status": "ok" if sqlite_ok else "degraded",
                 "product": APP_NAME,
                 "version": __version__,
                 "offline_mode": settings.offline,
                 "uptime_s": round(time.time() - started_at, 1),
+                "sandbox_requested": bool(getattr(settings, "asmie_sandbox", False)),
+                "sandbox_active": sandbox_active,
                 "sandbox_layers": sandbox_layers,
+                "multi_worker_warning": getattr(request.app.state, "multi_worker_warning", None),
                 "custom_docs_count": custom_docs_count,
                 "sqlite": {
                     "ok": sqlite_ok,
@@ -1709,6 +2096,9 @@ def build_v1_router() -> APIRouter:
                 "tools_count": len(TOOLS),
                 "spa_built": bool(settings.frontend_dist_dir and (settings.frontend_dist_dir / "index.html").exists()),
             }
+            if not _caller_is_admin(request):
+                return _strip_host_paths(payload)
+            return payload
 
         return await _run_read(request, _collect)
 
@@ -1799,6 +2189,12 @@ def build_v1_router() -> APIRouter:
                 {"error": msg, "detail": msg, "available": [t.short_name for t in TOOLS]},
                 status_code=404,
             )
+        if tdef.name == "boresight_search_custom_docs" and not _caller_has_private_scope(request):
+            raise HTTPException(
+                status_code=403,
+                detail="API token lacks required 'write', 'private', or 'admin' scope for boresight_search_custom_docs.",
+                headers={"WWW-Authenticate": 'Bearer realm="boresight", error="insufficient_scope", scope="private"'},
+            )
         args = dict(request.query_params)
         try:
             out = await _run_read(request, rt.execute, tdef.name, args, caller="rest", record_audit=True)
@@ -1815,6 +2211,12 @@ def build_v1_router() -> APIRouter:
             return JSONResponse(
                 {"error": msg, "detail": msg, "available": [t.short_name for t in TOOLS]},
                 status_code=404,
+            )
+        if tdef.name == "boresight_search_custom_docs" and not _caller_has_private_scope(request):
+            raise HTTPException(
+                status_code=403,
+                detail="API token lacks required 'write', 'private', or 'admin' scope for boresight_search_custom_docs.",
+                headers={"WWW-Authenticate": 'Bearer realm="boresight", error="insufficient_scope", scope="private"'},
             )
         raw = await request.body()
         if raw.strip():

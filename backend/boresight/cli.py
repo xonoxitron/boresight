@@ -1,4 +1,4 @@
-"""Boresight CLI (`boresight init|models|serve|mcp-stdio|search|hunt|enrich|diff|ask|triage|add-doc|doc|session|receipts|engagement|pack|backup|restore|doctor|completion`)."""
+"""Boresight CLI (`boresight init|models|serve|mcp-stdio|search|hunt|enrich|diff|ask|triage|export|add-doc|doc|session|receipts|engagement|pack|backup|restore|doctor|completion`)."""
 
 from __future__ import annotations
 
@@ -6,14 +6,10 @@ import argparse
 import asyncio
 import hashlib
 import importlib
-import inspect
 import json
 import os
 import shutil
-import sqlite3
 import sys
-import tarfile
-import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,7 +17,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import APP_NAME, __version__
 from .config import BoresightSettings, EMBEDDER_PRESETS, KNOWN_MODEL_SHA256, reset_settings
-from .sdk import VALID_TRIAGE_TEMPLATES, _call_supported, _state_fetchall, _state_fetchone
+from .models import PROFILES as MODEL_PROFILES_MAP
+from .sdk import VALID_ECOSYSTEM_TARGETS, VALID_TRIAGE_TEMPLATES, _call_supported
 
 _ENRICH_FORMAT_CHOICES: Tuple[str, ...] = (
     "auto",
@@ -34,8 +31,8 @@ _ENRICH_FORMAT_CHOICES: Tuple[str, ...] = (
     "metamorph",
 )
 _FAIL_ON_CHOICES: Tuple[str, ...] = ("none", "kev", "critical", "high", "medium", "low")
-_WATCH_EXTENSIONS: Tuple[str, ...] = (".jsonl", ".json", ".xml", ".sarif")
-_MAX_RESTORE_ARCHIVE_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB streamed cap
+_WATCH_EXTENSIONS: Tuple[str, ...] = (".jsonl", ".json", ".xml", ".sarif", ".yaml", ".yml")
+_OFFICIAL_RELEASE_PREFIX = "https://github.com/xonoxitron/boresight/releases/"
 
 
 # ---------------------------------------------------------------------------
@@ -206,8 +203,19 @@ def _read_bytes_or_stdin(path_or_dash: str) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# Portable Pack Pull & Backup/Restore Compatibility Wrappers
+# Portable Pack Pull Wrapper (Strict Verified SHA-256 / SHA256SUMS Only)
 # ---------------------------------------------------------------------------
+
+
+def _derive_official_sha256sums_url(eff_url: str, clean_tag: str, explicit_url: Optional[str]) -> Optional[str]:
+    if not explicit_url or not explicit_url.strip():
+        if clean_tag == "latest":
+            return "https://github.com/xonoxitron/boresight/releases/latest/download/SHA256SUMS"
+        return f"https://github.com/xonoxitron/boresight/releases/download/{clean_tag}/SHA256SUMS"
+    if eff_url.startswith(_OFFICIAL_RELEASE_PREFIX) and "/" in eff_url:
+        base_dir = eff_url.split("?", 1)[0].rsplit("/", 1)[0]
+        return f"{base_dir}/SHA256SUMS"
+    return None
 
 
 def _pull_portable_pack_compat(
@@ -216,6 +224,7 @@ def _pull_portable_pack_compat(
     tag: str = "latest",
     url: Optional[str] = None,
     expected_sha256: Optional[str] = None,
+    sha256sums_url: Optional[str] = None,
     expected_manifest_sha256: Optional[str] = None,
     out_dir: Optional[str | Path] = None,
     do_import: bool = False,
@@ -223,6 +232,11 @@ def _pull_portable_pack_compat(
     dry_run: bool = False,
     progress_cb: Optional[Callable[[str, int, int], None]] = None,
 ) -> Dict[str, Any]:
+    """Pull a Portable Knowledge Pack strictly via `models.pull_portable_pack` with cryptographic verification.
+
+    Supports explicit 64-hex `expected_sha256` OR verified release `SHA256SUMS` lookup.
+    Fails closed when neither is supplied (zero unverified download fallback).
+    """
     from . import models as models_mod
 
     clean_tag = (tag or "latest").strip()
@@ -243,152 +257,42 @@ def _pull_portable_pack_compat(
     archive_name = Path(eff_url.split("?", 1)[0]).name or f"boresight-pack-{clean_tag}.tar.gz"
     archive_path = dest_root / archive_name
 
-    pull_fn = getattr(models_mod, "pull_portable_pack", None)
-    if callable(pull_fn):
-        sig = inspect.signature(pull_fn)
-        pnames = list(sig.parameters.keys())
-        can_use_canonical = bool(expected_sha256) or not dry_run
-        if pnames and pnames[0] == "url":
-            if expected_sha256 or not dry_run:
-                res = _call_supported(
-                    pull_fn,
-                    eff_url,
-                    dest_dir=dest_root,
-                    expected_sha256=expected_sha256 or "",
-                    expected_bytes=0,
-                    filename=archive_name,
-                    dry_run=dry_run,
-                    force=overwrite,
-                    progress_cb=progress_cb,
-                    settings=settings,
-                )
-            else:
-                # Dry-run without explicit expected_sha256: call if accepted, else emit clean dry-run plan
-                try:
-                    res = _call_supported(
-                        pull_fn,
-                        eff_url,
-                        dest_dir=dest_root,
-                        expected_sha256="",
-                        expected_bytes=0,
-                        filename=archive_name,
-                        dry_run=True,
-                        progress_cb=progress_cb,
-                        settings=settings,
-                    )
-                except ValueError:
-                    res = None
-        elif can_use_canonical:
-            res = _call_supported(
-                pull_fn,
-                settings,
-                tag=clean_tag,
-                url=eff_url,
-                expected_sha256=expected_sha256,
-                expected_manifest_sha256=expected_manifest_sha256,
-                out_dir=dest_root,
-                dest_dir=dest_root,
-                import_pack=do_import,
-                overwrite=overwrite,
-                dry_run=dry_run,
-                progress_cb=progress_cb,
-            )
-        else:
-            res = None
+    clean_sha = (expected_sha256 or "").strip().lower()
+    eff_sums_url = (sha256sums_url or "").strip() or None
+    if not clean_sha and not eff_sums_url:
+        eff_sums_url = _derive_official_sha256sums_url(eff_url, clean_tag, url)
 
-        if isinstance(res, dict):
-            res = dict(res)
-            res.setdefault("ok", True)
-            res.setdefault("tag", clean_tag)
-            res.setdefault("url", eff_url)
-            resolved_arc = res.get("archive_path") or res.get("path") or str(archive_path)
-            res["archive_path"] = str(resolved_arc)
-            res["path"] = str(resolved_arc)
-            if do_import and not dry_run and not res.get("imported"):
-                mod = importlib.import_module("boresight.pipeline.pack_exporter")
-                imp_res = _call_supported(
-                    mod.import_pack,
-                    resolved_arc,
-                    settings.db_path,
-                    overwrite=overwrite,
-                    expected_manifest_sha256=expected_manifest_sha256,
-                    logos_dir=settings.logos_dir,
-                    subdomains_dir=settings.subdomains_dir,
-                    restore_assets=True,
-                )
-                res["import_result"] = imp_res
-                res["imported"] = bool(imp_res.get("imported", True))
-            return res
-
-    if dry_run:
-        return {
-            "ok": True,
-            "dry_run": True,
-            "status": "would_download",
-            "tag": clean_tag,
-            "url": eff_url,
-            "path": str(archive_path),
-            "archive_path": str(archive_path),
-            "expected_sha256": expected_sha256,
-            "expected_manifest_sha256": expected_manifest_sha256,
-            "will_import": bool(do_import),
-            "target_db": str(settings.db_path),
-        }
-
-    dest_root.mkdir(parents=True, exist_ok=True)
-    if expected_sha256:
-        dl_bytes, actual_sha = models_mod._download_with_resume(
+    res = dict(
+        _call_supported(
+            models_mod.pull_portable_pack,
             eff_url,
-            archive_path,
-            expected_sha256.lower(),
-            0,
+            dest_dir=dest_root,
+            expected_sha256=clean_sha,
+            sha256sums_url=eff_sums_url,
+            expected_bytes=0,
+            filename=archive_name,
+            dry_run=dry_run,
+            force=overwrite,
             progress_cb=progress_cb,
-            label=archive_name,
+            settings=settings,
         )
-    else:
-        import urllib.parse
-        import urllib.request
-
-        parsed_url = urllib.parse.urlparse(eff_url)
-        if parsed_url.scheme != "https" or not parsed_url.hostname:
-            raise ValueError(f"Refusing non-HTTPS portable pack URL: {eff_url!r}")
-
-        part_path = archive_path.with_name(archive_path.name + ".part")
-        req = urllib.request.Request(eff_url, headers={"User-Agent": models_mod.USER_AGENT})
-        opener = urllib.request.build_opener(models_mod._SafeHttpsRedirectHandler())
-        downloaded = 0
-        with opener.open(req, timeout=120) as resp:
-            cl_hdr = resp.headers.get("Content-Length")
-            total = int(cl_hdr) if (cl_hdr and cl_hdr.isdigit()) else 0
-            with part_path.open("wb") as out_f:
-                while True:
-                    chunk = resp.read(models_mod.CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    out_f.write(chunk)
-                    downloaded += len(chunk)
-                    if progress_cb is not None:
-                        progress_cb(archive_name, downloaded, total)
-        actual_sha = models_mod.sha256_file(part_path)
-        dl_bytes = part_path.stat().st_size
-        os.replace(part_path, archive_path)
-
-    out: Dict[str, Any] = {
-        "ok": True,
-        "dry_run": False,
-        "status": "downloaded_verified" if expected_sha256 else "downloaded",
-        "tag": clean_tag,
-        "url": eff_url,
-        "path": str(archive_path),
-        "archive_path": str(archive_path),
-        "bytes": dl_bytes,
-        "sha256": actual_sha,
-    }
-    if do_import:
+    )
+    res.setdefault("ok", True)
+    res.setdefault("tag", clean_tag)
+    res.setdefault("url", eff_url)
+    resolved_arc = res.get("archive_path") or res.get("path") or str(archive_path)
+    res["archive_path"] = str(resolved_arc)
+    res["path"] = str(resolved_arc)
+    if eff_sums_url:
+        res.setdefault("sha256sums_url", eff_sums_url)
+    if do_import and dry_run:
+        res["will_import"] = True
+        res["target_db"] = str(settings.db_path)
+    if do_import and not dry_run and not res.get("imported"):
         mod = importlib.import_module("boresight.pipeline.pack_exporter")
         imp_res = _call_supported(
             mod.import_pack,
-            archive_path,
+            resolved_arc,
             settings.db_path,
             overwrite=overwrite,
             expected_manifest_sha256=expected_manifest_sha256,
@@ -396,260 +300,9 @@ def _pull_portable_pack_compat(
             subdomains_dir=settings.subdomains_dir,
             restore_assets=True,
         )
-        out["imported"] = bool(imp_res.get("imported", True))
-        out["import_result"] = imp_res
-    return out
-
-
-def _backup_state_fallback(
-    db_path: Path,
-    dest_archive: Path,
-    *,
-    state_db_path: Optional[Path] = None,
-    receipt_key_path: Optional[Path] = None,
-    logos_dir: Optional[Path] = None,
-    subdomains_dir: Optional[Path] = None,
-) -> Dict[str, Any]:
-    """Online full-state SQLite + receipt key + assets backup archive (.tar.gz)."""
-    db_p = db_path.expanduser().resolve()
-    if not db_p.is_file():
-        raise FileNotFoundError(f"Database not found: {db_p}")
-    dest_p = dest_archive.expanduser().resolve()
-    dest_p.parent.mkdir(parents=True, exist_ok=True)
-
-    with tempfile.TemporaryDirectory(prefix="boresight_backup_") as td:
-        stage = Path(td)
-        files_meta: Dict[str, Dict[str, Any]] = {}
-
-        def _backup_sqlite(src: Path, dst_rel: str) -> None:
-            dst = stage / dst_rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            s_conn = sqlite3.connect(str(src), timeout=30.0)
-            try:
-                d_conn = sqlite3.connect(str(dst), timeout=30.0)
-                try:
-                    s_conn.backup(d_conn, pages=256, sleep=0.005)
-                finally:
-                    d_conn.close()
-            finally:
-                s_conn.close()
-            files_meta[dst_rel] = {"sha256": _sha256_file(dst), "bytes": dst.stat().st_size}
-
-        _backup_sqlite(db_p, "boresight.db")
-        if state_db_path and state_db_path.expanduser().resolve().is_file():
-            st_p = state_db_path.expanduser().resolve()
-            if st_p != db_p:
-                _backup_sqlite(st_p, "boresight_state.db")
-
-        has_secrets = False
-        rk = receipt_key_path.expanduser().resolve() if receipt_key_path else (db_p.parent / ".receipt_key")
-        for key_candidate, rel_name in (
-            (rk, "secrets/.receipt_key"),
-            (rk.with_name(".receipt_keys.json"), "secrets/.receipt_keys.json"),
-        ):
-            if key_candidate.is_file():
-                dst = stage / rel_name
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(key_candidate, dst)
-                os.chmod(dst, 0o600)
-                files_meta[rel_name] = {
-                    "sha256": _sha256_file(dst),
-                    "bytes": dst.stat().st_size,
-                    "mode": "0600",
-                }
-                has_secrets = True
-
-        for src_dir, rel_prefix in (
-            (subdomains_dir, "assets/subdomains"),
-            (logos_dir, "assets/logos"),
-        ):
-            if src_dir and Path(src_dir).is_dir():
-                base_d = Path(src_dir).resolve()
-                for item in sorted(base_d.iterdir()):
-                    if item.is_file() and not item.is_symlink():
-                        rel = f"{rel_prefix}/{item.name}"
-                        dst = stage / rel
-                        dst.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(item, dst)
-                        files_meta[rel] = {"sha256": _sha256_file(dst), "bytes": dst.stat().st_size}
-
-        manifest = {
-            "schema": "boresight-state-backup-v1",
-            "created_at": _now_iso(),
-            "has_secrets": has_secrets,
-            "files": files_meta,
-        }
-        m_path = stage / "backup_manifest.json"
-        m_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        manifest_sha = _sha256_file(m_path)
-
-        tmp_arc = dest_p.with_name(dest_p.name + f".{os.getpid()}.tmp")
-        with tarfile.open(tmp_arc, "w:gz") as tf:
-            tf.add(m_path, arcname="backup_manifest.json")
-            for rel in sorted(files_meta.keys()):
-                tf.add(stage / rel, arcname=rel)
-        os.replace(tmp_arc, dest_p)
-        if has_secrets:
-            try:
-                os.chmod(dest_p, 0o600)
-            except OSError:
-                pass
-
-    return {
-        "ok": True,
-        "archive": str(dest_p),
-        "bytes": dest_p.stat().st_size,
-        "file_count": len(files_meta),
-        "manifest_sha256": manifest_sha,
-        "has_secrets": has_secrets,
-    }
-
-
-def _restore_state_fallback(
-    archive_path: Path,
-    target_db_path: Path,
-    *,
-    state_db_path: Optional[Path] = None,
-    receipt_key_path: Optional[Path] = None,
-    logos_dir: Optional[Path] = None,
-    subdomains_dir: Optional[Path] = None,
-    overwrite: bool = False,
-    expected_manifest_sha256: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Safely verify and restore a Boresight full-state backup archive."""
-    arc_p = archive_path.expanduser().resolve()
-    if not arc_p.is_file():
-        raise FileNotFoundError(f"Backup archive not found: {arc_p}")
-    dst_db = target_db_path.expanduser().resolve()
-    if dst_db.exists() and not overwrite:
-        raise FileExistsError(f"Target DB already exists (pass --overwrite): {dst_db}")
-
-    with tempfile.TemporaryDirectory(prefix="boresight_restore_") as td:
-        stage = Path(td).resolve()
-        extracted_bytes = 0
-        with tarfile.open(arc_p, "r:*") as tf:
-            for member in tf.getmembers():
-                if member.issym() or member.islnk() or member.isdev() or member.isfifo():
-                    raise ValueError(f"Links/special files forbidden in backup archive: {member.name!r}")
-                norm = member.name.replace("\\", "/")
-                if norm.startswith("/") or ".." in norm.split("/"):
-                    raise ValueError(f"Unsafe path in backup archive: {member.name!r}")
-                target = (stage / norm).resolve()
-                target.relative_to(stage)
-                if member.isdir():
-                    target.mkdir(parents=True, exist_ok=True)
-                    continue
-                if not member.isfile():
-                    continue
-                target.parent.mkdir(parents=True, exist_ok=True)
-                src_f = tf.extractfile(member)
-                if src_f is None:
-                    continue
-                with src_f, target.open("wb") as out_f:
-                    while True:
-                        chunk = src_f.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        extracted_bytes += len(chunk)
-                        if extracted_bytes > _MAX_RESTORE_ARCHIVE_BYTES:
-                            raise ValueError("Backup archive exceeds uncompressed safety limit.")
-                        out_f.write(chunk)
-
-        m_path = stage / "backup_manifest.json"
-        if not m_path.is_file():
-            raise FileNotFoundError("backup_manifest.json missing from archive")
-        actual_m_sha = _sha256_file(m_path)
-        if expected_manifest_sha256 and actual_m_sha.lower() != expected_manifest_sha256.strip().lower():
-            raise ValueError(
-                f"Backup manifest SHA-256 mismatch: expected {expected_manifest_sha256}, got {actual_m_sha}"
-            )
-        manifest = json.loads(m_path.read_text(encoding="utf-8"))
-        files_meta: Dict[str, Dict[str, Any]] = manifest.get("files") or {}
-        for rel, info in files_meta.items():
-            fp = (stage / rel).resolve()
-            fp.relative_to(stage)
-            if not fp.is_file():
-                raise FileNotFoundError(f"Missing archived file listed in manifest: {rel}")
-            if _sha256_file(fp) != info["sha256"]:
-                raise ValueError(f"SHA-256 mismatch for {rel}")
-
-        def _atomic_restore_db(src_file: Path, dest_file: Path) -> None:
-            dest_file.parent.mkdir(parents=True, exist_ok=True)
-            tmp_f = dest_file.parent / f".{dest_file.name}.restore.{os.getpid()}.tmp"
-            shutil.copy2(src_file, tmp_f)
-            conn = sqlite3.connect(str(tmp_f), timeout=30.0)
-            try:
-                conn.execute("PRAGMA journal_mode = WAL;")
-                ic = conn.execute("PRAGMA integrity_check;").fetchone()[0]
-                if ic != "ok":
-                    raise RuntimeError(f"Restored DB integrity_check failed: {ic}")
-            finally:
-                conn.close()
-            for sc in (Path(f"{dest_file}-wal"), Path(f"{dest_file}-shm")):
-                sc.unlink(missing_ok=True)
-            os.replace(tmp_f, dest_file)
-            for sc in (Path(f"{tmp_f}-wal"), Path(f"{tmp_f}-shm")):
-                sc.unlink(missing_ok=True)
-
-        _atomic_restore_db(stage / "boresight.db", dst_db)
-        restored_state_db: Optional[str] = None
-        if (stage / "boresight_state.db").is_file():
-            st_dst = (
-                state_db_path.expanduser().resolve()
-                if state_db_path
-                else (dst_db.parent / "boresight_state.db")
-            )
-            _atomic_restore_db(stage / "boresight_state.db", st_dst)
-            restored_state_db = str(st_dst)
-
-        restored_secrets: List[str] = []
-        rk_dst = (
-            receipt_key_path.expanduser().resolve()
-            if receipt_key_path
-            else (dst_db.parent / ".receipt_key")
-        )
-        for rel_name, dst_key in (
-            ("secrets/.receipt_key", rk_dst),
-            ("secrets/.receipt_keys.json", rk_dst.with_name(".receipt_keys.json")),
-        ):
-            src_k = stage / rel_name
-            if src_k.is_file():
-                dst_key.parent.mkdir(parents=True, exist_ok=True)
-                tmp_k = dst_key.with_name(dst_key.name + ".restore.tmp")
-                fd = os.open(str(tmp_k), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
-                try:
-                    os.write(fd, src_k.read_bytes())
-                finally:
-                    os.close(fd)
-                os.replace(tmp_k, dst_key)
-                try:
-                    os.chmod(dst_key, 0o600)
-                except OSError:
-                    pass
-                restored_secrets.append(str(dst_key))
-
-        restored_assets = {"subdomains": 0, "logos": 0}
-        for key_name, src_sub, dst_dir in (
-            ("subdomains", stage / "assets" / "subdomains", subdomains_dir or (dst_db.parent / "subdomains")),
-            ("logos", stage / "assets" / "logos", logos_dir or (dst_db.parent / "logos")),
-        ):
-            if src_sub.is_dir():
-                d_out = Path(dst_dir).expanduser().resolve()
-                d_out.mkdir(parents=True, exist_ok=True)
-                for f in sorted(src_sub.iterdir()):
-                    if f.is_file():
-                        shutil.copy2(f, d_out / f.name)
-                        restored_assets[key_name] += 1
-
-    return {
-        "ok": True,
-        "restored": True,
-        "target_db": str(dst_db),
-        "state_db": restored_state_db,
-        "manifest_sha256": actual_m_sha,
-        "restored_secrets": restored_secrets,
-        "restored_assets": restored_assets,
-    }
+        res["import_result"] = imp_res
+        res["imported"] = bool(imp_res.get("imported", True))
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -693,7 +346,12 @@ def _cmd_models(args: argparse.Namespace) -> int:
         return 0
 
     if action == "verify":
-        res = verify_models(settings, profile=profile, fast=args.fast)
+        res = verify_models(
+            settings,
+            profile=profile,
+            fast=args.fast,
+            allow_unpinned=bool(getattr(args, "allow_unpinned", False)),
+        )
         if args.json:
             print(json.dumps(res, indent=2))
         else:
@@ -721,6 +379,7 @@ def _cmd_models(args: argparse.Namespace) -> int:
                 profile=profile,
                 force=args.force,
                 dry_run=args.dry_run,
+                allow_unpinned=bool(getattr(args, "allow_unpinned", False)),
                 progress_cb=None if args.json else _progress,
             )
         except Exception as exc:
@@ -784,6 +443,8 @@ def _cmd_init(args: argparse.Namespace) -> int:
                 settings,
                 tag=args.pack_tag,
                 url=args.pack_url,
+                expected_sha256=getattr(args, "expected_sha256", None),
+                sha256sums_url=getattr(args, "sha256sums_url", None),
                 expected_manifest_sha256=args.expected_manifest_sha256,
                 do_import=True,
                 overwrite=args.overwrite,
@@ -892,6 +553,13 @@ def _cmd_init(args: argparse.Namespace) -> int:
 def _cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
+    ssl_cert = getattr(args, "ssl_certfile", None)
+    ssl_key = getattr(args, "ssl_keyfile", None)
+    ssl_ca = getattr(args, "ssl_ca_certs", None)
+    if bool(ssl_cert) != bool(ssl_key):
+        sys.stderr.write("Error: --ssl-certfile and --ssl-keyfile must be provided together.\n")
+        return 2
+
     if args.db:
         os.environ["BORESIGHT_DB"] = str(Path(args.db).expanduser().resolve())
     if getattr(args, "state_db", None):
@@ -907,16 +575,33 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     if getattr(args, "sandbox", False):
         os.environ["BORESIGHT_ASMIE_SANDBOX"] = "1"
         os.environ["BORESIGHT_SANDBOX"] = "1"
+    trusted_proxies = (getattr(args, "trusted_proxies", None) or "").strip()
+    if trusted_proxies:
+        os.environ["BORESIGHT_TRUSTED_PROXIES"] = trusted_proxies
     reset_settings()
-    uvicorn.run(
-        "boresight.main:create_app",
-        factory=True,
-        host=args.host,
-        port=args.port,
-        reload=args.reload,
-        log_level=args.log_level,
-        timeout_graceful_shutdown=20,
-    )
+
+    run_kwargs: Dict[str, Any] = {
+        "factory": True,
+        "reload": args.reload,
+        "log_level": args.log_level,
+        "timeout_graceful_shutdown": 20,
+    }
+    uds_path = (getattr(args, "uds", None) or "").strip()
+    if uds_path:
+        run_kwargs["uds"] = str(Path(uds_path).expanduser())
+    else:
+        run_kwargs["host"] = args.host
+        run_kwargs["port"] = args.port
+    if ssl_cert and ssl_key:
+        run_kwargs["ssl_certfile"] = str(Path(ssl_cert).expanduser().resolve())
+        run_kwargs["ssl_keyfile"] = str(Path(ssl_key).expanduser().resolve())
+    if ssl_ca:
+        run_kwargs["ssl_ca_certs"] = str(Path(ssl_ca).expanduser().resolve())
+    if trusted_proxies:
+        run_kwargs["proxy_headers"] = True
+        run_kwargs["forwarded_allow_ips"] = trusted_proxies
+
+    uvicorn.run("boresight.main:create_app", **run_kwargs)
     return 0
 
 
@@ -941,7 +626,11 @@ def _cmd_search(args: argparse.Namespace) -> int:
     from .sdk import BoresightKB
 
     color = _use_color(args)
-    with BoresightKB(db_path=args.db, readonly=True) as kb:
+    with BoresightKB(
+        db_path=args.db,
+        state_db_path=getattr(args, "state_db", None),
+        readonly=True,
+    ) as kb:
         res = kb.hybrid_search(
             args.query,
             scope=args.scope,
@@ -1090,6 +779,7 @@ def _watch_enrich_dir(args: argparse.Namespace) -> int:
     engagement = getattr(args, "engagement", None)
     readonly = not bool(engagement)
     seen: Dict[Path, Tuple[int, int]] = {}
+    pending_settle: Dict[Path, Tuple[int, int]] = {}
     interval = max(0.2, float(getattr(args, "interval", 2.0) or 2.0))
     run_once = bool(getattr(args, "once", False))
     any_violation = False
@@ -1106,6 +796,11 @@ def _watch_enrich_dir(args: argparse.Namespace) -> int:
                     for p in watch_dir.iterdir()
                     if p.is_file() and p.suffix.lower() in _WATCH_EXTENSIONS
                 )
+                live_set = set(candidates)
+                for gone in list(pending_settle.keys()):
+                    if gone not in live_set:
+                        pending_settle.pop(gone, None)
+
                 for fpath in candidates:
                     try:
                         st = fpath.stat()
@@ -1113,7 +808,31 @@ def _watch_enrich_dir(args: argparse.Namespace) -> int:
                         continue
                     sig = (st.st_mtime_ns, st.st_size)
                     if seen.get(fpath) == sig or st.st_size == 0:
+                        pending_settle.pop(fpath, None)
                         continue
+                    # 2-tick mtime/size settle check to avoid parsing partially flushed scanner files
+                    if run_once:
+                        time.sleep(min(interval, 0.1))
+                        try:
+                            st2 = fpath.stat()
+                        except OSError:
+                            continue
+                        sig2 = (st2.st_mtime_ns, st2.st_size)
+                        if sig2 != sig:
+                            time.sleep(min(interval, 0.1))
+                            try:
+                                st3 = fpath.stat()
+                            except OSError:
+                                continue
+                            sig = (st3.st_mtime_ns, st3.st_size)
+                            if sig != sig2 or st3.st_size == 0:
+                                continue
+                    else:
+                        if pending_settle.get(fpath) != sig:
+                            pending_settle[fpath] = sig
+                            continue
+                        pending_settle.pop(fpath, None)
+
                     seen[fpath] = sig
                     try:
                         raw = fpath.read_bytes()
@@ -1330,7 +1049,6 @@ def _cmd_diff(args: argparse.Namespace) -> int:
 
 def _cmd_ask(args: argparse.Namespace) -> int:
     from .engine.agent import run_ask_stream, run_ask_sync_payload
-    from .engine.asmie_runtime import AsmieRuntime
     from .sdk import BoresightKB
 
     question = args.question
@@ -1340,46 +1058,22 @@ def _cmd_ask(args: argparse.Namespace) -> int:
             sys.stderr.write("Empty question received from stdin.\n")
             return 1
 
-    settings = BoresightSettings.from_env(db_path=args.db)
+    settings = BoresightSettings.from_env(
+        db_path=args.db,
+        state_db_path=getattr(args, "state_db", None),
+    )
     engagement = getattr(args, "engagement", None)
+    eff_readonly: Optional[bool] = True if getattr(args, "readonly", False) else None
     with BoresightKB(
         db_path=settings.db_path,
         state_db_path=getattr(args, "state_db", None),
+        readonly=eff_readonly,
         settings=settings,
     ) as kb:
-        llm = AsmieRuntime(settings)
-        try:
-            if args.format == "json":
-                payload = asyncio.run(
-                    run_ask_sync_payload(
-                        kb.tools,
-                        llm,
-                        question=question,
-                        program=args.program,
-                        topic=args.topic,
-                        scope=args.scope,
-                        mode=args.mode,
-                        limit=args.limit,
-                        max_tokens=args.max_tokens,
-                    )
-                )
-                if engagement:
-                    _maybe_pin_engagement(
-                        kb,
-                        engagement,
-                        kind="ask",
-                        title=f"Analyst Q&A: {question[:72]}",
-                        payload={"question": question, "receipt_id": payload.get("receipt_id"), "citations": payload.get("citations")},
-                        content_md=f"# Question\n{question}\n\n## Answer\n{payload.get('answer', '')}\n",
-                    )
-                print(json.dumps(payload, indent=2, ensure_ascii=False))
-                return 0
-
-            answer_chunks: List[str] = []
-            done_meta: Dict[str, Any] = {}
-
-            async def _stream() -> int:
-                async for ev in run_ask_stream(
+        llm = kb._get_llm()
+        if args.format == "json":
+            payload = asyncio.run(
+                run_ask_sync_payload(
                     kb.tools,
                     llm,
                     question=question,
@@ -1389,44 +1083,73 @@ def _cmd_ask(args: argparse.Namespace) -> int:
                     mode=args.mode,
                     limit=args.limit,
                     max_tokens=args.max_tokens,
-                ):
-                    if ev["event"] == "token":
-                        txt = ev["data"]["text"]
-                        answer_chunks.append(txt)
-                        sys.stdout.write(txt)
-                        sys.stdout.flush()
-                    elif ev["event"] == "error":
-                        sys.stderr.write(f"\n[error] {ev['data']['error']}\n")
-                        return 1
-                    elif ev["event"] == "done":
-                        done_meta.update(ev["data"])
-                        t = ev["data"]["telemetry"]
-                        sys.stdout.write(
-                            f"\n\n---\n[boresight | {t['model']} | {t['decode_tok_per_sec']} tok/s | "
-                            f"{t['latency_ms']} ms | receipt={ev['data']['receipt_id']}]\n"
-                        )
-                return 0
-
-            rc = asyncio.run(_stream())
-            if rc == 0 and engagement:
-                ans_txt = done_meta.get("answer") or "".join(answer_chunks)
+                )
+            )
+            if engagement:
                 _maybe_pin_engagement(
                     kb,
                     engagement,
                     kind="ask",
                     title=f"Analyst Q&A: {question[:72]}",
-                    payload={"question": question, "receipt_id": done_meta.get("receipt_id"), "citations": done_meta.get("citations")},
-                    content_md=f"# Question\n{question}\n\n## Answer\n{ans_txt}\n",
+                    payload={"question": question, "receipt_id": payload.get("receipt_id"), "citations": payload.get("citations")},
+                    content_md=f"# Question\n{question}\n\n## Answer\n{payload.get('answer', '')}\n",
                 )
-            return rc
-        finally:
-            llm.close()
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+            return 0
+
+        answer_chunks: List[str] = []
+        done_meta: Dict[str, Any] = {}
+
+        async def _stream() -> int:
+            async for ev in run_ask_stream(
+                kb.tools,
+                llm,
+                question=question,
+                program=args.program,
+                topic=args.topic,
+                scope=args.scope,
+                mode=args.mode,
+                limit=args.limit,
+                max_tokens=args.max_tokens,
+            ):
+                if ev["event"] == "token":
+                    txt = ev["data"]["text"]
+                    answer_chunks.append(txt)
+                    sys.stdout.write(txt)
+                    sys.stdout.flush()
+                elif ev["event"] == "error":
+                    sys.stderr.write(f"\n[error] {ev['data']['error']}\n")
+                    return 1
+                elif ev["event"] == "done":
+                    done_meta.update(ev["data"])
+                    t = ev["data"]["telemetry"]
+                    sys.stdout.write(
+                        f"\n\n---\n[boresight | {t['model']} | {t['decode_tok_per_sec']} tok/s | "
+                        f"{t['latency_ms']} ms | receipt={ev['data']['receipt_id']}]\n"
+                    )
+            return 0
+
+        rc = asyncio.run(_stream())
+        if rc == 0 and engagement:
+            ans_txt = done_meta.get("answer") or "".join(answer_chunks)
+            _maybe_pin_engagement(
+                kb,
+                engagement,
+                kind="ask",
+                title=f"Analyst Q&A: {question[:72]}",
+                payload={"question": question, "receipt_id": done_meta.get("receipt_id"), "citations": done_meta.get("citations")},
+                content_md=f"# Question\n{question}\n\n## Answer\n{ans_txt}\n",
+            )
+        return rc
 
 
 def _cmd_triage(args: argparse.Namespace) -> int:
     from .sdk import BoresightKB
 
-    settings = BoresightSettings.from_env(db_path=args.db)
+    settings = BoresightSettings.from_env(
+        db_path=args.db,
+        state_db_path=getattr(args, "state_db", None),
+    )
     desc = args.desc or ""
     if args.desc_file:
         try:
@@ -1440,21 +1163,31 @@ def _cmd_triage(args: argparse.Namespace) -> int:
     template = getattr(args, "template", "h1") or "h1"
     use_llm = not bool(getattr(args, "no_llm", False))
     engagement = getattr(args, "engagement", None)
+    eff_readonly: Optional[bool] = True if getattr(args, "readonly", False) else None
 
     with BoresightKB(
         db_path=settings.db_path,
         state_db_path=getattr(args, "state_db", None),
+        readonly=eff_readonly,
         settings=settings,
     ) as kb:
-        out = kb.triage(
-            title=args.title,
-            description=desc,
-            program=args.program,
-            weakness=args.weakness,
-            severity_claim=args.severity,
-            template=template,
-            use_llm=use_llm,
-        )
+        try:
+            out = kb.triage(
+                title=args.title,
+                description=desc,
+                program=args.program,
+                weakness=args.weakness,
+                severity_claim=args.severity,
+                cvss_vector=getattr(args, "cvss_vector", None),
+                cvss_score=getattr(args, "cvss_score", None),
+                template=template,
+                engagement=engagement,
+                use_llm=use_llm,
+            )
+        except ValueError as exc:
+            sys.stderr.write(f"Triage input error: {exc}\n")
+            return 2
+
         if engagement:
             _maybe_pin_engagement(
                 kb,
@@ -1466,6 +1199,8 @@ def _cmd_triage(args: argparse.Namespace) -> int:
                     "template": template,
                     "predicted_class": out.get("predicted_class"),
                     "predicted_severity": out.get("predicted_severity"),
+                    "cvss_score": out.get("cvss_score"),
+                    "cvss_vector": out.get("cvss_vector"),
                     "duplicate_risk": out.get("duplicate_risk"),
                     "informative_risk": out.get("informative_risk"),
                     "receipt_id": (out.get("receipt") or {}).get("receipt_id"),
@@ -1501,12 +1236,19 @@ def _cmd_triage(args: argparse.Namespace) -> int:
         f"- Mode: {mode_lbl} | Template: {out.get('template', template)}",
         f"- Predicted Class: {out['predicted_class']} ({out['predicted_class_name']}) | CWE: {out['predicted_cwe'] or 'n/a'}",
         f"- Predicted Severity: {out['predicted_severity']}",
+    ]
+    if out.get("cvss_score") is not None or out.get("cvss_vector"):
+        lines.append(
+            f"- CVSS v3.x: {out.get('cvss_score') if out.get('cvss_score') is not None else 'n/a'}"
+            + (f" ({out['cvss_vector']})" if out.get("cvss_vector") else "")
+        )
+    lines.extend([
         f"- Duplicate Risk: {out['duplicate_risk']}% | Informative/N/A Risk: {out['informative_risk']}%",
         f"- Estimated Bounty: ${b['min']:,} - ${b['max']:,} (median ${b['median']:,})",
         f"\n## Summary\n{out['verdict_summary']}\n",
         "## Impact Strengthening Steps",
         *[f"- {s}" for s in out["impact_strengthening_steps"]],
-    ]
+    ])
     if out["nearest_neighbors"]:
         lines.append("\n## Nearest Disclosed Reports")
         for n in out["nearest_neighbors"][:5]:
@@ -1520,6 +1262,72 @@ def _cmd_triage(args: argparse.Namespace) -> int:
         p.write_text(rendered, encoding="utf-8")
     else:
         print(rendered, end="")
+    return 0
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    from .sdk import BoresightKB
+
+    techs: List[str] = []
+    for raw in args.tech or []:
+        for part in str(raw).split(","):
+            s = part.strip()
+            if s:
+                techs.append(s)
+
+    with BoresightKB(
+        db_path=args.db,
+        state_db_path=getattr(args, "state_db", None),
+        readonly=True,
+    ) as kb:
+        try:
+            res = kb.export_ecosystem(
+                args.target,
+                program=args.program,
+                scenario=args.scenario,
+                vuln_class=args.vuln_class,
+                protection=args.protection,
+                technologies=techs or None,
+                limit=args.limit,
+                validate_schema=not bool(getattr(args, "no_validate", False)),
+            )
+        except ValueError as exc:
+            sys.stderr.write(f"Export error: {exc}\n")
+            return 2
+
+    fmt = args.format
+    payload = res["payload"]
+    if fmt == "auto":
+        out_text = res["rendered"]
+    elif fmt == "json":
+        out_text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    elif fmt == "yaml":
+        try:
+            import yaml
+
+            out_text = yaml.safe_dump(payload, sort_keys=False, allow_unicode=True)
+        except ImportError:
+            sys.stderr.write("PyYAML is required for --format yaml.\n")
+            return 1
+    elif fmt == "md":
+        if isinstance(payload, dict) and isinstance(payload.get("markdown"), str):
+            out_text = payload["markdown"]
+        else:
+            out_text = f"# Boresight Ecosystem Export ({args.target})\n\n```json\n" + json.dumps(
+                payload, indent=2, ensure_ascii=False
+            ) + "\n```\n"
+    else:
+        out_text = res["rendered"]
+
+    if args.out:
+        p = Path(args.out).expanduser()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(out_text, encoding="utf-8")
+        sys.stderr.write(
+            f"Wrote {args.target} export ({res['schema']}, validated={res['schema_validated']}) to {p}\n"
+        )
+    else:
+        print(out_text, end="" if out_text.endswith("\n") else "\n")
     return 0
 
 
@@ -1609,7 +1417,11 @@ def _cmd_doc(args: argparse.Namespace) -> int:
         return _ingest_custom_doc_common(args)
 
     if action == "list":
-        with BoresightKB(db_path=args.db, readonly=True) as kb:
+        with BoresightKB(
+            db_path=args.db,
+            state_db_path=getattr(args, "state_db", None),
+            readonly=True,
+        ) as kb:
             res = kb.list_custom_docs(
                 program=args.program,
                 vuln_class=args.vuln_class,
@@ -1649,7 +1461,11 @@ def _cmd_doc(args: argparse.Namespace) -> int:
         return 0
 
     if action == "get":
-        with BoresightKB(db_path=args.db, readonly=True) as kb:
+        with BoresightKB(
+            db_path=args.db,
+            state_db_path=getattr(args, "state_db", None),
+            readonly=True,
+        ) as kb:
             doc = kb.get_custom_doc(args.slug)
         if doc is None:
             sys.stderr.write(f"Custom doc not found: {args.slug}\n")
@@ -1668,7 +1484,10 @@ def _cmd_doc(args: argparse.Namespace) -> int:
         return 0
 
     if action == "delete":
-        with BoresightKB(db_path=args.db) as kb:
+        with BoresightKB(
+            db_path=args.db,
+            state_db_path=getattr(args, "state_db", None),
+        ) as kb:
             deleted = kb.delete_custom_doc(args.slug)
         if args.json:
             print(json.dumps({"ok": deleted, "deleted": deleted, "slug": args.slug}, indent=2))
@@ -1680,7 +1499,11 @@ def _cmd_doc(args: argparse.Namespace) -> int:
         return 0 if deleted else 1
 
     if action == "search":
-        with BoresightKB(db_path=args.db, readonly=True) as kb:
+        with BoresightKB(
+            db_path=args.db,
+            state_db_path=getattr(args, "state_db", None),
+            readonly=True,
+        ) as kb:
             res = kb.search_custom_docs(
                 args.query,
                 program=args.program,
@@ -1724,69 +1547,6 @@ def _cmd_doc(args: argparse.Namespace) -> int:
     return 2
 
 
-def _fetch_sessions_list(db: Any, *, limit: int, offset: int) -> Dict[str, Any]:
-    lim = min(max(int(limit or 30), 1), 100)
-    off = max(int(offset or 0), 0)
-    try:
-        total = int(_state_fetchone(db, "SELECT COUNT(*) AS n FROM agent_sessions")["n"])
-        rows = _state_fetchall(
-            db,
-            """
-            SELECT s.*,
-                   (SELECT COUNT(*) FROM agent_messages m WHERE m.session_id = s.id) AS message_count,
-                   (SELECT COUNT(*) FROM tool_receipts r WHERE r.session_id = s.id) AS receipt_count
-            FROM agent_sessions s
-            ORDER BY s.updated_at DESC
-            LIMIT ? OFFSET ?
-            """,
-            (lim, off),
-        )
-        return {"total": total, "sessions": [dict(r) for r in rows]}
-    except sqlite3.OperationalError:
-        return {"total": 0, "sessions": []}
-
-
-def _fetch_session_detail(kb: Any, session_id: str) -> Optional[Dict[str, Any]]:
-    try:
-        row = _state_fetchone(kb.db, "SELECT * FROM agent_sessions WHERE id = ?", (session_id,))
-    except sqlite3.OperationalError:
-        return None
-    if not row:
-        return None
-    msgs = []
-    for m in _state_fetchall(
-        kb.db,
-        "SELECT * FROM agent_messages WHERE session_id = ? ORDER BY turn_index ASC, id ASC",
-        (session_id,),
-    ):
-        d = dict(m)
-        try:
-            d["citations"] = json.loads(d.pop("citations_json") or "[]")
-        except Exception:
-            d["citations"] = []
-        msgs.append(d)
-    rcpts = []
-    for r in _state_fetchall(
-        kb.db,
-        "SELECT * FROM tool_receipts WHERE session_id = ? ORDER BY id ASC",
-        (session_id,),
-    ):
-        d = dict(r)
-        d["is_error"] = bool(d.get("is_error"))
-        try:
-            d["args"] = json.loads(d.pop("args_json") or "{}")
-        except Exception:
-            d["args"] = {}
-        rcpts.append(d)
-    chain = kb.verify_receipts(session_id=session_id)
-    return {
-        "session": dict(row),
-        "messages": msgs,
-        "receipts": rcpts,
-        "chain_verification": chain,
-    }
-
-
 def _render_session_markdown(detail: Dict[str, Any]) -> str:
     s = detail["session"]
     cv = detail["chain_verification"]
@@ -1796,7 +1556,7 @@ def _render_session_markdown(detail: Dict[str, Any]) -> str:
         f"- **Session ID**: `{s['id']}`",
         f"- **Mode**: {s.get('mode')} | **Status**: {s.get('status')} | **Program**: {s.get('program') or '-'}",
         f"- **Model**: {s.get('model_id') or '-'} | **Updated**: {s.get('updated_at') or '-'}",
-        f"- **Receipt Chain**: {'VALID' if cv.get('ok') else 'BROKEN'} ({cv.get('checked', 0)} receipts)",
+        f"- **Receipt Chain**: {'VALID' if cv.get('ok', cv.get('chain_valid')) else 'BROKEN'} ({cv.get('checked', cv.get('count', 0))} receipts)",
         "",
         "## Conversation Turns",
     ]
@@ -1827,7 +1587,7 @@ def _cmd_session(args: argparse.Namespace) -> int:
         readonly=True,
     ) as kb:
         if action == "list":
-            res = _fetch_sessions_list(kb.db, limit=args.limit, offset=args.offset)
+            res = kb.list_sessions(limit=args.limit, offset=args.offset)
             if args.format == "json":
                 print(json.dumps(res, indent=2, ensure_ascii=False))
                 return 0
@@ -1857,7 +1617,7 @@ def _cmd_session(args: argparse.Namespace) -> int:
             return 0
 
         if action == "show":
-            detail = _fetch_session_detail(kb, args.session_id)
+            detail = kb.get_session(args.session_id)
             if detail is None:
                 sys.stderr.write(f"Session not found: {args.session_id}\n")
                 return 1
@@ -1868,7 +1628,7 @@ def _cmd_session(args: argparse.Namespace) -> int:
             return 0
 
         if action == "export":
-            detail = _fetch_session_detail(kb, args.session_id)
+            detail = kb.get_session(args.session_id)
             if detail is None:
                 sys.stderr.write(f"Session not found: {args.session_id}\n")
                 return 1
@@ -1887,7 +1647,7 @@ def _cmd_session(args: argparse.Namespace) -> int:
             return 0
 
         if action == "verify":
-            detail = _fetch_session_detail(kb, args.session_id)
+            detail = kb.get_session(args.session_id)
             if detail is None:
                 err_obj = {"ok": False, "chain_valid": False, "session_id": args.session_id, "error": "session not found"}
                 if args.json:
@@ -1896,15 +1656,16 @@ def _cmd_session(args: argparse.Namespace) -> int:
                     sys.stderr.write(f"Session not found: {args.session_id}\n")
                 return 1
             cv = detail["chain_verification"]
+            ok_val = bool(cv.get("ok", cv.get("chain_valid")))
             if args.json:
                 print(json.dumps(cv, indent=2, ensure_ascii=False))
             else:
-                tag = _sev_ansi("PASS" if cv["ok"] else "FAIL", color=color)
+                tag = _sev_ansi("PASS" if ok_val else "FAIL", color=color)
                 print(
-                    f"[{tag}] session={args.session_id} | checked={cv['checked']} | "
+                    f"[{tag}] session={args.session_id} | checked={cv.get('checked', cv.get('count', 0))} | "
                     f"broken={len(cv.get('broken') or [])}"
                 )
-            return 0 if cv["ok"] else 1
+            return 0 if ok_val else 1
 
     return 2
 
@@ -2070,6 +1831,24 @@ def _cmd_engagement(args: argparse.Namespace) -> int:
             return 0
 
         if action == "export":
+            if args.format == "bundle":
+                out_zip = args.out or f"{args.slug}-evidence-bundle.zip"
+                try:
+                    bres = kb.export_engagement_bundle(args.slug, out_path=out_zip)
+                except KeyError:
+                    sys.stderr.write(f"Engagement not found: {args.slug}\n")
+                    return 1
+                if getattr(args, "json", False):
+                    print(json.dumps(bres, indent=2, ensure_ascii=False))
+                else:
+                    tag = _sev_ansi("PASS", color=color)
+                    sig_lbl = f"signed ({bres['key_id']})" if bres.get("signed") else "sha256-attested"
+                    print(
+                        f"[{tag}] Exported offline evidence bundle '{args.slug}' -> {bres['path']} "
+                        f"({bres['bytes']:,} B, {bres['file_count']} files, {sig_lbl}, sha256={bres['bundle_sha256'][:16]}...)"
+                    )
+                return 0
+
             eng = kb.get_engagement(args.slug)
             if eng is None:
                 sys.stderr.write(f"Engagement not found: {args.slug}\n")
@@ -2124,6 +1903,7 @@ def _cmd_pack(args: argparse.Namespace) -> int:
                 tag=args.tag,
                 url=args.url,
                 expected_sha256=args.expected_sha256,
+                sha256sums_url=getattr(args, "sha256sums_url", None),
                 expected_manifest_sha256=args.expected_manifest_sha256,
                 out_dir=args.out,
                 do_import=args.do_import,
@@ -2145,6 +1925,8 @@ def _cmd_pack(args: argparse.Namespace) -> int:
             tag = _sev_ansi("DRY-RUN" if args.dry_run else "OK", color=color)
             print(f"[{tag}] pack pull (tag={res.get('tag')}) -> {res.get('archive_path')}")
             print(f"  URL: {res.get('url')}")
+            if res.get("sha256sums_url"):
+                print(f"  SHA256SUMS: {res['sha256sums_url']}")
             if res.get("imported"):
                 print(f"  Imported into: {settings.db_path}")
         return 0 if res.get("ok") else 1
@@ -2155,6 +1937,14 @@ def _cmd_pack(args: argparse.Namespace) -> int:
         sys.stderr.write("boresight.pipeline.pack_exporter is not installed.\n")
         return 1
 
+    def _emit_pack_json() -> bool:
+        if getattr(args, "json", False):
+            return True
+        try:
+            return not bool(sys.stdout.isatty())
+        except Exception:
+            return True
+
     if action == "verify":
         target = args.pack_dir or str((settings.portable_dir or settings.data_dir / "portable") / "latest")
         res = _call_supported(
@@ -2163,7 +1953,17 @@ def _cmd_pack(args: argparse.Namespace) -> int:
             expected_manifest_sha256=args.expected_manifest_sha256,
             check_indexes=not args.no_check_indexes,
         )
-        print(json.dumps(res, indent=2, default=str))
+        if _emit_pack_json():
+            print(json.dumps(res, indent=2, default=str))
+        else:
+            tag = _sev_ansi("PASS" if res.get("passed") else "FAIL", color=color)
+            db_chk = res.get("db_checks") if isinstance(res.get("db_checks"), dict) else {}
+            print(
+                f"[{tag}] pack verify {target} | files={res.get('verified_files', 0)}/{res.get('total_manifest_files', 0)} | "
+                f"fts={db_chk.get('fts5_mode', 'ok')} | errors={len(res.get('errors') or [])}"
+            )
+            for err in (res.get("errors") or [])[:15]:
+                print(f"  - {err}")
         return 0 if res.get("passed") else 1
 
     if action == "export":
@@ -2177,7 +1977,14 @@ def _cmd_pack(args: argparse.Namespace) -> int:
             logos_dir=Path(args.logos_dir).expanduser().resolve() if args.logos_dir else settings.logos_dir,
             subdomains_dir=Path(args.subdomains_dir).expanduser().resolve() if args.subdomains_dir else settings.subdomains_dir,
         )
-        print(json.dumps(res, indent=2, default=str))
+        if _emit_pack_json():
+            print(json.dumps(res, indent=2, default=str))
+        else:
+            tag = _sev_ansi("PASS", color=color)
+            print(
+                f"[{tag}] pack export -> {res.get('pack_dir', out_dir)} | "
+                f"files={res.get('file_count', 0)} | manifest_sha256={str(res.get('manifest_sha256') or '')[:16]}..."
+            )
         return 0
 
     if action == "import":
@@ -2192,7 +1999,14 @@ def _cmd_pack(args: argparse.Namespace) -> int:
             subdomains_dir=Path(args.subdomains_dir).expanduser().resolve() if args.subdomains_dir else settings.subdomains_dir,
             restore_assets=not args.no_restore_assets,
         )
-        print(json.dumps(res, indent=2, default=str))
+        if _emit_pack_json():
+            print(json.dumps(res, indent=2, default=str))
+        else:
+            tag = _sev_ansi("PASS", color=color)
+            print(
+                f"[{tag}] pack import -> {res.get('target_db', target_db)} | "
+                f"manifest_sha256={str(res.get('manifest_sha256') or '')[:16]}..."
+            )
         return 0
 
     sys.stderr.write(f"Unknown pack action: {action}\n")
@@ -2200,6 +2014,8 @@ def _cmd_pack(args: argparse.Namespace) -> int:
 
 
 def _cmd_backup(args: argparse.Namespace) -> int:
+    from .pipeline.pack_exporter import backup_state
+
     settings = BoresightSettings.from_env(db_path=args.db)
     state_db = (
         Path(args.state_db).expanduser().resolve()
@@ -2215,31 +2031,15 @@ def _cmd_backup(args: argparse.Namespace) -> int:
     subs = Path(args.subdomains_dir).expanduser().resolve() if args.subdomains_dir else settings.subdomains_dir
 
     try:
-        mod = importlib.import_module("boresight.pipeline.pack_exporter")
-        backup_fn = getattr(mod, "backup_state", None)
-    except ModuleNotFoundError:
-        backup_fn = None
-
-    try:
-        if callable(backup_fn):
-            res = _call_supported(
-                backup_fn,
-                settings.db_path,
-                Path(args.dest).expanduser().resolve(),
-                state_db_path=state_db,
-                receipt_key_path=rk_path,
-                logos_dir=logos,
-                subdomains_dir=subs,
-            )
-        else:
-            res = _backup_state_fallback(
-                settings.db_path,
-                Path(args.dest).expanduser().resolve(),
-                state_db_path=state_db,
-                receipt_key_path=rk_path,
-                logos_dir=logos,
-                subdomains_dir=subs,
-            )
+        res = _call_supported(
+            backup_state,
+            settings.db_path,
+            Path(args.dest).expanduser().resolve(),
+            state_db_path=state_db,
+            receipt_key_path=rk_path,
+            logos_dir=logos,
+            subdomains_dir=subs,
+        )
     except Exception as exc:
         if args.json:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
@@ -2256,6 +2056,8 @@ def _cmd_backup(args: argparse.Namespace) -> int:
 
 
 def _cmd_restore(args: argparse.Namespace) -> int:
+    from .pipeline.pack_exporter import restore_state
+
     settings = BoresightSettings.from_env(db_path=args.db)
     state_db = (
         Path(args.state_db).expanduser().resolve()
@@ -2271,35 +2073,17 @@ def _cmd_restore(args: argparse.Namespace) -> int:
     subs = Path(args.subdomains_dir).expanduser().resolve() if args.subdomains_dir else settings.subdomains_dir
 
     try:
-        mod = importlib.import_module("boresight.pipeline.pack_exporter")
-        restore_fn = getattr(mod, "restore_state", None)
-    except ModuleNotFoundError:
-        restore_fn = None
-
-    try:
-        if callable(restore_fn):
-            res = _call_supported(
-                restore_fn,
-                Path(args.archive).expanduser().resolve(),
-                settings.db_path,
-                state_db_path=state_db,
-                receipt_key_path=rk_path,
-                logos_dir=logos,
-                subdomains_dir=subs,
-                overwrite=args.overwrite,
-                expected_manifest_sha256=args.expected_manifest_sha256,
-            )
-        else:
-            res = _restore_state_fallback(
-                Path(args.archive).expanduser().resolve(),
-                settings.db_path,
-                state_db_path=state_db,
-                receipt_key_path=rk_path,
-                logos_dir=logos,
-                subdomains_dir=subs,
-                overwrite=args.overwrite,
-                expected_manifest_sha256=args.expected_manifest_sha256,
-            )
+        res = _call_supported(
+            restore_state,
+            Path(args.archive).expanduser().resolve(),
+            settings.db_path,
+            state_db_path=state_db,
+            receipt_key_path=rk_path,
+            logos_dir=logos,
+            subdomains_dir=subs,
+            overwrite=args.overwrite,
+            expected_manifest_sha256=args.expected_manifest_sha256,
+        )
     except Exception as exc:
         if args.json:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
@@ -2317,7 +2101,7 @@ def _cmd_restore(args: argparse.Namespace) -> int:
 
 def _render_completion_script(shell: str) -> str:
     top_cmds = (
-        "models init serve mcp-stdio search hunt enrich diff ask triage "
+        "models init serve mcp-stdio search hunt enrich diff ask triage export "
         "add-doc doc session receipts engagement pack backup restore doctor completion"
     )
     if shell == "bash":
@@ -2340,20 +2124,20 @@ _boresight_complete() {{
             if [[ ${{COMP_CWORD}} -eq 2 ]]; then
                 COMPREPLY=( $(compgen -W "list verify pull" -- "${{cur}}") )
             else
-                COMPREPLY=( $(compgen -W "--profile --force --fast --dry-run --json" -- "${{cur}}") )
+                COMPREPLY=( $(compgen -W "--profile --force --fast --allow-unpinned --dry-run --json" -- "${{cur}}") )
             fi
             ;;
         init)
-            COMPREPLY=( $(compgen -W "--db --embedder-only --pull-pack --pack-tag --pack-url --from-pack --expected-manifest-sha256 --overwrite --seed-limit --dry-run --json" -- "${{cur}}") )
+            COMPREPLY=( $(compgen -W "--db --embedder-only --pull-pack --pack-tag --pack-url --expected-sha256 --sha256sums-url --from-pack --expected-manifest-sha256 --overwrite --seed-limit --dry-run --json" -- "${{cur}}") )
             ;;
         serve)
-            COMPREPLY=( $(compgen -W "--host --port --db --state-db --readonly --sandbox --lora --lora-sha256 --threads --reload --log-level" -- "${{cur}}") )
+            COMPREPLY=( $(compgen -W "--host --port --uds --ssl-certfile --ssl-keyfile --ssl-ca-certs --trusted-proxies --db --state-db --readonly --sandbox --lora --lora-sha256 --threads --reload --log-level" -- "${{cur}}") )
             ;;
         mcp-stdio)
             COMPREPLY=( $(compgen -W "--db --state-db --readonly --sandbox" -- "${{cur}}") )
             ;;
         search)
-            COMPREPLY=( $(compgen -W "--db --scope --source --mode --rrf-k --alpha --topic --program --min-severity --status --limit --format" -- "${{cur}}") )
+            COMPREPLY=( $(compgen -W "--db --state-db --scope --source --mode --rrf-k --alpha --topic --program --min-severity --status --limit --format" -- "${{cur}}") )
             ;;
         hunt)
             COMPREPLY=( $(compgen -W "--db --state-db --focus --tech --limit --with-llm --engagement --format --out" -- "${{cur}}") )
@@ -2365,10 +2149,13 @@ _boresight_complete() {{
             COMPREPLY=( $(compgen -W "--db --state-db --input-format --format --fail-on-new --fail-on --epss-threshold --limit --out" -- "${{cur}}") )
             ;;
         ask)
-            COMPREPLY=( $(compgen -W "--db --state-db --program --topic --scope --mode --limit --max-tokens --engagement --format" -- "${{cur}}") )
+            COMPREPLY=( $(compgen -W "--db --state-db --readonly --program --topic --scope --mode --limit --max-tokens --engagement --format" -- "${{cur}}") )
             ;;
         triage)
-            COMPREPLY=( $(compgen -W "--title --desc --desc-file --db --state-db --program --weakness --severity --template --no-llm --engagement --draft --out --format" -- "${{cur}}") )
+            COMPREPLY=( $(compgen -W "--title --desc --desc-file --db --state-db --readonly --program --weakness --severity --cvss-vector --cvss-score --template --no-llm --engagement --draft --out --format" -- "${{cur}}") )
+            ;;
+        export)
+            COMPREPLY=( $(compgen -W "--target --program --scenario --vuln-class --protection --tech --limit --format --out --no-validate --db --state-db" -- "${{cur}}") )
             ;;
         add-doc)
             COMPREPLY=( $(compgen -W "--db --state-db --slug --title --program --class --severity --tags --no-embed --engagement" -- "${{cur}}") )
@@ -2379,10 +2166,10 @@ _boresight_complete() {{
             else
                 case "${{sub}}" in
                     add) COMPREPLY=( $(compgen -W "--db --state-db --slug --title --program --class --severity --tags --no-embed --engagement" -- "${{cur}}") ) ;;
-                    list) COMPREPLY=( $(compgen -W "--db --program --class --q --limit --offset --format" -- "${{cur}}") ) ;;
-                    get) COMPREPLY=( $(compgen -W "--db --format" -- "${{cur}}") ) ;;
-                    delete) COMPREPLY=( $(compgen -W "--db --json" -- "${{cur}}") ) ;;
-                    search) COMPREPLY=( $(compgen -W "--db --program --class --mode --limit --format" -- "${{cur}}") ) ;;
+                    list) COMPREPLY=( $(compgen -W "--db --state-db --program --class --q --limit --offset --format" -- "${{cur}}") ) ;;
+                    get) COMPREPLY=( $(compgen -W "--db --state-db --format" -- "${{cur}}") ) ;;
+                    delete) COMPREPLY=( $(compgen -W "--db --state-db --json" -- "${{cur}}") ) ;;
+                    search) COMPREPLY=( $(compgen -W "--db --state-db --program --class --mode --limit --format" -- "${{cur}}") ) ;;
                 esac
             fi
             ;;
@@ -2412,10 +2199,10 @@ _boresight_complete() {{
                 COMPREPLY=( $(compgen -W "export verify import pull" -- "${{cur}}") )
             else
                 case "${{sub}}" in
-                    export) COMPREPLY=( $(compgen -W "--db --include-private --no-assets --logos-dir --subdomains-dir" -- "${{cur}}") ) ;;
-                    verify) COMPREPLY=( $(compgen -W "--db --expected-manifest-sha256 --no-check-indexes" -- "${{cur}}") ) ;;
-                    import) COMPREPLY=( $(compgen -W "--db --overwrite --expected-manifest-sha256 --logos-dir --subdomains-dir --no-restore-assets" -- "${{cur}}") ) ;;
-                    pull) COMPREPLY=( $(compgen -W "--db --tag --url --expected-sha256 --expected-manifest-sha256 --out --import --overwrite --dry-run --json" -- "${{cur}}") ) ;;
+                    export) COMPREPLY=( $(compgen -W "--db --include-private --no-assets --logos-dir --subdomains-dir --json" -- "${{cur}}") ) ;;
+                    verify) COMPREPLY=( $(compgen -W "--db --expected-manifest-sha256 --no-check-indexes --json" -- "${{cur}}") ) ;;
+                    import) COMPREPLY=( $(compgen -W "--db --overwrite --expected-manifest-sha256 --logos-dir --subdomains-dir --no-restore-assets --json" -- "${{cur}}") ) ;;
+                    pull) COMPREPLY=( $(compgen -W "--db --tag --url --expected-sha256 --sha256sums-url --expected-manifest-sha256 --out --import --overwrite --dry-run --json" -- "${{cur}}") ) ;;
                 esac
             fi
             ;;
@@ -2438,6 +2225,8 @@ complete -F _boresight_complete boresight
 """
 
     if shell == "zsh":
+        profiles_zsh = " ".join(sorted(MODEL_PROFILES_MAP.keys()))
+        targets_zsh = " ".join(VALID_ECOSYSTEM_TARGETS)
         return f"""#compdef boresight
 # zsh completion for boresight v{__version__}
 _boresight() {{
@@ -2453,6 +2242,7 @@ _boresight() {{
         'diff:Compare two scanner outputs or enriched snapshots'
         'ask:Ask the local ASMIE security analyst'
         'triage:Pre-submission bug bounty finding triage'
+        'export:Export schema-validated ecosystem bundles (metamorph, bounty-report-studio, ebpf-sentinel)'
         'add-doc:Ingest a private Markdown note into custom_docs'
         'doc:Manage private Markdown notes (add, list, get, delete, search)'
         'session:Inspect, export, and verify agent sessions'
@@ -2476,13 +2266,148 @@ _boresight() {{
             ;;
         args)
             case $words[1] in
-                models) _values 'action' list verify pull ;;
-                doc) _values 'action' add list get delete search ;;
-                session) _values 'action' list show export verify ;;
-                receipts) _values 'action' verify rotate ;;
-                engagement) _values 'action' create list show export delete ;;
-                pack) _values 'action' export verify import pull ;;
-                completion) _values 'shell' bash zsh fish ;;
+                models)
+                    _arguments '1:action:(list verify pull)' \\
+                        '--profile[Model profile]:profile:({profiles_zsh})' \\
+                        '--force[Force re-download]' '--fast[Fast verify]' \\
+                        '--allow-unpinned[Allow unpinned profiles]' '--dry-run[Plan only]' '--json[JSON output]'
+                    ;;
+                init)
+                    _arguments '--db[SQLite DB path]:file:_files' '--embedder-only[MiniLM-only profile]' \\
+                        '--pull-pack[Pull portable pack]' '--pack-tag[Release tag]:tag:' '--pack-url[Archive URL]:url:' \\
+                        '--expected-sha256[Expected archive SHA-256]:sha256:' '--sha256sums-url[SHA256SUMS URL]:url:' \\
+                        '--from-pack[Local pack path]:file:_files' '--expected-manifest-sha256[Manifest SHA-256]:sha256:' \\
+                        '--overwrite[Overwrite existing DB]' '--seed-limit[Initial sync limit]:n:' '--dry-run[Plan only]' '--json[JSON output]'
+                    ;;
+                serve)
+                    _arguments '--host[Bind host]:host:' '--port[Bind port]:port:' \\
+                        '--uds[Unix domain socket path]:file:_files' \\
+                        '--ssl-certfile[TLS certificate file]:file:_files' '--ssl-keyfile[TLS private key file]:file:_files' \\
+                        '--ssl-ca-certs[TLS CA bundle]:file:_files' '--trusted-proxies[Trusted proxy CIDRs]:proxies:' \\
+                        '--db[SQLite DB path]:file:_files' '--state-db[State DB path]:file:_files' \\
+                        '--readonly[Read-only DB mode]' '--sandbox[Enable ASMIE sandbox]' \\
+                        '--lora[LoRA .asml path]:file:_files' '--lora-sha256[Expected LoRA SHA-256]:sha256:' \\
+                        '--threads[CPU threads]:n:' '--reload[Dev reload]' '--log-level[Log level]:level:(debug info warning error)'
+                    ;;
+                mcp-stdio)
+                    _arguments '--db[SQLite DB path]:file:_files' '--state-db[State DB path]:file:_files' \\
+                        '--readonly[Read-only DB mode]' '--sandbox[Enable ASMIE sandbox]'
+                    ;;
+                search)
+                    _arguments '--db[SQLite DB path]:file:_files' '--state-db[State DB path]:file:_files' \\
+                        '--scope[Search scope]:scope:(all reports sections techniques cves custom_docs)' \\
+                        '--source[Technique source]:source:' '--mode[Search mode]:mode:(hybrid semantic lexical)' \\
+                        '--topic[Topic filter]:topic:' '--program[Program filter]:program:' \\
+                        '--min-severity[Minimum severity]:sev:(none low medium high critical)' \\
+                        '--status[Status filter]:status:' '--limit[Result limit]:n:' \\
+                        '--format[Output format]:fmt:(table json jsonl md)' '*:query:'
+                    ;;
+                hunt)
+                    _arguments '--db[SQLite DB path]:file:_files' '--state-db[State DB path]:file:_files' \\
+                        '--focus[Focus area]:focus:' '*--tech[Detected technology]:tech:' '--limit[Limit]:n:' \\
+                        '--with-llm[Append ASMIE briefing]' '--engagement[Pin to engagement]:slug:' \\
+                        '--format[Output format]:fmt:(md json)' '--out[Output file]:file:_files' '1:target:'
+                    ;;
+                enrich)
+                    _arguments '--db[SQLite DB path]:file:_files' '--state-db[State DB path]:file:_files' \\
+                        '--format[Input format]:fmt:(auto nuclei burp sarif nmap sbom ebpf-sentinel metamorph)' \\
+                        '--fail-on[Policy fail threshold]:sev:(none kev critical high medium low)' \\
+                        '--baseline[Baseline scan file]:file:_files' '--fail-on-new[Fail on new findings]' \\
+                        '--epss-threshold[EPSS threshold pct]:pct:' '--limit[Limit]:n:' \\
+                        '--watch[Watch directory]:dir:_files -/' '--interval[Poll interval sec]:sec:' '--once[Single pass]' \\
+                        '--engagement[Pin to engagement]:slug:' '--output-format[Stdout format]:fmt:(md json sarif)' \\
+                        '--md-out[Markdown output]:file:_files' '--json-out[JSON output]:file:_files' \\
+                        '--sarif-out[SARIF output]:file:_files' '1:file:_files'
+                    ;;
+                diff)
+                    _arguments '--db[SQLite DB path]:file:_files' '--state-db[State DB path]:file:_files' \\
+                        '--input-format[Input format]:fmt:(auto nuclei burp sarif nmap sbom ebpf-sentinel metamorph)' \\
+                        '--format[Output format]:fmt:(md json)' '--fail-on-new[Fail on regressions]' \\
+                        '--fail-on[Policy threshold]:sev:(none kev critical high medium low)' \\
+                        '--epss-threshold[EPSS threshold]:pct:' '--limit[Limit]:n:' '--out[Output file]:file:_files' \\
+                        '1:old:_files' '2:new:_files'
+                    ;;
+                ask)
+                    _arguments '--db[SQLite DB path]:file:_files' '--state-db[State DB path]:file:_files' \\
+                        '--readonly[Read-only DB mode]' '--program[Program filter]:program:' '--topic[Topic filter]:topic:' \\
+                        '--scope[Search scope]:scope:(all reports sections techniques cves custom_docs)' \\
+                        '--mode[Search mode]:mode:(hybrid semantic lexical)' '--limit[Context hits]:n:' \\
+                        '--max-tokens[Max completion tokens]:n:' '--engagement[Pin to engagement]:slug:' \\
+                        '--format[Output format]:fmt:(md json)' '1:question:'
+                    ;;
+                triage)
+                    _arguments '--title[Finding title]:title:' '--desc[Description]:desc:' '--desc-file[Description file]:file:_files' \\
+                        '--db[SQLite DB path]:file:_files' '--state-db[State DB path]:file:_files' \\
+                        '--readonly[Read-only DB mode]' '--program[Program]:program:' '--weakness[Weakness]:weakness:' \\
+                        '--severity[Severity claim]:sev:(none low medium high critical)' \\
+                        '--cvss-vector[CVSS v3.x vector]:vector:' '--cvss-score[CVSS base score]:score:' \\
+                        '--template[Draft template]:tpl:(h1 bugcrowd intigriti jira ghsa)' \\
+                        '--no-llm[Deterministic mode]' '--engagement[Pin to engagement]:slug:' \\
+                        '--draft[Emit finding draft]' '--out[Output file]:file:_files' '--format[Output format]:fmt:(md json)'
+                    ;;
+                export)
+                    _arguments '--target[Ecosystem target]:target:({targets_zsh})' \\
+                        '--program[Target program]:program:' '--scenario[Finding scenario]:scenario:' \\
+                        '--vuln-class[Vulnerability class]:cls:' '--protection[Protection bypass filter]:prot:' \\
+                        '*--tech[Stack technology]:tech:' '--limit[Max items]:n:' \\
+                        '--format[Output format]:fmt:(auto json yaml md)' '--out[Output file]:file:_files' \\
+                        '--no-validate[Skip JSON schema validation]' \\
+                        '--db[SQLite DB path]:file:_files' '--state-db[State DB path]:file:_files'
+                    ;;
+                doc)
+                    _arguments '1:action:(add list get delete search)' \\
+                        '--db[SQLite DB path]:file:_files' '--state-db[State DB path]:file:_files' \\
+                        '--slug[Doc slug]:slug:' '--title[Doc title]:title:' '--program[Program]:program:' \\
+                        '--class[Vuln class]:cls:' '--severity[Severity]:sev:' '--tags[Tags]:tags:' \\
+                        '--q[Filter query]:q:' '--mode[Search mode]:mode:(hybrid semantic lexical)' \\
+                        '--limit[Limit]:n:' '--offset[Offset]:n:' '--format[Format]:fmt:(table json md)' '--json[JSON output]'
+                    ;;
+                session)
+                    _arguments '1:action:(list show export verify)' \\
+                        '--db[SQLite DB path]:file:_files' '--state-db[State DB path]:file:_files' \\
+                        '--limit[Limit]:n:' '--offset[Offset]:n:' '--format[Format]:fmt:(table md json)' \\
+                        '--out[Output file]:file:_files' '--json[JSON output]'
+                    ;;
+                receipts)
+                    _arguments '1:action:(verify rotate)' \\
+                        '--db[SQLite DB path]:file:_files' '--state-db[State DB path]:file:_files' \\
+                        '--session[Session ID]:sid:' '--label[Key rotation label]:label:' '--json[JSON output]'
+                    ;;
+                engagement)
+                    _arguments '1:action:(create list show export delete)' \\
+                        '--db[SQLite DB path]:file:_files' '--state-db[State DB path]:file:_files' \\
+                        '--name[Engagement name]:name:' '--target[Target]:target:' '--program[Program]:program:' \\
+                        '*--scope[In-scope asset]:scope:' '--status[Status]:st:(active paused completed archived)' \\
+                        '--notes[Notes]:notes:' '--limit[Limit]:n:' '--offset[Offset]:n:' \\
+                        '--format[Output format]:fmt:(table md json bundle)' '--out[Output path]:file:_files' '--json[JSON output]'
+                    ;;
+                pack)
+                    _arguments '1:action:(export verify import pull)' \\
+                        '--db[SQLite DB path]:file:_files' '--include-private[Include private data]' \\
+                        '--no-assets[Skip assets]' '--overwrite[Overwrite target DB]' \\
+                        '--expected-sha256[Expected archive SHA-256]:sha256:' '--sha256sums-url[SHA256SUMS URL]:url:' \\
+                        '--expected-manifest-sha256[Expected manifest SHA-256]:sha256:' \\
+                        '--no-check-indexes[Skip index check]' '--tag[Release tag]:tag:' '--url[Archive URL]:url:' \\
+                        '--out[Output dir]:dir:_files -/' '--import[Import after pull]' '--dry-run[Plan only]' '--json[JSON output]'
+                    ;;
+                backup)
+                    _arguments '--db[SQLite DB path]:file:_files' '--state-db[State DB path]:file:_files' \\
+                        '--receipt-key[Receipt key path]:file:_files' '--logos-dir[Logos dir]:dir:_files -/' \\
+                        '--subdomains-dir[Subdomains dir]:dir:_files -/' '--json[JSON output]' '1:dest:_files'
+                    ;;
+                restore)
+                    _arguments '--db[SQLite DB path]:file:_files' '--state-db[State DB path]:file:_files' \\
+                        '--receipt-key[Receipt key path]:file:_files' '--logos-dir[Logos dir]:dir:_files -/' \\
+                        '--subdomains-dir[Subdomains dir]:dir:_files -/' '--overwrite[Overwrite existing DB]' \\
+                        '--expected-manifest-sha256[Expected manifest SHA-256]:sha256:' '--json[JSON output]' '1:archive:_files'
+                    ;;
+                doctor)
+                    _arguments '--db[SQLite DB path]:file:_files' '--fast[Skip large GGUF SHA-256]' \\
+                        '--embedder-only[Embedder-only check]' '--json[JSON output]'
+                    ;;
+                completion)
+                    _values 'shell' bash zsh fish
+                    ;;
                 *) _files ;;
             esac
             ;;
@@ -2492,8 +2417,12 @@ compdef _boresight boresight
 """
 
     if shell == "fish":
+        profiles_fish = " ".join(sorted(MODEL_PROFILES_MAP.keys()))
+        targets_fish = " ".join(VALID_ECOSYSTEM_TARGETS)
         return f"""# fish completion for boresight v{__version__}
 complete -c boresight -f
+complete -c boresight -l version -d "Show version"
+complete -c boresight -l no-color -d "Disable ANSI color output"
 complete -c boresight -n "__fish_use_subcommand" -a "models" -d "List, verify, or pull local models"
 complete -c boresight -n "__fish_use_subcommand" -a "init" -d "Guided 1-command bootstrap"
 complete -c boresight -n "__fish_use_subcommand" -a "serve" -d "Start local FastAPI server"
@@ -2504,6 +2433,7 @@ complete -c boresight -n "__fish_use_subcommand" -a "enrich" -d "Enrich scanner 
 complete -c boresight -n "__fish_use_subcommand" -a "diff" -d "Diff two scanner outputs or snapshots"
 complete -c boresight -n "__fish_use_subcommand" -a "ask" -d "Ask the local ASMIE analyst"
 complete -c boresight -n "__fish_use_subcommand" -a "triage" -d "Pre-submission finding triage"
+complete -c boresight -n "__fish_use_subcommand" -a "export" -d "Export schema-validated ecosystem bundles"
 complete -c boresight -n "__fish_use_subcommand" -a "add-doc" -d "Ingest a private Markdown note"
 complete -c boresight -n "__fish_use_subcommand" -a "doc" -d "Manage custom notes"
 complete -c boresight -n "__fish_use_subcommand" -a "session" -d "Manage agent sessions"
@@ -2516,11 +2446,92 @@ complete -c boresight -n "__fish_use_subcommand" -a "doctor" -d "Verify runtime 
 complete -c boresight -n "__fish_use_subcommand" -a "completion" -d "Print shell completions"
 
 complete -c boresight -n "__fish_seen_subcommand_from models" -a "list verify pull"
+complete -c boresight -n "__fish_seen_subcommand_from models" -l profile -r -a "{profiles_fish}" -d "Model profile"
+complete -c boresight -n "__fish_seen_subcommand_from models" -l force -d "Force re-download"
+complete -c boresight -n "__fish_seen_subcommand_from models" -l fast -d "Fast verify"
+complete -c boresight -n "__fish_seen_subcommand_from models" -l allow-unpinned -d "Allow unpinned profiles"
+complete -c boresight -n "__fish_seen_subcommand_from models" -l dry-run -d "Dry-run plan"
+complete -c boresight -n "__fish_seen_subcommand_from models" -l json -d "JSON output"
+
+complete -c boresight -n "__fish_seen_subcommand_from init" -l db -r -d "SQLite DB path"
+complete -c boresight -n "__fish_seen_subcommand_from init" -l embedder-only -d "Embedder-only profile"
+complete -c boresight -n "__fish_seen_subcommand_from init" -l pull-pack -d "Pull Portable Knowledge Pack"
+complete -c boresight -n "__fish_seen_subcommand_from init" -l pack-tag -r -d "Release tag"
+complete -c boresight -n "__fish_seen_subcommand_from init" -l pack-url -r -d "Pack archive URL"
+complete -c boresight -n "__fish_seen_subcommand_from init" -l expected-sha256 -r -d "Expected archive SHA-256"
+complete -c boresight -n "__fish_seen_subcommand_from init" -l sha256sums-url -r -d "Verified SHA256SUMS URL"
+complete -c boresight -n "__fish_seen_subcommand_from init" -l expected-manifest-sha256 -r -d "Expected manifest SHA-256"
+complete -c boresight -n "__fish_seen_subcommand_from init" -l from-pack -r -d "Local pack path"
+complete -c boresight -n "__fish_seen_subcommand_from init" -l overwrite -d "Overwrite existing DB"
+complete -c boresight -n "__fish_seen_subcommand_from init" -l dry-run -d "Dry-run plan"
+complete -c boresight -n "__fish_seen_subcommand_from init" -l json -d "JSON output"
+
+complete -c boresight -n "__fish_seen_subcommand_from serve" -l host -r -d "Bind host"
+complete -c boresight -n "__fish_seen_subcommand_from serve" -l port -r -d "Bind port"
+complete -c boresight -n "__fish_seen_subcommand_from serve" -l uds -r -d "Unix domain socket path"
+complete -c boresight -n "__fish_seen_subcommand_from serve" -l ssl-certfile -r -d "TLS cert file"
+complete -c boresight -n "__fish_seen_subcommand_from serve" -l ssl-keyfile -r -d "TLS key file"
+complete -c boresight -n "__fish_seen_subcommand_from serve" -l ssl-ca-certs -r -d "TLS CA bundle"
+complete -c boresight -n "__fish_seen_subcommand_from serve" -l trusted-proxies -r -d "Trusted proxy CIDRs"
+complete -c boresight -n "__fish_seen_subcommand_from serve" -l db -r -d "SQLite DB path"
+complete -c boresight -n "__fish_seen_subcommand_from serve" -l state-db -r -d "State DB path"
+complete -c boresight -n "__fish_seen_subcommand_from serve" -l readonly -d "Read-only DB mode"
+complete -c boresight -n "__fish_seen_subcommand_from serve" -l sandbox -d "ASMIE sandbox mode"
+
+complete -c boresight -n "__fish_seen_subcommand_from search" -l db -r -d "SQLite DB path"
+complete -c boresight -n "__fish_seen_subcommand_from search" -l state-db -r -d "State DB path"
+complete -c boresight -n "__fish_seen_subcommand_from search" -l scope -r -a "all reports sections techniques cves custom_docs" -d "Search scope"
+complete -c boresight -n "__fish_seen_subcommand_from search" -l mode -r -a "hybrid semantic lexical" -d "Search mode"
+complete -c boresight -n "__fish_seen_subcommand_from search" -l format -r -a "table json jsonl md" -d "Output format"
+
+complete -c boresight -n "__fish_seen_subcommand_from ask" -l db -r -d "SQLite DB path"
+complete -c boresight -n "__fish_seen_subcommand_from ask" -l state-db -r -d "State DB path"
+complete -c boresight -n "__fish_seen_subcommand_from ask" -l readonly -d "Read-only DB mode"
+complete -c boresight -n "__fish_seen_subcommand_from ask" -l program -r -d "Program filter"
+complete -c boresight -n "__fish_seen_subcommand_from ask" -l format -r -a "md json" -d "Output format"
+
+complete -c boresight -n "__fish_seen_subcommand_from triage" -l title -r -d "Finding title"
+complete -c boresight -n "__fish_seen_subcommand_from triage" -l desc -r -d "Finding description"
+complete -c boresight -n "__fish_seen_subcommand_from triage" -l db -r -d "SQLite DB path"
+complete -c boresight -n "__fish_seen_subcommand_from triage" -l state-db -r -d "State DB path"
+complete -c boresight -n "__fish_seen_subcommand_from triage" -l readonly -d "Read-only DB mode"
+complete -c boresight -n "__fish_seen_subcommand_from triage" -l cvss-vector -r -d "CVSS v3.x vector"
+complete -c boresight -n "__fish_seen_subcommand_from triage" -l cvss-score -r -d "CVSS base score"
+complete -c boresight -n "__fish_seen_subcommand_from triage" -l template -r -a "h1 bugcrowd intigriti jira ghsa" -d "Disclosure template"
+complete -c boresight -n "__fish_seen_subcommand_from triage" -l no-llm -d "Deterministic triage"
+complete -c boresight -n "__fish_seen_subcommand_from triage" -l draft -d "Emit finding draft"
+
+complete -c boresight -n "__fish_seen_subcommand_from export" -l target -r -a "{targets_fish}" -d "Ecosystem target"
+complete -c boresight -n "__fish_seen_subcommand_from export" -l program -r -d "Target program"
+complete -c boresight -n "__fish_seen_subcommand_from export" -l scenario -r -d "Security scenario"
+complete -c boresight -n "__fish_seen_subcommand_from export" -l vuln-class -r -d "Vulnerability class"
+complete -c boresight -n "__fish_seen_subcommand_from export" -l tech -r -d "Stack technology"
+complete -c boresight -n "__fish_seen_subcommand_from export" -l format -r -a "auto json yaml md" -d "Output format"
+complete -c boresight -n "__fish_seen_subcommand_from export" -l out -r -d "Output file"
+complete -c boresight -n "__fish_seen_subcommand_from export" -l db -r -d "SQLite DB path"
+complete -c boresight -n "__fish_seen_subcommand_from export" -l state-db -r -d "State DB path"
+
 complete -c boresight -n "__fish_seen_subcommand_from doc" -a "add list get delete search"
+complete -c boresight -n "__fish_seen_subcommand_from doc" -l db -r -d "SQLite DB path"
+complete -c boresight -n "__fish_seen_subcommand_from doc" -l state-db -r -d "State DB path"
 complete -c boresight -n "__fish_seen_subcommand_from session" -a "list show export verify"
+complete -c boresight -n "__fish_seen_subcommand_from session" -l db -r -d "SQLite DB path"
+complete -c boresight -n "__fish_seen_subcommand_from session" -l state-db -r -d "State DB path"
 complete -c boresight -n "__fish_seen_subcommand_from receipts" -a "verify rotate"
+complete -c boresight -n "__fish_seen_subcommand_from receipts" -l db -r -d "SQLite DB path"
+complete -c boresight -n "__fish_seen_subcommand_from receipts" -l state-db -r -d "State DB path"
+complete -c boresight -n "__fish_seen_subcommand_from receipts" -l json -d "JSON output"
 complete -c boresight -n "__fish_seen_subcommand_from engagement" -a "create list show export delete"
+complete -c boresight -n "__fish_seen_subcommand_from engagement" -l format -r -a "table md json bundle" -d "Output format"
+complete -c boresight -n "__fish_seen_subcommand_from engagement" -l out -r -d "Output file or zip path"
+complete -c boresight -n "__fish_seen_subcommand_from engagement" -l json -d "JSON output"
 complete -c boresight -n "__fish_seen_subcommand_from pack" -a "export verify import pull"
+complete -c boresight -n "__fish_seen_subcommand_from pack" -l expected-sha256 -r -d "Expected archive SHA-256"
+complete -c boresight -n "__fish_seen_subcommand_from pack" -l sha256sums-url -r -d "SHA256SUMS URL"
+complete -c boresight -n "__fish_seen_subcommand_from pack" -l json -d "JSON output"
+complete -c boresight -n "__fish_seen_subcommand_from doctor" -l fast -d "Skip large GGUF SHA-256"
+complete -c boresight -n "__fish_seen_subcommand_from doctor" -l embedder-only -d "Embedder-only check"
+complete -c boresight -n "__fish_seen_subcommand_from doctor" -l json -d "JSON output"
 complete -c boresight -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"
 """
 
@@ -2699,9 +2710,10 @@ def build_parser() -> argparse.ArgumentParser:
     # models
     sp = sub.add_parser("models", help="List, verify SHA-256 digests, or download official local models")
     sp.add_argument("models_action", choices=["list", "verify", "pull"])
-    sp.add_argument("--profile", default="full", choices=["full", "embedder-only", "bge", "all"])
+    sp.add_argument("--profile", default="full", choices=sorted(MODEL_PROFILES_MAP.keys()))
     sp.add_argument("--force", action="store_true", help="Re-download artifacts even if already present and verified")
     sp.add_argument("--fast", action="store_true", help="Skip full SHA-256 hashing on verify")
+    sp.add_argument("--allow-unpinned", action="store_true", help="Opt in to unpinned community model tiers (edge, workstation-7b, reranker-minilm)")
     sp.add_argument("--dry-run", action="store_true", help="Print planned downloads without performing network I/O")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=_cmd_models)
@@ -2713,6 +2725,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--pull-pack", action="store_true", help="Download and import a pre-built Portable Knowledge Pack")
     sp.add_argument("--pack-tag", default="latest", help="Release tag for --pull-pack (default: latest)")
     sp.add_argument("--pack-url", default=None, help="Explicit archive URL override for --pull-pack")
+    sp.add_argument("--expected-sha256", default=None, help="Expected 64-hex SHA-256 digest of the downloaded pack archive")
+    sp.add_argument("--sha256sums-url", default=None, help="Optional verified HTTPS SHA256SUMS URL for --pull-pack")
     sp.add_argument("--from-pack", default=None, help="Import a local Portable Knowledge Pack directory, .tar.gz, or .zip archive")
     sp.add_argument("--expected-manifest-sha256", default=None, help="Expected SHA-256 hex digest of pack manifest.json")
     sp.add_argument("--overwrite", action="store_true", help="Overwrite existing database when importing a pack")
@@ -2725,6 +2739,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("serve", help="Start the local FastAPI server (Command Deck UI + MCP + OpenAI + Ollama + Anthropic + REST v1)")
     sp.add_argument("--host", default=os.environ.get("BORESIGHT_HOST", "127.0.0.1"))
     sp.add_argument("--port", type=int, default=int(os.environ.get("BORESIGHT_PORT", "8787")))
+    sp.add_argument("--uds", default=None, help="Bind a Unix domain socket path instead of TCP host:port")
+    sp.add_argument("--ssl-certfile", default=None, help="TLS server certificate PEM file (requires --ssl-keyfile)")
+    sp.add_argument("--ssl-keyfile", default=None, help="TLS server private key PEM file (requires --ssl-certfile)")
+    sp.add_argument("--ssl-ca-certs", default=None, help="Optional TLS CA certificate bundle for mTLS")
+    sp.add_argument("--trusted-proxies", default=None, help="Comma-separated trusted proxy IPs/CIDRs (sets BORESIGHT_TRUSTED_PROXIES)")
     sp.add_argument("--db", default=None)
     sp.add_argument("--state-db", default=None, help="Optional separate SQLite state DB path for sessions/receipts/engagements (BORESIGHT_STATE_DB)")
     sp.add_argument("--readonly", action="store_true", help="Open SQLite DB in read-only mode (also via BORESIGHT_READONLY=1)")
@@ -2748,6 +2767,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("search", help="Run hybrid semantic + lexical search against the local KB")
     sp.add_argument("query")
     sp.add_argument("--db", default=None)
+    sp.add_argument("--state-db", default=None)
     sp.add_argument("--scope", default="all", choices=["all", "reports", "sections", "techniques", "cves", "custom_docs"])
     sp.add_argument("--source", default=None, help="Filter techniques by knowledge source (e.g. MITRE-ATTACK, OWASP-CheatSheets, PayloadsAllTheThings)")
     sp.add_argument("--mode", default="hybrid", choices=["hybrid", "semantic", "lexical"])
@@ -2816,6 +2836,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("question", help="Security question text, or '-' to read from stdin")
     sp.add_argument("--db", default=None)
     sp.add_argument("--state-db", default=None)
+    sp.add_argument("--readonly", action="store_true", help="Open corpus database in read-only mode")
     sp.add_argument("--program", default=None)
     sp.add_argument("--topic", default=None)
     sp.add_argument("--scope", default="all")
@@ -2833,9 +2854,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--desc-file", default=None, help="Path to description text file, or '-' to read from stdin")
     sp.add_argument("--db", default=None)
     sp.add_argument("--state-db", default=None)
+    sp.add_argument("--readonly", action="store_true", help="Open corpus database in read-only mode")
     sp.add_argument("--program", default=None)
     sp.add_argument("--weakness", default=None)
     sp.add_argument("--severity", default=None)
+    sp.add_argument("--cvss-vector", default=None, help="Optional CVSS v3.0/v3.1 vector string (computed offline)")
+    sp.add_argument("--cvss-score", type=float, default=None, help="Optional explicit numeric CVSS base score (0.0..10.0)")
     sp.add_argument("--template", default="h1", choices=list(VALID_TRIAGE_TEMPLATES), help="Disclosure draft template (default: h1)")
     sp.add_argument("--no-llm", "--deterministic", dest="no_llm", action="store_true", help="Force fast deterministic heuristic triage without loading LLM")
     sp.add_argument("--engagement", default=None, help="Pin triage verdict and draft to an engagement slug")
@@ -2843,6 +2867,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--out", default=None, help="Write triage verdict or finding draft to file")
     sp.add_argument("--format", default="md", choices=["md", "json"])
     sp.set_defaults(func=_cmd_triage)
+
+    # export
+    sp = sub.add_parser("export", help="Export schema-validated offline ecosystem bundles (metamorph, bounty-report-studio, ebpf-sentinel)")
+    sp.add_argument("--target", required=True, choices=list(VALID_ECOSYSTEM_TARGETS), help="Downstream ecosystem target")
+    sp.add_argument("--program", default="Shopify", help="Target program or organization (default: Shopify)")
+    sp.add_argument("--scenario", default=None, help="Finding or threat scenario description")
+    sp.add_argument("--vuln-class", default="SSRF", help="Vulnerability class (default: SSRF)")
+    sp.add_argument("--protection", default="ssrf", help="Defense protection category for bypass lookup (default: ssrf)")
+    sp.add_argument("--tech", action="append", default=[], help="Stack technology/version (repeatable or comma-separated)")
+    sp.add_argument("--limit", type=int, default=5, help="Max items per section (default: 5)")
+    sp.add_argument("--format", default="auto", choices=["auto", "json", "yaml", "md"], help="Output serialization format")
+    sp.add_argument("--out", default=None, help="Optional output file path")
+    sp.add_argument("--no-validate", action="store_true", help="Skip Draft 2020-12 JSON schema validation")
+    sp.add_argument("--db", default=None)
+    sp.add_argument("--state-db", default=None)
+    sp.set_defaults(func=_cmd_export)
 
     # add-doc (preserved top-level alias for 100% backwards compatibility)
     sp = sub.add_parser("add-doc", help="Ingest a private Markdown note into custom_docs + Int8 vectors (use '-' for stdin)")
@@ -2879,6 +2919,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_dl = doc_sub.add_parser("list", help="List private custom docs")
     sp_dl.add_argument("--db", default=None)
+    sp_dl.add_argument("--state-db", default=None)
     sp_dl.add_argument("--program", default=None)
     sp_dl.add_argument("--class", dest="vuln_class", default=None)
     sp_dl.add_argument("--q", default=None)
@@ -2890,18 +2931,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp_dg = doc_sub.add_parser("get", help="Show a private custom doc by slug")
     sp_dg.add_argument("slug")
     sp_dg.add_argument("--db", default=None)
+    sp_dg.add_argument("--state-db", default=None)
     sp_dg.add_argument("--format", default="md", choices=["md", "json"])
     sp_dg.set_defaults(func=_cmd_doc)
 
     sp_dd = doc_sub.add_parser("delete", help="Delete a private custom doc by slug")
     sp_dd.add_argument("slug")
     sp_dd.add_argument("--db", default=None)
+    sp_dd.add_argument("--state-db", default=None)
     sp_dd.add_argument("--json", action="store_true")
     sp_dd.set_defaults(func=_cmd_doc)
 
     sp_ds = doc_sub.add_parser("search", help="Search private custom docs via hybrid/semantic/lexical search")
     sp_ds.add_argument("query")
     sp_ds.add_argument("--db", default=None)
+    sp_ds.add_argument("--state-db", default=None)
     sp_ds.add_argument("--program", default=None)
     sp_ds.add_argument("--class", dest="vuln_class", default=None)
     sp_ds.add_argument("--mode", default="hybrid", choices=["hybrid", "semantic", "lexical"])
@@ -2995,12 +3039,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp_es.add_argument("--format", default="md", choices=["md", "json"])
     sp_es.set_defaults(func=_cmd_engagement)
 
-    sp_ex = eng_sub.add_parser("export", help="Export engagement report as Markdown or JSON")
+    sp_ex = eng_sub.add_parser("export", help="Export engagement report as Markdown, JSON, or signed offline .zip bundle")
     sp_ex.add_argument("slug")
     sp_ex.add_argument("--db", default=None)
     sp_ex.add_argument("--state-db", default=None)
-    sp_ex.add_argument("--format", default="md", choices=["md", "json"])
+    sp_ex.add_argument("--format", default="md", choices=["md", "json", "bundle"])
     sp_ex.add_argument("--out", default=None)
+    sp_ex.add_argument("--json", action="store_true", help="Emit JSON summary when exporting --format bundle")
     sp_ex.set_defaults(func=_cmd_engagement)
 
     sp_ed = eng_sub.add_parser("delete", help="Delete an engagement and its pinned artifacts")
@@ -3022,6 +3067,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_pe.add_argument("--no-assets", action="store_true", help="Do not bundle subdomains/logos assets")
     sp_pe.add_argument("--logos-dir", default=None)
     sp_pe.add_argument("--subdomains-dir", default=None)
+    sp_pe.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     sp_pe.set_defaults(func=_cmd_pack)
 
     sp_pv = pack_sub.add_parser("verify", help="Cryptographically and structurally verify a Portable Knowledge Pack")
@@ -3029,6 +3075,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_pv.add_argument("--db", default=None)
     sp_pv.add_argument("--expected-manifest-sha256", default=None, help="Pin exact expected SHA-256 of manifest.json")
     sp_pv.add_argument("--no-check-indexes", action="store_true", help="Skip canonical SQLite index parity check")
+    sp_pv.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     sp_pv.set_defaults(func=_cmd_pack)
 
     sp_pi = pack_sub.add_parser("import", help="Verify and import a Portable Knowledge Pack directory or archive")
@@ -3040,6 +3087,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_pi.add_argument("--logos-dir", default=None)
     sp_pi.add_argument("--subdomains-dir", default=None)
     sp_pi.add_argument("--no-restore-assets", action="store_true")
+    sp_pi.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     sp_pi.set_defaults(func=_cmd_pack)
 
     sp_pp = pack_sub.add_parser("pull", help="Download (and optionally import) a hosted Portable Knowledge Pack")
@@ -3047,6 +3095,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_pp.add_argument("--tag", default="latest", help="Release tag to pull (default: latest)")
     sp_pp.add_argument("--url", default=None, help="Explicit pack archive URL override")
     sp_pp.add_argument("--expected-sha256", default=None, help="Expected SHA-256 hex digest of the downloaded archive")
+    sp_pp.add_argument("--sha256sums-url", default=None, help="Optional verified HTTPS SHA256SUMS URL")
     sp_pp.add_argument("--expected-manifest-sha256", default=None, help="Expected SHA-256 hex digest of manifest.json when importing")
     sp_pp.add_argument("--out", default=None, help="Output directory for downloaded pack archive")
     sp_pp.add_argument("--import", dest="do_import", action="store_true", help="Verify and import the pack after downloading")

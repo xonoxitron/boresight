@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Boresight v0.4.0 - Zero-Stress POSIX Installer (Linux / macOS / BSD)
+# Boresight v0.5.0 - Zero-Stress POSIX Installer (Linux / macOS / BSD)
 # ==============================================================================
 # Auto-detects OS, CPU architecture, Python 3.11-3.13, CMake/Ninja, and Node.js.
 # Builds ASMIE v0.4.0 shared library + native C99 Int8 SIMD kernel, creates an
@@ -11,7 +11,7 @@
 # Works BOTH inside a local git checkout AND piped directly over curl:
 #   curl -fsSL https://raw.githubusercontent.com/xonoxitron/boresight/main/scripts/install.sh | bash
 #   ./scripts/install.sh --embedder-only
-#   ./scripts/install.sh --embedder-only --from-pack /path/to/boresight-pack.tar.gz
+#   ./scripts/install.sh --embedder-only --from-pack ./boresight-pack.tar.gz
 #   ./scripts/install.sh --uninstall
 # ==============================================================================
 set -euo pipefail
@@ -24,6 +24,7 @@ EMBEDDER_ONLY=0
 PULL_PACK=0
 FROM_PACK=""
 SKIP_ASMIE=0
+FORCE_ASMIE=0
 SKIP_NATIVE=0
 SKIP_FRONTEND=0
 SKIP_INIT=0
@@ -31,7 +32,7 @@ UNINSTALL=0
 
 usage() {
   cat <<'EOF'
-Boresight v0.4.0 - Zero-Stress POSIX Installer (Linux / macOS)
+Boresight v0.5.0 - Zero-Stress POSIX Installer (Linux / macOS)
 
 Usage:
   ./scripts/install.sh [OPTIONS]
@@ -40,7 +41,8 @@ Usage:
 Options:
   --prefix DIR         Symlink CLI binary into DIR/bin (default: $HOME/.local)
   --install-dir DIR    Clone destination when run standalone (default: $HOME/.local/share/boresight)
-  --embedder-only      Bootstrap fast ~22 MiB MiniLM INT8 embedder only (skip 1.86 GiB LLM)
+  --embedder-only      Bootstrap fast ~22 MiB MiniLM INT8 embedder only (skips 1.86 GiB LLM & CMake/ASMIE)
+  --with-asmie         Force building ASMIE v0.4.0 even when --embedder-only is set
   --pull-pack          Attempt to download & verify the hosted Portable Knowledge Pack during init
   --from-pack PATH     Import a local Portable Knowledge Pack directory or .tar.gz/.zip archive
   --skip-asmie         Skip compiling ASMIE v0.4.0 CMake shared library
@@ -56,15 +58,23 @@ log_info() { printf '[boresight] %s\n' "$*"; }
 log_warn() { printf '[boresight][WARN] %s\n' "$*" >&2; }
 log_err()  { printf '[boresight][ERROR] %s\n' "$*" >&2; }
 
+require_arg() {
+  if [[ "$2" -lt 2 ]]; then
+    log_err "Option $1 requires a value (try --help)"
+    exit 2
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --prefix)        PREFIX="$2"; shift 2 ;;
+    --prefix)        require_arg "$1" "$#"; PREFIX="$2"; shift 2 ;;
     --prefix=*)      PREFIX="${1#--prefix=}"; shift ;;
-    --install-dir)   INSTALL_DIR="$2"; shift 2 ;;
+    --install-dir)   require_arg "$1" "$#"; INSTALL_DIR="$2"; shift 2 ;;
     --install-dir=*) INSTALL_DIR="${1#--install-dir=}"; shift ;;
     --embedder-only) EMBEDDER_ONLY=1; shift ;;
+    --with-asmie)    FORCE_ASMIE=1; shift ;;
     --pull-pack)     PULL_PACK=1; shift ;;
-    --from-pack)     FROM_PACK="$2"; shift 2 ;;
+    --from-pack)     require_arg "$1" "$#"; FROM_PACK="$2"; shift 2 ;;
     --from-pack=*)   FROM_PACK="${1#--from-pack=}"; shift ;;
     --skip-asmie)    SKIP_ASMIE=1; shift ;;
     --skip-native)   SKIP_NATIVE=1; shift ;;
@@ -81,6 +91,24 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
   rm -f -- "$PREFIX/bin/boresight"
   log_info "Uninstall complete. Local data under $INSTALL_DIR/data was preserved."
   exit 0
+fi
+
+# Resolve --from-pack to an absolute path BEFORE changing directories to REPO_ROOT
+if [[ -n "$FROM_PACK" ]]; then
+  if [[ ! -e "$FROM_PACK" ]]; then
+    log_err "--from-pack path does not exist: $FROM_PACK"
+    exit 2
+  fi
+  if [[ -d "$FROM_PACK" ]]; then
+    FROM_PACK="$(cd "$FROM_PACK" && pwd)"
+  else
+    FROM_PACK="$(cd "$(dirname "$FROM_PACK")" && pwd)/$(basename "$FROM_PACK")"
+  fi
+fi
+
+# In --embedder-only mode, skip CMake/ASMIE compilation by default for fast zero-compiler setup
+if [[ "$EMBEDDER_ONLY" -eq 1 && "$FORCE_ASMIE" -eq 0 ]]; then
+  SKIP_ASMIE=1
 fi
 
 # 1. Detect existing repository checkout or shallow-clone into INSTALL_DIR
@@ -134,16 +162,26 @@ if [[ -z "$PY_BIN" ]]; then
   exit 1
 fi
 PY_VER="$("$PY_BIN" -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')"
+PY_MM="$("$PY_BIN" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')"
 log_info "Python    : $PY_BIN ($PY_VER)"
 
-# 3. Create virtualenv & install Boresight
+# 3. Preflight venv + ensurepip before creating virtualenv (prevents partial .venv on minimal Debian/Ubuntu)
 VENV_DIR="$REPO_ROOT/.venv"
 if [[ ! -x "$VENV_DIR/bin/python" ]]; then
+  if ! "$PY_BIN" -c 'import venv, ensurepip' >/dev/null 2>&1; then
+    log_err "Python $PY_VER is missing venv/ensurepip support."
+    log_err "On Debian/Ubuntu, install it first: sudo apt-get update && sudo apt-get install -y python${PY_MM}-venv"
+    exit 1
+  fi
   log_info "Creating virtualenv at $VENV_DIR ..."
   "$PY_BIN" -m venv "$VENV_DIR"
 fi
 "$VENV_DIR/bin/pip" install --upgrade pip setuptools wheel
-"$VENV_DIR/bin/pip" install -e ".[ingest,dev]"
+if [[ "$EMBEDDER_ONLY" -eq 1 ]]; then
+  "$VENV_DIR/bin/pip" install -e "."
+else
+  "$VENV_DIR/bin/pip" install -e ".[ingest,dev]"
+fi
 
 # 4. Build ASMIE v0.4.0 shared library (.so / .dylib)
 if [[ "$SKIP_ASMIE" -eq 0 ]]; then
@@ -153,15 +191,21 @@ if [[ "$SKIP_ASMIE" -eq 0 ]]; then
       CMAKE_GEN=(-G Ninja)
     fi
     log_info "Building ASMIE v0.4.0 shared library..."
-    cmake -S asmie -B asmie/build "${CMAKE_GEN[@]}" \
+    if cmake -S asmie -B asmie/build "${CMAKE_GEN[@]}" \
       -DCMAKE_BUILD_TYPE=Release \
       -DASMIE_BUILD_SHARED=ON \
-      -DASMIE_BUILD_EXAMPLES=OFF
-    cmake --build asmie/build --config Release --parallel
-    ctest --test-dir asmie/build -C Release --output-on-failure || log_warn "ASMIE CTest reported warnings; check build logs."
+      -DASMIE_BUILD_EXAMPLES=OFF \
+      && cmake --build asmie/build --config Release --parallel; then
+      ctest --test-dir asmie/build -C Release --output-on-failure || \
+        log_warn "ASMIE CTest reported warnings; check build logs."
+    else
+      log_warn "ASMIE CMake build failed (check C/C++ compiler or delete stale asmie/build); continuing in embedder-only capable mode."
+    fi
   else
     log_warn "Skipping ASMIE build (cmake or asmie/ submodule unavailable; embedder-only mode still works)."
   fi
+elif [[ "$EMBEDDER_ONLY" -eq 1 ]]; then
+  log_info "Embedder-only mode: skipped ASMIE CMake build (pass --with-asmie to build libasmie)."
 fi
 
 # 5. Build native C99 Int8 SIMD kernel (optional fast path)

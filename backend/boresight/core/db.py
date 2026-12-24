@@ -23,7 +23,20 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 from ..config import BoresightSettings, get_settings
 from . import cves as cve_mod
 from .defences import DEFENCES
-from .taxonomy import CLASSES, CLASS_ORDER, MENTIONS, OTHER, SEVERITIES, STATUSES, class_of, find_mentioned_classes, guess_weakness, sev_index, status_label
+from .taxonomy import (
+    CLASSES,
+    CLASS_ORDER,
+    MENTIONS,
+    OTHER,
+    SEVERITIES,
+    STATUSES,
+    class_of,
+    find_mentioned_classes,
+    guess_weakness,
+    sev_index,
+    status_label,
+    taxonomy_signature,
+)
 
 UNCLASSIFIED = "Unclassified"
 PROGRAM_SQL = "COALESCE(program_name, program)"
@@ -161,24 +174,26 @@ CREATE TABLE IF NOT EXISTS agent_messages (
 CREATE INDEX IF NOT EXISTS agent_messages_session ON agent_messages(session_id, turn_index);
 
 CREATE TABLE IF NOT EXISTS tool_receipts (
-  id                INTEGER PRIMARY KEY AUTOINCREMENT,
-  receipt_id        TEXT UNIQUE NOT NULL,
-  session_id        TEXT REFERENCES agent_sessions(id) ON DELETE SET NULL,
-  message_id        INTEGER REFERENCES agent_messages(id) ON DELETE SET NULL,
-  caller            TEXT NOT NULL,
-  tool_name         TEXT NOT NULL,
-  args_json         TEXT NOT NULL,
-  args_sha256       TEXT NOT NULL,
-  result_sha256     TEXT NOT NULL,
-  result_summary    TEXT,
-  prev_receipt_hmac TEXT,
-  receipt_hmac      TEXT NOT NULL,
-  hmac_alg          TEXT NOT NULL DEFAULT 'hmac-sha256-v2',
-  key_id            TEXT,
-  global_prev_hmac  TEXT,
-  duration_ms       INTEGER NOT NULL DEFAULT 0,
-  is_error          INTEGER NOT NULL DEFAULT 0,
-  created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+  receipt_id            TEXT UNIQUE NOT NULL,
+  session_id            TEXT REFERENCES agent_sessions(id) ON DELETE SET NULL,
+  message_id            INTEGER REFERENCES agent_messages(id) ON DELETE SET NULL,
+  caller                TEXT NOT NULL,
+  tool_name             TEXT NOT NULL,
+  args_json             TEXT NOT NULL,
+  args_sha256           TEXT NOT NULL,
+  result_sha256         TEXT NOT NULL,
+  result_summary        TEXT,
+  result_summary_sha256 TEXT,
+  prev_receipt_hmac     TEXT,
+  receipt_hmac          TEXT NOT NULL,
+  hmac_alg              TEXT NOT NULL DEFAULT 'hmac-sha256-v3',
+  key_id                TEXT,
+  global_prev_hmac      TEXT,
+  seq_no                INTEGER,
+  duration_ms           INTEGER NOT NULL DEFAULT 0,
+  is_error              INTEGER NOT NULL DEFAULT 0,
+  created_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 CREATE INDEX IF NOT EXISTS tool_receipts_session ON tool_receipts(session_id, id);
 CREATE INDEX IF NOT EXISTS tool_receipts_tool    ON tool_receipts(tool_name, created_at DESC);
@@ -532,6 +547,8 @@ class Database:
                             self._ensure_column(conn, "techniques", "source_key", "TEXT")
                             self._ensure_column(conn, "tool_receipts", "key_id", "TEXT")
                             self._ensure_column(conn, "tool_receipts", "global_prev_hmac", "TEXT")
+                            self._ensure_column(conn, "tool_receipts", "result_summary_sha256", "TEXT")
+                            self._ensure_column(conn, "tool_receipts", "seq_no", "INTEGER")
                             for idx_sql in _V3_INDEXES:
                                 try:
                                     conn.execute(idx_sql)
@@ -546,6 +563,8 @@ class Database:
                         sconn.executescript(_STATE_SCHEMA_SQL)
                         self._ensure_column(sconn, "tool_receipts", "key_id", "TEXT")
                         self._ensure_column(sconn, "tool_receipts", "global_prev_hmac", "TEXT")
+                        self._ensure_column(sconn, "tool_receipts", "result_summary_sha256", "TEXT")
+                        self._ensure_column(sconn, "tool_receipts", "seq_no", "INTEGER")
                 except sqlite3.OperationalError:
                     pass
             self._initialized = True
@@ -716,15 +735,36 @@ class Database:
     def _classify_untyped(self) -> None:
         if self.readonly:
             return
-        rows = self.fetchall("SELECT id, title, body FROM reports WHERE weakness IS NULL AND weakness_guess IS NULL")
-        if not rows:
+        cur_sig = taxonomy_signature()
+        sig_row = self.fetchone("SELECT v FROM meta WHERE k = 'taxonomy_sig'")
+        stored_sig = str(sig_row["v"]) if (sig_row and sig_row["v"] is not None) else ""
+        sig_changed = stored_sig != cur_sig
+
+        if sig_changed:
+            rows = self.fetchall(
+                "SELECT id, title, body FROM reports "
+                "WHERE weakness IS NULL AND (weakness_guess IS NULL OR weakness_guess = '')"
+            )
+        else:
+            rows = self.fetchall(
+                "SELECT id, title, body FROM reports WHERE weakness IS NULL AND weakness_guess IS NULL"
+            )
+        if not rows and not sig_changed:
             return
         try:
+            now = _now_iso()
             with self.write_tx() as conn:
-                conn.executemany(
-                    "UPDATE reports SET weakness_guess = ? WHERE id = ?",
-                    [(guess_weakness(r["title"], body=r["body"]), r["id"]) for r in rows],
-                )
+                if rows:
+                    conn.executemany(
+                        "UPDATE reports SET weakness_guess = ? WHERE id = ?",
+                        [(guess_weakness(r["title"], body=r["body"]), r["id"]) for r in rows],
+                    )
+                if sig_changed:
+                    conn.execute(
+                        "INSERT INTO meta(k, v, updated_at) VALUES ('taxonomy_sig', ?, ?) "
+                        "ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = excluded.updated_at",
+                        (cur_sig, now),
+                    )
         except sqlite3.OperationalError:
             # DB may be busy with concurrent ingest; retry on next read
             pass
@@ -1725,11 +1765,28 @@ class Database:
                 (f"{ident}:%", lim),
             )
             return [dict(r) for r in rows]
-        if kind == "edb":
+        if kind in ("edb", "exploitdb"):
             rows = self.fetchall(
                 "SELECT id, source, topic, class_id, path, substr(text, 1, 480) AS snippet, url "
                 "FROM techniques WHERE source = 'Exploit-DB' AND path LIKE ? ESCAPE '\\' ORDER BY id LIMIT ?",
                 (f"{ident}:%", lim),
+            )
+            return [dict(r) for r in rows]
+        if kind == "sigma":
+            clean_id = (ident or "").strip()
+            if clean_id.isdigit():
+                rows = self.fetchall(
+                    "SELECT id, source, topic, class_id, path, substr(text, 1, 480) AS snippet, url "
+                    "FROM techniques WHERE id = ? AND source = 'SigmaHQ' LIMIT ?",
+                    (int(clean_id), lim),
+                )
+                return [dict(r) for r in rows]
+            pat = escape_like(clean_id)
+            rows = self.fetchall(
+                "SELECT id, source, topic, class_id, path, substr(text, 1, 480) AS snippet, url "
+                "FROM techniques WHERE source = 'SigmaHQ' "
+                "AND (path LIKE ? ESCAPE '\\' OR text LIKE ? ESCAPE '\\') ORDER BY id LIMIT ?",
+                (pat, pat, lim),
             )
             return [dict(r) for r in rows]
         if kind == "wstg":
@@ -2040,6 +2097,7 @@ class Database:
         self,
         *,
         status: Optional[str] = None,
+        program: Optional[str] = None,
         limit: int = 50,
         offset: int = 0,
     ) -> Dict[str, Any]:
@@ -2053,14 +2111,23 @@ class Database:
                 return {"total": 0, "engagements": []}
         except Exception:
             return {"total": 0, "engagements": []}
-        where = "WHERE status = ?" if (status and status.strip()) else ""
-        args: List[Any] = [status.strip().lower()] if where else []
-        total = int(self.state_fetchone(f"SELECT COUNT(*) AS n FROM engagements {where}", tuple(args))["n"])
+        where_parts: List[str] = []
+        args: List[Any] = []
+        if status and status.strip():
+            where_parts.append("lower(e.status) = lower(?)")
+            args.append(status.strip())
+        if program and program.strip():
+            where_parts.append("lower(COALESCE(e.program, '')) LIKE ? ESCAPE '\\'")
+            args.append(escape_like(program.strip().lower()))
+        w_sql = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
+        total = int(
+            self.state_fetchone(f"SELECT COUNT(*) AS n FROM engagements e {w_sql}", tuple(args))["n"]
+        )
         rows = self.state_fetchall(
             f"SELECT e.id, e.slug, e.name, e.target, e.program, e.scope_json, e.status, e.notes, "
             f"e.created_at, e.updated_at, "
             f"(SELECT COUNT(*) FROM engagement_artifacts a WHERE a.engagement_slug = e.slug) AS artifact_count "
-            f"FROM engagements e {where} ORDER BY e.updated_at DESC, e.id DESC LIMIT ? OFFSET ?",
+            f"FROM engagements e {w_sql} ORDER BY e.updated_at DESC, e.id DESC LIMIT ? OFFSET ?",
             tuple(args + [lim, off]),
         )
         return {"total": total, "engagements": [self._shape_engagement(r) for r in rows]}
@@ -2131,10 +2198,79 @@ class Database:
         assert eng is not None
         return eng
 
+    def update_engagement(
+        self,
+        slug: str,
+        *,
+        name: Optional[str] = None,
+        target: Optional[str] = None,
+        program: Optional[str] = None,
+        scope: Any = None,
+        status: Optional[str] = None,
+        notes: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Partially update an existing engagement's metadata; returns None if not found."""
+        updates: List[str] = []
+        args: List[Any] = []
+        if name is not None:
+            clean_name = name.strip()
+            if not clean_name:
+                raise ValueError("engagement name cannot be empty")
+            updates.append("name = ?")
+            args.append(clean_name)
+        if target is not None:
+            updates.append("target = ?")
+            args.append(target.strip() or None)
+        if program is not None:
+            updates.append("program = ?")
+            args.append(program.strip() or None)
+        if scope is not None:
+            updates.append("scope_json = ?")
+            args.append(json.dumps(scope))
+        if status is not None:
+            clean_status = status.strip().lower()
+            if clean_status not in ("active", "paused", "completed", "archived"):
+                raise ValueError("status must be one of: active, paused, completed, archived")
+            updates.append("status = ?")
+            args.append(clean_status)
+        if notes is not None:
+            updates.append("notes = ?")
+            args.append(notes)
+
+        now = _now_iso()
+        with self.state_write_tx() as conn:
+            exists = conn.execute("SELECT 1 FROM engagements WHERE slug = ?", (slug,)).fetchone()
+            if not exists:
+                return None
+            if updates:
+                updates.append("updated_at = ?")
+                args.append(now)
+                args.append(slug)
+                # Static column-name allowlist only; all values are bound via `?`.
+                sql_upd = "UPDATE engagements SET " + ", ".join(updates) + " WHERE slug = ?"  # nosec B608
+                conn.execute(sql_upd, tuple(args))
+        return self.get_engagement(slug)
+
     def delete_engagement(self, slug: str) -> bool:
         with self.state_write_tx() as conn:
             cur = conn.execute("DELETE FROM engagements WHERE slug = ?", (slug,))
             return cur.rowcount > 0
+
+    def delete_engagement_artifact(self, slug: str, artifact_id: int) -> bool:
+        """Delete one pinned artifact from an engagement and bump engagement `updated_at`."""
+        now = _now_iso()
+        with self.state_write_tx() as conn:
+            cur = conn.execute(
+                "DELETE FROM engagement_artifacts WHERE engagement_slug = ? AND id = ?",
+                (slug, int(artifact_id)),
+            )
+            if cur.rowcount > 0:
+                conn.execute(
+                    "UPDATE engagements SET updated_at = ? WHERE slug = ?",
+                    (now, slug),
+                )
+                return True
+            return False
 
     def add_engagement_artifact(
         self,

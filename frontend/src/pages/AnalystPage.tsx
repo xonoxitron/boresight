@@ -3,6 +3,7 @@ import { useSearchParams } from "react-router-dom";
 import Sheet from "@/components/Sheet";
 import Writeup from "@/components/Writeup";
 import ReceiptChip from "@/components/ReceiptChip";
+import PinToEngagementBtn from "@/components/PinToEngagementBtn";
 import {
   deleteAgentSession,
   getAgentSession,
@@ -50,6 +51,80 @@ const PRESETS: { id: string; tag: string; label: string; template: (program: str
   },
 ];
 
+function parseReceiptArgs(rcpt: ReceiptRecord | null): Record<string, unknown> {
+  if (!rcpt) return {};
+  if (rcpt.args && typeof rcpt.args === "object" && !Array.isArray(rcpt.args)) {
+    return rcpt.args;
+  }
+  if (typeof rcpt.args_json === "string" && rcpt.args_json.trim()) {
+    try {
+      const parsed = JSON.parse(rcpt.args_json);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      /* ignore malformed json */
+    }
+  }
+  return {};
+}
+
+/**
+ * Reconstruct live-parity ReAct turns from persisted `user -> tool* -> assistant` rows.
+ * Buffers consecutive `role === "tool"` rows into `pendingSteps`, hydrates `arguments` from
+ * matched `receipt.args`, and attaches them to the FOLLOWING `role === "assistant"` bubble
+ * (flushing orphan steps only if synthesis aborted before an assistant reply was persisted).
+ */
+export function groupSavedSessionMessages(
+  messages: AgentMessageRecord[],
+  receipts: ReceiptRecord[],
+): AgentMessageRecord[] {
+  const receiptByTool = new Map<string, ReceiptRecord[]>();
+  for (const r of receipts) {
+    const list = receiptByTool.get(r.tool_name) || [];
+    list.push(r);
+    receiptByTool.set(r.tool_name, list);
+  }
+
+  const rendered: AgentMessageRecord[] = [];
+  let pendingSteps: AgentToolStep[] = [];
+
+  for (const m of messages) {
+    if (m.role === "system") continue;
+    if (m.role === "tool") {
+      const rcpt = m.tool_name ? receiptByTool.get(m.tool_name)?.shift() ?? null : null;
+      const step: AgentToolStep = {
+        id: String(m.tool_call_id ?? m.id ?? `${m.tool_name || "tool"}-${pendingSteps.length}`),
+        tool: m.tool_name || rcpt?.tool_name || "tool",
+        arguments: parseReceiptArgs(rcpt),
+        status: rcpt?.is_error ? "error" : "done",
+        duration_ms: rcpt?.duration_ms,
+        result_summary: m.content.slice(0, 260),
+        receipt: rcpt,
+      };
+      pendingSteps.push(step);
+    } else if (m.role === "assistant") {
+      rendered.push({
+        ...m,
+        steps: [...pendingSteps, ...(m.steps || [])],
+      });
+      pendingSteps = [];
+    } else {
+      if (pendingSteps.length > 0) {
+        rendered.push({ role: "assistant", content: "", steps: pendingSteps });
+        pendingSteps = [];
+      }
+      rendered.push({ ...m, steps: m.steps || [] });
+    }
+  }
+
+  if (pendingSteps.length > 0) {
+    rendered.push({ role: "assistant", content: "", steps: pendingSteps });
+  }
+
+  return rendered;
+}
+
 export default function AnalystPage() {
   const [searchParams] = useSearchParams();
   const { health, readonly } = useSystemHealth();
@@ -70,6 +145,15 @@ export default function AnalystPage() {
 
   const abortRef = useRef<AbortController | null>(null);
   const streamRef = useRef<HTMLDivElement>(null);
+
+  const embedderOnly = Boolean(health && health.asmie && !health.asmie.available);
+
+  // Abort any active SSE stream on unmount so local ASMIE slots are never leaked
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const loadSessions = useCallback((signal?: AbortSignal) => {
     getAgentSessions(signal)
@@ -94,37 +178,7 @@ export default function AnalystPage() {
       setProgram(detail.session.program || "");
       setSessionReceipts(detail.receipts);
       setChainValid(detail.chain_valid);
-      // Group receipts with messages if tool messages are stored separately
-      const receiptByTool = new Map<string, ReceiptRecord[]>();
-      for (const r of detail.receipts) {
-        const list = receiptByTool.get(r.tool_name) || [];
-        list.push(r);
-        receiptByTool.set(r.tool_name, list);
-      }
-      const rendered: AgentMessageRecord[] = [];
-      for (const m of detail.messages) {
-        if (m.role === "system") continue;
-        if (m.role === "tool") {
-          const prev = rendered[rendered.length - 1];
-          const rcpt = m.tool_name ? receiptByTool.get(m.tool_name)?.shift() ?? null : null;
-          const step: AgentToolStep = {
-            id: String(m.id ?? Math.random()),
-            tool: m.tool_name || "tool",
-            arguments: {},
-            status: "done",
-            result_summary: m.content.slice(0, 260),
-            receipt: rcpt,
-          };
-          if (prev && prev.role === "assistant") {
-            prev.steps = [...(prev.steps || []), step];
-          } else {
-            rendered.push({ role: "assistant", content: "", steps: [step] });
-          }
-        } else {
-          rendered.push({ ...m, steps: m.steps || [] });
-        }
-      }
-      setMessages(rendered);
+      setMessages(groupSavedSessionMessages(detail.messages, detail.receipts));
       setError(null);
     } catch (err) {
       if ((err as Error)?.name === "AbortError") return;
@@ -167,7 +221,7 @@ export default function AnalystPage() {
 
   const runPrompt = async (textOverride?: string) => {
     const q = (textOverride ?? input).trim();
-    if (!q || streaming) return;
+    if (!q || streaming || embedderOnly) return;
 
     setError(null);
     setInput("");
@@ -329,7 +383,6 @@ export default function AnalystPage() {
   const isa = health?.asmie?.isa || "x86_64-avx2-fma";
   const modelName = health?.asmie?.model_id || "qwen2.5-coder-3b-instruct-q4_0";
   const lora = health?.asmie?.lora_id;
-  const embedderOnly = Boolean(health && health.asmie && !health.asmie.available);
   const activeSession = sessions.find((x) => x.id === sessionId) || null;
 
   const collectReceipts = (): ReceiptRecord[] => {
@@ -470,6 +523,21 @@ export default function AnalystPage() {
               )}
               {messages.length > 0 && (
                 <>
+                  <PinToEngagementBtn
+                    compact
+                    kind="session"
+                    title={activeSession?.title || `Analyst Session${program ? ` (${program})` : ""}`}
+                    refId={sessionId || undefined}
+                    receiptId={collectReceipts()[0]?.receipt_id}
+                    contentMd={buildSessionMarkdown(activeSession, messages, collectReceipts(), chainValid !== false)}
+                    payload={{
+                      session: activeSession ?? { id: sessionId, mode, program: program || null },
+                      chain_valid: chainValid !== false,
+                      messages,
+                      receipts: collectReceipts(),
+                    }}
+                    defaultProgram={program || undefined}
+                  />
                   <button type="button" className={s.exportBtn} onClick={handleExportMd}>
                     {exportedMd ? "Saved .md" : "Export .md"}
                   </button>
@@ -498,7 +566,7 @@ export default function AnalystPage() {
           </div>
 
           {/* Conversation Stream */}
-          <div className={s.stream} ref={streamRef}>
+          <div className={s.stream} ref={streamRef} tabIndex={0} aria-label="Analyst conversation transcript">
             {embedderOnly && (
               <div className={s.embedderNotice} role="status">
                 <strong>Embedder-Only Mode:</strong> Local ASMIE LLM weights are not installed, so
@@ -538,40 +606,48 @@ export default function AnalystPage() {
                     {m.steps && m.steps.length > 0 && (
                       <div className={s.toolTrace}>
                         {m.steps.map((st) => (
-                          <details
+                          <div
                             key={st.id}
                             className={s.toolCard}
                             data-done={st.status === "done" ? "" : undefined}
                           >
-                            <summary className={s.toolSummary}>
-                              <span>
-                                <strong className={s.toolName}>
-                                  {st.status === "running"
-                                    ? "⟳"
-                                    : st.status === "error"
-                                      ? "✕"
-                                      : "✓"}{" "}
-                                  {st.tool}
-                                </strong>
-                                {st.rationale ? ` · ${st.rationale}` : ""}
-                              </span>
-                              {st.receipt && <ReceiptChip receipt={st.receipt} />}
-                            </summary>
-                            <div className={s.toolBody}>
-                              {Object.keys(st.arguments).length > 0 && (
-                                <div>
-                                  <span style={{ color: "var(--dim)" }}>Arguments:</span>
-                                  <pre>{JSON.stringify(st.arguments, null, 2)}</pre>
+                            <div className={s.toolRow}>
+                              <details className={s.toolDetails}>
+                                <summary className={s.toolSummary}>
+                                  <span>
+                                    <strong className={s.toolName}>
+                                      {st.status === "running"
+                                        ? "⟳"
+                                        : st.status === "error"
+                                          ? "✕"
+                                          : "✓"}{" "}
+                                      {st.tool}
+                                    </strong>
+                                    {st.rationale ? ` · ${st.rationale}` : ""}
+                                  </span>
+                                </summary>
+                                <div className={s.toolBody}>
+                                  {Object.keys(st.arguments).length > 0 && (
+                                    <div>
+                                      <span style={{ color: "var(--dim)" }}>Arguments:</span>
+                                      <pre>{JSON.stringify(st.arguments, null, 2)}</pre>
+                                    </div>
+                                  )}
+                                  {st.result_summary && (
+                                    <div>
+                                      <span style={{ color: "var(--dim)" }}>Result summary:</span>{" "}
+                                      {st.result_summary}
+                                    </div>
+                                  )}
                                 </div>
-                              )}
-                              {st.result_summary && (
-                                <div>
-                                  <span style={{ color: "var(--dim)" }}>Result summary:</span>{" "}
-                                  {st.result_summary}
+                              </details>
+                              {st.receipt && (
+                                <div className={s.toolReceipt}>
+                                  <ReceiptChip receipt={st.receipt} />
                                 </div>
                               )}
                             </div>
-                          </details>
+                          </div>
                         ))}
                       </div>
                     )}
@@ -616,8 +692,12 @@ export default function AnalystPage() {
                   runPrompt();
                 }
               }}
-              placeholder="Ask ASMIE to hunt a program, plan tests, find WAF/SSRF bypasses, correlate CVEs, or inspect reports… (Enter to run, Shift+Enter for newline)"
-              disabled={streaming}
+              placeholder={
+                embedderOnly
+                  ? "Local GGUF LLM not installed (Embedder-Only Mode). Run `boresight models pull` to enable."
+                  : "Ask ASMIE to hunt a program, plan tests, find WAF/SSRF bypasses, correlate CVEs, or inspect reports… (Enter to run, Shift+Enter for newline)"
+              }
+              disabled={streaming || embedderOnly}
             />
             <div className={s.compFoot}>
               <div className={s.compMeta}>

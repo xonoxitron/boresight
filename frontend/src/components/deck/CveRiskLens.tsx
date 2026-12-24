@@ -21,12 +21,39 @@ type PreppedCve = {
   y: number;
 };
 
-const DEFAULT_BOUNDS: ViewBounds = {
+const DEFAULT_BOUNDS_BASE: ViewBounds = {
   xMin: 1998.5,
   xMax: 2026.8,
   yMin: -3.05,
   yMax: 0.12,
 };
+
+/** Compute dynamic CVE publication-year axis bounds from corpus data (future-proof beyond 2026). */
+export function computeCveYearBounds(points: readonly CveMatrixPoint[]): {
+  minYear: number;
+  maxYear: number;
+  bounds: ViewBounds;
+} {
+  let minYear = 1999;
+  let maxYear = Math.max(2026, new Date().getUTCFullYear());
+  for (let i = 0; i < points.length; i++) {
+    const yr = points[i].year;
+    if (Number.isFinite(yr) && yr >= 1990 && yr <= 2100) {
+      if (yr < minYear) minYear = yr;
+      if (yr > maxYear) maxYear = yr;
+    }
+  }
+  return {
+    minYear,
+    maxYear,
+    bounds: {
+      xMin: minYear - 0.5,
+      xMax: maxYear + 0.8,
+      yMin: DEFAULT_BOUNDS_BASE.yMin,
+      yMax: DEFAULT_BOUNDS_BASE.yMax,
+    },
+  };
+}
 
 function deterministicJitter(id: string): number {
   let h = 2166136261;
@@ -83,7 +110,13 @@ export default function CveRiskLens({
   const [hover, setHover] = useState<{ pt: CveMatrixPoint; sx: number; sy: number } | null>(null);
   const [tableLimit, setTableLimit] = useState(120);
 
-  const boundsRef = useRef<ViewBounds>({ ...DEFAULT_BOUNDS });
+  const yearRange = useMemo(
+    () => computeCveYearBounds(data?.points ?? []),
+    [data],
+  );
+  const defaultBounds = yearRange.bounds;
+
+  const boundsRef = useRef<ViewBounds>({ ...defaultBounds });
   const hoverRef = useRef<{ pt: CveMatrixPoint; sx: number; sy: number } | null>(null);
   const hoverRafRef = useRef<number>(0);
   const pendingPointerRef = useRef<{ sx: number; sy: number } | null>(null);
@@ -91,7 +124,15 @@ export default function CveRiskLens({
   const compositeRef = useRef<() => void>(() => {});
 
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
-  const pinchStartRef = useRef<{ dist: number; bounds: ViewBounds } | null>(null);
+  const pinchStartRef = useRef<{ dist: number; bounds: ViewBounds; midX: number; midY: number } | null>(null);
+
+  // Sync default bounds when dynamic maxYear grows beyond initial bounds
+  useEffect(() => {
+    const b = boundsRef.current;
+    if (b.xMax < defaultBounds.xMax || b.xMin > defaultBounds.xMin) {
+      boundsRef.current = { ...defaultBounds };
+    }
+  }, [defaultBounds]);
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -109,6 +150,11 @@ export default function CveRiskLens({
   useEffect(() => {
     return () => {
       if (hoverRafRef.current) cancelAnimationFrame(hoverRafRef.current);
+      if (baseCanvasRef.current) {
+        baseCanvasRef.current.width = 0;
+        baseCanvasRef.current.height = 0;
+        baseCanvasRef.current = null;
+      }
     };
   }, []);
 
@@ -132,12 +178,12 @@ export default function CveRiskLens({
       }
       out.push({
         pt,
-        x: clamp(pt.year, 1999, 2026) + deterministicJitter(pt.id),
+        x: clamp(pt.year, yearRange.minYear, yearRange.maxYear) + deterministicJitter(pt.id),
         y: epssToLogY(pt.epss),
       });
     }
     return out;
-  }, [data, kevOnly, nucleiOnly, highEpssOnly, searchQuery]);
+  }, [data, kevOnly, nucleiOnly, highEpssOnly, searchQuery, yearRange.minYear, yearRange.maxYear]);
 
   // O(1) 2D spatial index over prepped CVE points
   const spatialGrid = useMemo(() => {
@@ -145,15 +191,15 @@ export default function CveRiskLens({
     return new SpatialGrid(
       wrapped,
       {
-        minX: DEFAULT_BOUNDS.xMin,
-        maxX: DEFAULT_BOUNDS.xMax,
-        minY: DEFAULT_BOUNDS.yMin,
-        maxY: DEFAULT_BOUNDS.yMax,
+        minX: defaultBounds.xMin,
+        maxX: defaultBounds.xMax,
+        minY: defaultBounds.yMin,
+        maxY: defaultBounds.yMax,
       },
       64,
       64,
     );
-  }, [prepped]);
+  }, [prepped, defaultBounds]);
 
   useEffect(() => {
     onVisibleCount(prepped.length, data?.points.length ?? 0);
@@ -186,17 +232,17 @@ export default function CveRiskLens({
 
   const reportZoom = useCallback(() => {
     const curSpan = boundsRef.current.xMax - boundsRef.current.xMin;
-    const defSpan = DEFAULT_BOUNDS.xMax - DEFAULT_BOUNDS.xMin;
+    const defSpan = defaultBounds.xMax - defaultBounds.xMin;
     onZoomChange(Math.round((defSpan / Math.max(0.5, curSpan)) * 100));
-  }, [onZoomChange]);
+  }, [onZoomChange, defaultBounds]);
 
   const zoomAt = useCallback(
     (factor: number, cxData?: number, cyData?: number) => {
       const b = boundsRef.current;
       const midX = cxData ?? (b.xMin + b.xMax) * 0.5;
       const midY = cyData ?? (b.yMin + b.yMax) * 0.5;
-      const defXSpan = DEFAULT_BOUNDS.xMax - DEFAULT_BOUNDS.xMin;
-      const defYSpan = DEFAULT_BOUNDS.yMax - DEFAULT_BOUNDS.yMin;
+      const defXSpan = defaultBounds.xMax - defaultBounds.xMin;
+      const defYSpan = defaultBounds.yMax - defaultBounds.yMin;
       const newXSpan = clamp((b.xMax - b.xMin) / factor, 1.8, defXSpan);
       const newYSpan = clamp((b.yMax - b.yMin) / factor, 0.7, defYSpan);
       const rx = (midX - b.xMin) / (b.xMax - b.xMin);
@@ -205,20 +251,20 @@ export default function CveRiskLens({
       let xMax = xMin + newXSpan;
       let yMin = midY - ry * newYSpan;
       let yMax = yMin + newYSpan;
-      if (xMin < DEFAULT_BOUNDS.xMin) {
-        xMin = DEFAULT_BOUNDS.xMin;
+      if (xMin < defaultBounds.xMin) {
+        xMin = defaultBounds.xMin;
         xMax = xMin + newXSpan;
       }
-      if (xMax > DEFAULT_BOUNDS.xMax) {
-        xMax = DEFAULT_BOUNDS.xMax;
+      if (xMax > defaultBounds.xMax) {
+        xMax = defaultBounds.xMax;
         xMin = xMax - newXSpan;
       }
-      if (yMin < DEFAULT_BOUNDS.yMin) {
-        yMin = DEFAULT_BOUNDS.yMin;
+      if (yMin < defaultBounds.yMin) {
+        yMin = defaultBounds.yMin;
         yMax = yMin + newYSpan;
       }
-      if (yMax > DEFAULT_BOUNDS.yMax) {
-        yMax = DEFAULT_BOUNDS.yMax;
+      if (yMax > defaultBounds.yMax) {
+        yMax = defaultBounds.yMax;
         yMin = yMax - newYSpan;
       }
       boundsRef.current = { xMin, xMax, yMin, yMax };
@@ -226,7 +272,7 @@ export default function CveRiskLens({
       renderBaseRef.current();
       compositeRef.current();
     },
-    [reportZoom],
+    [reportZoom, defaultBounds],
   );
 
   useImperativeHandle(
@@ -235,13 +281,13 @@ export default function CveRiskLens({
       zoomIn: () => zoomAt(1.4),
       zoomOut: () => zoomAt(1 / 1.4),
       reset: () => {
-        boundsRef.current = { ...DEFAULT_BOUNDS };
+        boundsRef.current = { ...defaultBounds };
         reportZoom();
         renderBaseRef.current();
         compositeRef.current();
       },
     }),
-    [zoomAt, reportZoom],
+    [zoomAt, reportZoom, defaultBounds],
   );
 
   // Offscreen static base canvas render
@@ -528,7 +574,7 @@ export default function CveRiskLens({
     startX: number;
     startY: number;
     orig: ViewBounds;
-  }>({ active: false, moved: false, startX: 0, startY: 0, orig: { ...DEFAULT_BOUNDS } });
+  }>({ active: false, moved: false, startX: 0, startY: 0, orig: { ...DEFAULT_BOUNDS_BASE } });
 
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button !== 0 && e.pointerType === "mouse") return;
@@ -543,6 +589,8 @@ export default function CveRiskLens({
       pinchStartRef.current = {
         dist: Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y)),
         bounds: { ...boundsRef.current },
+        midX: (pts[0].x + pts[1].x) * 0.5,
+        midY: (pts[0].y + pts[1].y) * 0.5,
       };
       dragRef.current.active = false;
       return;
@@ -565,7 +613,7 @@ export default function CveRiskLens({
     // Update HUD directly via DOM ref (zero React re-renders per mouse move!)
     if (coordTextRef.current) {
       const [dx, dy] = screenToData(sx, sy, boundsRef.current, size.w, size.h);
-      const yr = Math.round(clamp(dx, 1999, 2026));
+      const yr = Math.round(clamp(dx, yearRange.minYear, yearRange.maxYear));
       const epssPct = clamp(Math.pow(10, dy) * 100, 0.01, 100);
       coordTextRef.current.textContent = `YEAR ${yr} · EPSS ${epssPct >= 1 ? epssPct.toFixed(1) : epssPct.toFixed(2)}%`;
     }
@@ -579,12 +627,23 @@ export default function CveRiskLens({
       const dist = Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
       const scale = dist / pinchStartRef.current.dist;
       const ob = pinchStartRef.current.bounds;
-      const midX = (ob.xMin + ob.xMax) * 0.5;
-      const midY = (ob.yMin + ob.yMax) * 0.5;
-      const newXSpan = clamp((ob.xMax - ob.xMin) / scale, 1.8, DEFAULT_BOUNDS.xMax - DEFAULT_BOUNDS.xMin);
-      const newYSpan = clamp((ob.yMax - ob.yMin) / scale, 0.7, DEFAULT_BOUNDS.yMax - DEFAULT_BOUNDS.yMin);
-      const xMin = clamp(midX - newXSpan * 0.5, DEFAULT_BOUNDS.xMin, DEFAULT_BOUNDS.xMax - newXSpan);
-      const yMin = clamp(midY - newYSpan * 0.5, DEFAULT_BOUNDS.yMin, DEFAULT_BOUNDS.yMax - newYSpan);
+      const curMidX = (pts[0].x + pts[1].x) * 0.5;
+      const curMidY = (pts[0].y + pts[1].y) * 0.5;
+      const [anchorX, anchorY] = screenToData(
+        pinchStartRef.current.midX,
+        pinchStartRef.current.midY,
+        ob,
+        size.w,
+        size.h,
+      );
+      const pw = Math.max(1, size.w - pad.left - pad.right);
+      const ph = Math.max(1, size.h - pad.top - pad.bottom);
+      const rx = clamp((curMidX - pad.left) / pw, 0, 1);
+      const ry = clamp((pad.top + ph - curMidY) / ph, 0, 1);
+      const newXSpan = clamp((ob.xMax - ob.xMin) / scale, 1.8, defaultBounds.xMax - defaultBounds.xMin);
+      const newYSpan = clamp((ob.yMax - ob.yMin) / scale, 0.7, defaultBounds.yMax - defaultBounds.yMin);
+      const xMin = clamp(anchorX - rx * newXSpan, defaultBounds.xMin, defaultBounds.xMax - newXSpan);
+      const yMin = clamp(anchorY - ry * newYSpan, defaultBounds.yMin, defaultBounds.yMax - newYSpan);
       boundsRef.current = { xMin, xMax: xMin + newXSpan, yMin, yMax: yMin + newYSpan };
       reportZoom();
       renderBaseRef.current();
@@ -603,8 +662,8 @@ export default function CveRiskLens({
       const ySpan = dr.orig.yMax - dr.orig.yMin;
       const shiftX = -(pxDx / pw) * xSpan;
       const shiftY = (pxDy / ph) * ySpan;
-      const xMin = clamp(dr.orig.xMin + shiftX, DEFAULT_BOUNDS.xMin, DEFAULT_BOUNDS.xMax - xSpan);
-      const yMin = clamp(dr.orig.yMin + shiftY, DEFAULT_BOUNDS.yMin, DEFAULT_BOUNDS.yMax - ySpan);
+      const xMin = clamp(dr.orig.xMin + shiftX, defaultBounds.xMin, defaultBounds.xMax - xSpan);
+      const yMin = clamp(dr.orig.yMin + shiftY, defaultBounds.yMin, defaultBounds.yMax - ySpan);
       boundsRef.current = { xMin, xMax: xMin + xSpan, yMin, yMax: yMin + ySpan };
       renderBaseRef.current();
       compositeRef.current();
@@ -657,22 +716,22 @@ export default function CveRiskLens({
     let changed = false;
     if (e.key === "ArrowLeft") {
       const xSpan = b.xMax - b.xMin;
-      const xMin = clamp(b.xMin - xStep, DEFAULT_BOUNDS.xMin, DEFAULT_BOUNDS.xMax - xSpan);
+      const xMin = clamp(b.xMin - xStep, defaultBounds.xMin, defaultBounds.xMax - xSpan);
       boundsRef.current = { ...b, xMin, xMax: xMin + xSpan };
       changed = true;
     } else if (e.key === "ArrowRight") {
       const xSpan = b.xMax - b.xMin;
-      const xMin = clamp(b.xMin + xStep, DEFAULT_BOUNDS.xMin, DEFAULT_BOUNDS.xMax - xSpan);
+      const xMin = clamp(b.xMin + xStep, defaultBounds.xMin, defaultBounds.xMax - xSpan);
       boundsRef.current = { ...b, xMin, xMax: xMin + xSpan };
       changed = true;
     } else if (e.key === "ArrowUp") {
       const ySpan = b.yMax - b.yMin;
-      const yMin = clamp(b.yMin + yStep, DEFAULT_BOUNDS.yMin, DEFAULT_BOUNDS.yMax - ySpan);
+      const yMin = clamp(b.yMin + yStep, defaultBounds.yMin, defaultBounds.yMax - ySpan);
       boundsRef.current = { ...b, yMin, yMax: yMin + ySpan };
       changed = true;
     } else if (e.key === "ArrowDown") {
       const ySpan = b.yMax - b.yMin;
-      const yMin = clamp(b.yMin - yStep, DEFAULT_BOUNDS.yMin, DEFAULT_BOUNDS.yMax - ySpan);
+      const yMin = clamp(b.yMin - yStep, defaultBounds.yMin, defaultBounds.yMax - ySpan);
       boundsRef.current = { ...b, yMin, yMax: yMin + ySpan };
       changed = true;
     }
@@ -711,7 +770,8 @@ export default function CveRiskLens({
     <div ref={wrapRef} className={s.stage}>
       <canvas
         ref={canvasRef}
-        tabIndex={0}
+        tabIndex={tableView ? -1 : 0}
+        aria-hidden={tableView}
         className={`${s.canvas} ${hover ? s.canvasPointer : ""}`}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}

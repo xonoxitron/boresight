@@ -1,9 +1,9 @@
 # ============================================================================
-# Boresight v0.4.0: Root Build, Verification & Operations Makefile
+# Boresight v0.5.0: Root Build, Verification & Operations Makefile
 # Powered natively by ASMIE v0.4.0 (https://github.com/xonoxitron/asmie)
 # ============================================================================
 
-BORESIGHT_VERSION := 0.4.0
+BORESIGHT_VERSION := 0.5.0
 PYTHON            ?= $(shell if [ -x /usr/bin/python3.12 ]; then echo /usr/bin/python3.12; elif command -v python3.12 >/dev/null 2>&1; then command -v python3.12; else command -v python3; fi)
 VENV              ?= .venv
 ifeq ($(OS),Windows_NT)
@@ -71,11 +71,11 @@ help:
 	@echo ""
 	@echo "Evaluation, Verification & Maintenance Targets:"
 	@echo "  make eval            Run offline read-only retrieval & SQL benchmark harness ([EVAL_FLAGS=--strict|--quick])"
-	@echo "  make eval-suite      Run full strict offline retrieval, exact-ID & SQL SLA benchmark suite"
+	@echo "  make eval-suite      Run full strict offline retrieval, exact-ID, SQL SLA & 30-vector red-team suite"
 	@echo "  make test            Run full pytest verification suite (BORESIGHT_OFFLINE=1)"
 	@echo "  make test-frontend   Run frontend typecheck, unit tests (Vitest) & zero-CDN build verification"
 	@echo "  make test-examples   Run end-to-end offline examples smoke suite (examples/run_all_smoke.sh)"
-	@echo "  make audit           Run repository hygiene, version-parity, zero-em-dash, secret & zero-CDN gate"
+	@echo "  make audit           Run repo hygiene, 24-point parity, .dockerignore, SHA pins, zero-em-dash & zero-CDN gate"
 	@echo "  make clean           Remove temporary build/test caches (preserves data/ and $(VENV)/)"
 
 setup:
@@ -164,6 +164,7 @@ eval:
 
 eval-suite:
 	BORESIGHT_OFFLINE=1 "$(VENV_PY)" scripts/eval_retrieval.py --strict $(EVAL_FLAGS)
+	BORESIGHT_OFFLINE=1 "$(VENV_PY)" scripts/eval_suite.py --strict
 
 test:
 	BORESIGHT_OFFLINE=1 "$(VENV_PY)" -m pytest -v tests/
@@ -192,7 +193,7 @@ pack-import:
 	BORESIGHT_OFFLINE=1 "$(VENV_CLI)" pack import "$(PACK_SRC)"
 
 audit:
-	"$(PYTHON)" scripts/check_repo.py
+	"$(PYTHON)" scripts/check_repo.py --strict-security
 
 clean:
 	rm -rf .pytest_cache .mypy_cache .ruff_cache build dist backend/*.egg-info \

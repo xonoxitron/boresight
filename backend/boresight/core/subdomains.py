@@ -16,6 +16,10 @@ if TYPE_CHECKING:
 
 _HANDLE_RE = re.compile(r"^[\w-]+$")
 KEEP_NAMES = 1_500_000
+MAX_COMPRESSED_BYTES = 32 * 1024 * 1024      # 32 MiB compressed archive guard
+MAX_DECOMPRESSED_BYTES = 128 * 1024 * 1024   # 128 MiB streaming decompression cap (anti-gzip-bomb)
+MAX_LINE_BYTES = 8192
+_STREAM_CHUNK_BYTES = 65536
 
 
 @dataclass
@@ -35,10 +39,20 @@ class Surface:
 
 
 class SubdomainStore:
-    def __init__(self, db: "Database") -> None:
+    def __init__(
+        self,
+        db: "Database",
+        *,
+        max_compressed_bytes: int = MAX_COMPRESSED_BYTES,
+        max_decompressed_bytes: int = MAX_DECOMPRESSED_BYTES,
+        max_hosts: int = KEEP_NAMES,
+    ) -> None:
         self._db = db
         self._lock = threading.Lock()
         self._lists: "OrderedDict[str, List[str]]" = OrderedDict()
+        self._max_compressed_bytes = max(1024, int(max_compressed_bytes))
+        self._max_decompressed_bytes = max(1024, int(max_decompressed_bytes))
+        self._max_hosts = max(1, int(max_hosts))
 
     def _subdomains_dir(self) -> Path:
         cand = self._db.db_path.parent / "subdomains"
@@ -47,6 +61,8 @@ class SubdomainStore:
         return self._db.settings.subdomains_dir or cand
 
     def file_of(self, handle: str) -> Path:
+        if not _HANDLE_RE.match(handle or ""):
+            raise ValueError(f"Invalid handle: {handle!r}")
         return self._subdomains_dir() / f"{handle}.txt.gz"
 
     def surface_of(self, program_name: str) -> Optional[Surface]:
@@ -85,24 +101,73 @@ class SubdomainStore:
         )
 
     def packed(self, handle: str) -> bytes:
-        if not _HANDLE_RE.match(handle):
-            raise ValueError(f"Invalid handle: {handle!r}")
-        return self.file_of(handle).read_bytes()
+        path = self.file_of(handle)
+        st = path.stat()
+        if st.st_size > self._max_compressed_bytes:
+            raise ValueError(
+                f"Compressed subdomain archive for {handle!r} exceeds limit of {self._max_compressed_bytes} bytes"
+            )
+        return path.read_bytes()
 
     def hosts(self, handle: str) -> List[str]:
+        if not _HANDLE_RE.match(handle or ""):
+            raise ValueError(f"Invalid handle: {handle!r}")
         with self._lock:
             existing = self._lists.get(handle)
             if existing is not None:
                 self._lists.move_to_end(handle)
                 return existing
-        raw = gzip.decompress(self.packed(handle)).decode("utf-8", errors="replace")
-        loaded = [line for line in raw.split("\n") if line]
+
+        path = self.file_of(handle)
+        st = path.stat()
+        if st.st_size > self._max_compressed_bytes:
+            raise ValueError(
+                f"Compressed subdomain archive for {handle!r} exceeds limit of {self._max_compressed_bytes} bytes"
+            )
+
+        loaded: List[str] = []
+        total_bytes = 0
+        carry = b""
+        with gzip.open(path, mode="rb") as gz:
+            while True:
+                chunk = gz.read(_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > self._max_decompressed_bytes:
+                    raise ValueError(
+                        f"Decompressed subdomain list for {handle!r} exceeds cap of {self._max_decompressed_bytes} bytes"
+                    )
+                data = carry + chunk
+                parts = data.split(b"\n")
+                carry = parts.pop()
+                if len(carry) > MAX_LINE_BYTES:
+                    raise ValueError(
+                        f"Subdomain line length exceeds {MAX_LINE_BYTES} bytes in {handle!r}"
+                    )
+                for raw_line in parts:
+                    line = raw_line.rstrip(b"\r").decode("utf-8", errors="replace")
+                    if line:
+                        loaded.append(line)
+                        if len(loaded) > self._max_hosts:
+                            raise ValueError(
+                                f"Subdomain host count exceeds cap of {self._max_hosts} in {handle!r}"
+                            )
+        if carry:
+            line = carry.rstrip(b"\r").decode("utf-8", errors="replace")
+            if line:
+                loaded.append(line)
+                if len(loaded) > self._max_hosts:
+                    raise ValueError(
+                        f"Subdomain host count exceeds cap of {self._max_hosts} in {handle!r}"
+                    )
+
         with self._lock:
             self._lists[handle] = loaded
             self._lists.move_to_end(handle)
             held = sum(len(v) for v in self._lists.values())
             while held > KEEP_NAMES and len(self._lists) > 1:
-                k, v = self._lists.popitem(last=False)
+                _k, v = self._lists.popitem(last=False)
                 held -= len(v)
         return loaded
 

@@ -5,11 +5,13 @@ import type {
   CustomDoc,
   CveDetail,
   DeckSelection,
+  EnrichDiffItem,
   EnrichedFinding,
   ReceiptRecord,
   ReportDetail,
   ReportListItem,
   SemanticCluster,
+  SemanticHit,
   SemanticMapPoint,
   SemanticNeighborNode,
   TriageResponse,
@@ -115,6 +117,70 @@ export function buildEnrichCsv(findings: EnrichedFinding[]): string {
     f.empirical_median_bounty_usd != null ? Math.round(f.empirical_median_bounty_usd) : "",
     f.h1_precedents.length,
     f.nuclei_cmd || "",
+  ]);
+  return toCsv(headers, rows);
+}
+
+export function buildEnrichDiffCsv(items: EnrichDiffItem[]): string {
+  const headers = [
+    "Status",
+    "Priority",
+    "Previous_Priority",
+    "KEV",
+    "Title",
+    "Target",
+    "Severity",
+    "Previous_Severity",
+    "CVE",
+    "EPSS_Pct",
+    "EPSS_Delta_Pct",
+    "Delta_Reason",
+    "Fingerprint",
+  ];
+  const rows = items.map((it) => [
+    it.status,
+    it.finding.priority,
+    it.previous_priority || it.prev_priority || "",
+    it.finding.kev ? "YES" : "NO",
+    it.finding.title,
+    it.finding.target || "",
+    it.finding.severity || "",
+    it.previous_severity || "",
+    it.finding.cve_id || "",
+    it.finding.epss != null ? (it.finding.epss * 100).toFixed(2) : "",
+    it.epss_delta != null ? (it.epss_delta * 100).toFixed(2) : "",
+    it.reason || "",
+    it.fingerprint,
+  ]);
+  return toCsv(headers, rows);
+}
+
+export function buildSemanticHitsCsv(hits: SemanticHit[]): string {
+  const headers = [
+    "Kind",
+    "ID",
+    "Title",
+    "Source",
+    "Program",
+    "Weakness",
+    "Severity",
+    "Bounty_USD",
+    "Semantic_Score",
+    "RRF_Score",
+    "Score",
+  ];
+  const rows = hits.map((h) => [
+    h.kind,
+    h.report_id ?? h.slug ?? h.id,
+    h.title,
+    h.source || "",
+    h.program || "",
+    h.weakness || "",
+    h.severity || "",
+    h.bounty ?? "",
+    typeof h.semantic_score === "number" ? h.semantic_score.toFixed(4) : "",
+    typeof h.rrf_score === "number" ? h.rrf_score.toFixed(5) : "",
+    Number.isFinite(h.score) ? h.score.toFixed(4) : "",
   ]);
   return toCsv(headers, rows);
 }
@@ -314,6 +380,75 @@ export function buildSessionMarkdown(
   return lines.join("\n") + "\n";
 }
 
+/** Convert canonical Markdown triage draft into Jira Wiki Markup for direct paste into Jira tickets. */
+export function markdownToJiraWiki(md: string): string {
+  const out: string[] = [];
+  let inCode = false;
+  for (const rawLine of md.split("\n")) {
+    const line = rawLine.replace(/\r$/, "");
+    if (/^```/.test(line)) {
+      if (!inCode) {
+        const lang = line.slice(3).trim();
+        out.push(lang ? `{code:${lang}}` : "{code}");
+        inCode = true;
+      } else {
+        out.push("{code}");
+        inCode = false;
+      }
+      continue;
+    }
+    if (inCode) {
+      out.push(line);
+      continue;
+    }
+    // Skip GFM table separator rows
+    if (/^\|\s*:?---/.test(line)) continue;
+    if (/^\|.*\|$/.test(line.trim())) {
+      const cells = line
+        .trim()
+        .slice(1, -1)
+        .split("|")
+        .map((c) => c.trim().replace(/\*\*(.+?)\*\*/g, "*$1*").replace(/`([^`]+)`/g, "{{$1}}"));
+      out.push(`| ${cells.join(" | ")} |`);
+      continue;
+    }
+    let converted = line
+      .replace(/\*\*(.+?)\*\*/g, "*$1*")
+      .replace(/`([^`]+)`/g, "{{$1}}")
+      .replace(/\[([^\]]+)\]\(([^)]+)\)/g, "[$1|$2]");
+    const heading = converted.match(/^(#{1,6})\s+(.*)$/);
+    if (heading) {
+      out.push(`h${heading[1].length}. ${heading[2]}`);
+      continue;
+    }
+    if (/^\s*-\s+\[[ xX]\]\s+/.test(converted)) {
+      converted = converted.replace(/^\s*-\s+\[[ xX]\]\s+/, "* ");
+    } else if (/^\s*-\s+/.test(converted)) {
+      converted = converted.replace(/^\s*-\s+/, "* ");
+    } else if (/^\s*\d+\.\s+/.test(converted)) {
+      converted = converted.replace(/^\s*\d+\.\s+/, "# ");
+    }
+    out.push(converted);
+  }
+  return out.join("\n").trim() + "\n";
+}
+
+/** Convert legacy Jira Wiki Markup (`h1.`, `h2.`) back to clean Markdown for rendered Writeup preview. */
+export function normalizeJiraDraftToMarkdown(text: string): string {
+  const trimmed = text.trim();
+  if (!/^h[1-6]\.\s/m.test(trimmed)) return text;
+  return trimmed
+    .split("\n")
+    .map((line) => {
+      const h = line.match(/^h([1-6])\.\s+(.*)$/);
+      if (h) return `${"#".repeat(Number(h[1]))} ${h[2]}`;
+      if (/^\*\s+/.test(line)) return line.replace(/^\*\s+/, "- ");
+      if (/^#\s+/.test(line)) return line.replace(/^#\s+/, "1. ");
+      return line.replace(/\*([^*:\n]+):?\*/g, "**$1**");
+    })
+    .join("\n") + "\n";
+}
+
 export function buildTriageDraftFallback(
   input: {
     title: string;
@@ -338,16 +473,21 @@ export function buildTriageDraftFallback(
   const lines: string[] = [];
 
   if (tpl === "jira") {
-    lines.push(`h1. [SECURITY/${result.predicted_severity.toUpperCase()}] ${title}`);
+    const sev = result.predicted_severity.toUpperCase();
+    lines.push(`# [SECURITY/${sev}] ${title}`);
     lines.push("");
-    lines.push(`* *Target / Program*: ${prog}`);
-    lines.push(`* *Classification*: ${result.predicted_class}${cwe}`);
-    lines.push(`* *Severity*: ${result.predicted_severity.toUpperCase()}${cvssLine ? ` | CVSS: ${cvssLine}` : ""}`);
-    lines.push(`* *Triage Risk*: Duplicate ${Math.round(result.duplicate_risk * 100)}% / Informative ${Math.round(result.informative_risk * 100)}%`);
-    lines.push("", "h2. Technical Reproduction", "", input.description.trim());
+    lines.push("| Jira Field | Value |");
+    lines.push("| :--- | :--- |");
+    lines.push(`| **Issue Type** | Security Bug |`);
+    lines.push(`| **Component / Target** | ${prog} |`);
+    lines.push(`| **Classification** | ${result.predicted_class}${cwe} |`);
+    lines.push(`| **Severity** | **${sev}** |`);
+    if (cvssLine) lines.push(`| **CVSS 3.1** | ${cvssLine} |`);
+    lines.push(`| **Triage Risk** | Duplicate ${Math.round(result.duplicate_risk * 100)}% / Informative ${Math.round(result.informative_risk * 100)}% |`);
+    lines.push("", "## Technical Reproduction", "", input.description.trim());
     if (result.impact_strengthening_steps.length > 0) {
-      lines.push("", "h2. Impact & Verification Checklist", "");
-      result.impact_strengthening_steps.forEach((step, idx) => lines.push(`# ${step} (Step ${idx + 1})`));
+      lines.push("", "## Acceptance Criteria & Impact Verification", "");
+      result.impact_strengthening_steps.forEach((step) => lines.push(`- [ ] ${step}`));
     }
     return lines.join("\n") + "\n";
   }

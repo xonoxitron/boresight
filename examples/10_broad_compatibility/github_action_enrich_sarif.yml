@@ -24,11 +24,11 @@ jobs:
     name: Enrich SBOM & Scanner Findings Offline (Boresight)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # Step 1: Produce a CycloneDX SBOM (or Nuclei JSONL / Burp XML / SARIF / Nmap XML)
       - name: Generate CycloneDX SBOM (Trivy)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2 # v0.28.0
         with:
           scan-type: "fs"
           format: "cyclonedx"
@@ -38,7 +38,7 @@ jobs:
       # upload SARIF 2.1.0 to Code Scanning, and gate on active CISA KEV hits
       - name: Enrich SBOM offline with Boresight
         id: boresight
-        uses: xonoxitron/boresight@v0.4.0
+        uses: xonoxitron/boresight@0149b0114d8e5282e36b0bc470dc2e99a9c51b9d # v0.5.0
         with:
           input-file: "sbom.cdx.json"
           format: "sbom"
@@ -54,7 +54,7 @@ jobs:
 
       - name: Archive enriched Markdown & JSON dossiers
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: boresight-enrichment-dossiers
           path: |

@@ -1,4 +1,4 @@
-# Boresight v0.4.0: Hardened Offline systemd Service Unit
+# Boresight v0.5.0: Hardened Offline systemd Service Unit
 #
 # Installation:
 #   sudo useradd --system --home-dir /opt/boresight --shell /usr/sbin/nologin boresight
@@ -8,7 +8,7 @@
 #   sudo systemctl enable --now boresight.service
 
 [Unit]
-Description=Boresight v0.4.0 100% Local Offensive-Security Intelligence Engine (ASMIE v0.4.0)
+Description=Boresight v0.5.0 100% Local Offensive-Security Intelligence Engine (ASMIE v0.4.0)
 Documentation=https://github.com/xonoxitron/boresight
 After=local-fs.target
 
@@ -27,8 +27,9 @@ Environment=BORESIGHT_HOST=127.0.0.1
 Environment=BORESIGHT_PORT=8787
 Environment=BORESIGHT_DATA_DIR=/var/lib/boresight/data
 Environment=BORESIGHT_DB=/var/lib/boresight/data/boresight.db
-# Optional explicit thread pin; omit to auto-scale min(6, max(1, ncpu // 2))
-Environment=BORESIGHT_THREADS=6
+Environment=BORESIGHT_MODELS_DIR=/var/lib/boresight/data/models
+# Optional explicit thread pin; leave unset to auto-scale min(6, max(1, ncpu // 2))
+# Environment=BORESIGHT_THREADS=6
 Environment=BORESIGHT_KV_DTYPE=i8
 ExecStart=/opt/boresight/.venv/bin/boresight serve --host 127.0.0.1 --port 8787
 Restart=on-failure
@@ -65,7 +66,7 @@ SystemCallFilter=~@privileged @resources @mount @reboot @swap @module @raw-io @d
 CapabilityBoundingSet=
 AmbientCapabilities=
 UMask=0077
-TasksMax=64
+TasksMax=256
 LimitNOFILE=8192
 MemoryMax=4G
 

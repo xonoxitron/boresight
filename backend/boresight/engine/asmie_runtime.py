@@ -98,6 +98,37 @@ def _sanitize_tool_schema(value: Any, *, depth: int = 0) -> Any:
         return out
     return value
 
+# Static internal system prompt allowlist for disk-persisted ASPX prefix snapshots.
+# Caller-supplied OpenAI/Anthropic system prompts stay RAM-only and are never written to disk.
+_INTERNAL_DISK_ASPX_PROMPT_HASHES: set[str] = set()
+_INTERNAL_DISK_ASPX_PREFIXES: Tuple[str, ...] = (
+    "You are a local function-calling assistant. Output ONE strict JSON object",
+    "You are Boresight, a 100% local bare-metal offensive-security intelligence analyst",
+    "You are Boresight's local ReAct step planner.",
+    "You are Boresight's pre-submission bug bounty triage analyst.",
+)
+
+
+def register_internal_prompt(prompt: str) -> None:
+    """Register an internal Boresight static system prompt for disk ASPX prefix persistence."""
+    cleaned = (prompt or "").strip()
+    if cleaned:
+        _INTERNAL_DISK_ASPX_PROMPT_HASHES.add(hashlib.sha256(cleaned.encode("utf-8")).hexdigest())
+
+
+def is_internal_boresight_prompt(prompt: str) -> bool:
+    """Return True ONLY for trusted built-in Boresight system prompts (excludes caller prompts)."""
+    cleaned = (prompt or "").strip()
+    if not cleaned:
+        return False
+    if "Additional caller instructions:" in cleaned:
+        return False
+    h = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
+    if h in _INTERNAL_DISK_ASPX_PROMPT_HASHES:
+        return True
+    return any(cleaned.startswith(pfx) for pfx in _INTERNAL_DISK_ASPX_PREFIXES)
+
+
 # Trusted static system prompt for function/tool calling (untrusted caller tool schemas stay outside role="system")
 TOOL_CALL_SYSTEM_PROMPT = (
     "You are a local function-calling assistant. Output ONE strict JSON object with no markdown fences.\n"
@@ -109,6 +140,7 @@ TOOL_CALL_SYSTEM_PROMPT = (
     '- Multiple tool calls (only when requested): {"action":"tool_calls","calls":[{"name":"<tool_name>","arguments":{...}}]}\n'
     '- Direct answer without a tool: {"action":"message","content":"<your answer>"}'
 )
+register_internal_prompt(TOOL_CALL_SYSTEM_PROMPT)
 
 
 def neutralize_chatml_tokens(text: str) -> str:
@@ -166,6 +198,8 @@ class GenerationResult:
     stop_sequence: Optional[str] = None
     prefix_cache_tokens: int = 0
     prefix_cache_created_tokens: int = 0
+    schema_valid: Optional[bool] = None
+    schema_errors: List[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -362,16 +396,52 @@ def _build_gpt2_unicode_to_byte() -> Dict[str, int]:
 _GPT2_U2B = _build_gpt2_unicode_to_byte()
 
 
+_JSON_FSM_CACHE_VERSION = 2
+_SP_HEX_BYTE_RE = re.compile(r"^<0x([0-9a-fA-F]{2})>$")
+_SPECIAL_SKIP_TOKENS = frozenset(
+    (
+        "<bos>",
+        "<eos>",
+        "<start_of_turn>",
+        "<end_of_turn>",
+        "<s>",
+        "</s>",
+        "<pad>",
+        "<unk>",
+        "[INST]",
+        "[/INST]",
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+        "<tool_response>",
+        "</tool_response>",
+    )
+)
+
+
 class _JsonFsmState:
     """Lightweight RFC 8259 incremental byte-level JSON state machine."""
 
-    __slots__ = ("state", "substate", "stack", "complete", "failed", "in_key", "utf8_need", "utf8_lo", "utf8_hi")
+    __slots__ = (
+        "state",
+        "substate",
+        "stack",
+        "complete",
+        "can_stop",
+        "failed",
+        "in_key",
+        "utf8_need",
+        "utf8_lo",
+        "utf8_hi",
+    )
 
     def __init__(self, *, require_object: bool = True) -> None:
         self.state: int = _JST_ROOT_OBJ if require_object else _JST_VALUE
         self.substate: int = 0
         self.stack: List[int] = []
         self.complete: bool = False
+        self.can_stop: bool = False
         self.failed: bool = False
         self.in_key: bool = False
         self.utf8_need: int = 0
@@ -384,6 +454,7 @@ class _JsonFsmState:
         c.substate = self.substate
         c.stack = list(self.stack)
         c.complete = self.complete
+        c.can_stop = self.can_stop
         c.failed = self.failed
         c.in_key = self.in_key
         c.utf8_need = self.utf8_need
@@ -397,20 +468,26 @@ class _JsonFsmState:
         if not self.stack:
             self.state = _JST_DONE
             self.complete = True
+            self.can_stop = True
         else:
             self.state = _JST_AFTER_OBJ if self.stack[-1] == _JCONT_OBJ else _JST_AFTER_ARR
             self.complete = False
+            self.can_stop = False
 
     def _update_complete(self) -> None:
-        self.complete = (
+        # Root numbers may continue with more digits, '.', or 'e'/'E': allow stop_token_id
+        # via `can_stop=True`, but delay `complete=True` until whitespace / `_JST_DONE` / stop.
+        self.can_stop = (
             not self.stack
             and self.state in (_JST_DONE, _JST_NUM_ZERO, _JST_NUM_INT, _JST_NUM_FRAC, _JST_NUM_EXP)
         )
+        self.complete = (not self.stack) and (self.state == _JST_DONE)
 
     def _step_after_value(self, b: int) -> bool:
         if not self.stack:
             self.state = _JST_DONE
             self.complete = True
+            self.can_stop = True
             return b in _WS_BYTES
         top = self.stack[-1]
         self.state = _JST_AFTER_OBJ if top == _JCONT_OBJ else _JST_AFTER_ARR
@@ -438,6 +515,8 @@ class _JsonFsmState:
             self.stack.append(_JCONT_OBJ)
             self.state = _JST_OBJ_START
             self.substate = 0
+            self.complete = False
+            self.can_stop = False
             return True
         if b == 0x5B:  # '['
             if len(self.stack) >= _MAX_JSON_DEPTH:
@@ -445,14 +524,20 @@ class _JsonFsmState:
             self.stack.append(_JCONT_ARR)
             self.state = _JST_ARR_START
             self.substate = 0
+            self.complete = False
+            self.can_stop = False
             return True
         if b == 0x22:  # '"'
             self.state = _JST_STRING_VAL
             self.in_key = False
             self.substate = 0
+            self.complete = False
+            self.can_stop = False
             return True
         if b == 0x2D:  # '-'
             self.state = _JST_NUM_NEG
+            self.complete = False
+            self.can_stop = False
             return True
         if b == 0x30:  # '0'
             self.state = _JST_NUM_ZERO
@@ -465,14 +550,20 @@ class _JsonFsmState:
         if b == 0x74:  # 't'
             self.state = _JST_LIT_TRUE
             self.substate = 1
+            self.complete = False
+            self.can_stop = False
             return True
         if b == 0x66:  # 'f'
             self.state = _JST_LIT_FALSE
             self.substate = 1
+            self.complete = False
+            self.can_stop = False
             return True
         if b == 0x6E:  # 'n'
             self.state = _JST_LIT_NULL
             self.substate = 1
+            self.complete = False
+            self.can_stop = False
             return True
         return False
 
@@ -627,10 +718,12 @@ class _JsonFsmState:
             if b == 0x2E:  # '.'
                 self.state = _JST_NUM_DOT
                 self.complete = False
+                self.can_stop = False
                 return True
             if b in (0x65, 0x45):  # 'e', 'E'
                 self.state = _JST_NUM_EXP_SIGN
                 self.complete = False
+                self.can_stop = False
                 return True
             return self._step_after_value(b)
 
@@ -641,10 +734,12 @@ class _JsonFsmState:
             if b == 0x2E:
                 self.state = _JST_NUM_DOT
                 self.complete = False
+                self.can_stop = False
                 return True
             if b in (0x65, 0x45):
                 self.state = _JST_NUM_EXP_SIGN
                 self.complete = False
+                self.can_stop = False
                 return True
             return self._step_after_value(b)
 
@@ -662,12 +757,15 @@ class _JsonFsmState:
             if b in (0x65, 0x45):
                 self.state = _JST_NUM_EXP_SIGN
                 self.complete = False
+                self.can_stop = False
                 return True
             return self._step_after_value(b)
 
         if st == _JST_NUM_EXP_SIGN:
             if b in (0x2B, 0x2D):  # '+', '-'
                 self.state = _JST_NUM_EXP_DIGIT0
+                self.complete = False
+                self.can_stop = False
                 return True
             if b in _DIGIT_BYTES:
                 self.state = _JST_NUM_EXP
@@ -724,45 +822,110 @@ class _JsonFsmState:
         return True
 
 
-def _token_to_raw_bytes(tok_str: str) -> Optional[bytes]:
+def _token_to_raw_bytes(tok_str: str, *, mode: str = "auto") -> Optional[bytes]:
+    """Decode GPT-2 ByteLevel BPE OR SentencePiece (`▁`, `<0xNN>`) vocab piece into raw UTF-8 bytes."""
     if not tok_str:
         return None
-    # Skip special control tokens like `<|im_end|>`
-    if (tok_str.startswith("<|") and tok_str.endswith("|>")) or tok_str in (
-        "<bos>",
-        "<eos>",
-        "<start_of_turn>",
-        "<end_of_turn>",
-    ):
+    if (tok_str.startswith("<|") and tok_str.endswith("|>")) or tok_str in _SPECIAL_SKIP_TOKENS:
         return None
+    # SentencePiece byte fallback `<0xNN>`
+    m_hex = _SP_HEX_BYTE_RE.match(tok_str)
+    if m_hex is not None:
+        return bytes((int(m_hex.group(1), 16),))
+    if mode == "sentencepiece" or (mode == "auto" and "\u2581" in tok_str):
+        return tok_str.replace("\u2581", " ").encode("utf-8")
     out = bytearray()
     for ch in tok_str:
         b = _GPT2_U2B.get(ch)
         if b is None:
-            return None
+            if mode == "gpt2_bpe":
+                return None
+            return tok_str.replace("\u2581", " ").encode("utf-8")
         out.append(b)
     return bytes(out)
 
 
-class _FastJsonTokenTable:
-    """Precomputed packed-bitset vocabulary masks for RFC 8259 JSON decoding (~380 KiB)."""
+class _FlatTokenBytesView:
+    """Zero-overhead O(1) slice view over flat cached token byte buffers (`<3 ms` warm .npz load)."""
 
-    def __init__(self, tokenizer: Any, vocab_size: int, stop_token_id: int) -> None:
+    __slots__ = ("_buf", "_off", "_n")
+
+    def __init__(self, buf: bytes, offsets: np.ndarray) -> None:
+        self._buf = buf
+        self._off = offsets
+        self._n = max(0, int(offsets.shape[0]) - 1)
+
+    def __len__(self) -> int:
+        return self._n
+
+    def __getitem__(self, idx: int) -> Optional[bytes]:
+        if idx < 0:
+            idx += self._n
+        if idx < 0 or idx >= self._n:
+            raise IndexError(idx)
+        s = int(self._off[idx])
+        e = int(self._off[idx + 1])
+        return self._buf[s:e] if e > s else None
+
+    def __iter__(self):
+        buf = self._buf
+        off = self._off
+        for i in range(self._n):
+            s = int(off[i])
+            e = int(off[i + 1])
+            yield buf[s:e] if e > s else None
+
+
+class _FastJsonTokenTable:
+    """Precomputed packed-bitset vocabulary masks for 100% RFC 8259 JSON decoding with disk `.npz` cache."""
+
+    def __init__(
+        self,
+        tokenizer: Any,
+        vocab_size: int,
+        stop_token_id: int,
+        *,
+        _from_cache: bool = False,
+    ) -> None:
+        if _from_cache:
+            return
         t0 = time.perf_counter()
         self.vocab_size = int(vocab_size)
         self.stop_token_id = int(stop_token_id)
-        self.tok_bytes: List[Optional[bytes]] = [None] * self.vocab_size
+        self.tok_bytes: Any = [None] * self.vocab_size
+        self.loaded_from_cache: bool = False
 
         vocab = tokenizer.get_vocab(with_added_tokens=True)
+        special_ids: set[int] = set()
+        get_added = getattr(tokenizer, "get_added_tokens_decoder", None)
+        if callable(get_added):
+            try:
+                for aid, atok in get_added().items():
+                    if getattr(atok, "special", False):
+                        special_ids.add(int(aid))
+            except Exception:
+                pass
+
+        # Detect GPT-2 ByteLevel vs SentencePiece vocabulary encoding
+        if "\u0120" in vocab or "\u010a" in vocab:
+            tok_mode = "gpt2_bpe"
+        elif "\u2581" in vocab or "<0x0A>" in vocab:
+            tok_mode = "sentencepiece"
+        else:
+            tok_mode = "auto"
+
         by_first: Dict[int, List[int]] = collections.defaultdict(list)
         plain_str_ids: List[int] = []
         special_str_ids: List[int] = []  # tokens containing '"' or '\\' or partial UTF-8 lead
         multi_pop_ids: List[int] = []
+        post_close_ids: List[int] = []  # any token with '}' or ']' followed by non-ws bytes (incl. depth>=2 '},', '],', '"},')
+        opener_bool = np.zeros(self.vocab_size, dtype=np.bool_)
+        max_token_opens = 1
 
         for tok_str, tid in vocab.items():
-            if not (0 <= tid < self.vocab_size):
+            if not (0 <= tid < self.vocab_size) or tid in special_ids:
                 continue
-            raw = _token_to_raw_bytes(tok_str)
+            raw = _token_to_raw_bytes(tok_str, mode=tok_mode)
             if not raw:
                 continue
             self.tok_bytes[tid] = raw
@@ -770,7 +933,7 @@ class _FastJsonTokenTable:
             by_first[b0].append(tid)
 
             # Classify for ultra-fast STRING_VAL / STRING_KEY masking.
-            # NOTE: Tokens containing `"` (e.g. `",\n`, `"\n}`, `",\n  "`) may contain `\n`/`\t`
+            # Tokens containing `"` (e.g. `",\n`, `"\n}`, `",\n  "`) may contain `\n`/`\t`
             # AFTER the closing quote; ALWAYS simulate every token containing `"` or `\`.
             has_quote_or_bs = (0x22 in raw) or (0x5C in raw)
             if has_quote_or_bs:
@@ -783,20 +946,205 @@ class _FastJsonTokenTable:
                     if b0 < 0x80 or b0 >= 0xC2:
                         special_str_ids.append(tid)
 
-            # Identify tokens that could close >1 container or mix '}' and ']'
-            closes = raw.count(0x7D) + raw.count(0x5D)
-            if closes >= 2 or (0x7D in raw and 0x5D in raw):
-                multi_pop_ids.append(tid)
+            # Track opener tokens (`{` or `[`) for dynamic depth==_MAX_JSON_DEPTH enforcement
+            if 0x7B in raw or 0x5B in raw:
+                opener_bool[tid] = True
+                n_op = raw.count(0x7B) + raw.count(0x5B)
+                if n_op > max_token_opens:
+                    max_token_opens = n_op
+
+            # Track tokens closing >1 container OR closing a container followed by non-whitespace bytes
+            # (e.g. `},`, `}, \n`, ` },`, `"},`, `"},\n`, `"},"`, `],`, `],\n`, `"],`)
+            has_close = (0x7D in raw) or (0x5D in raw)
+            if has_close:
+                closes = raw.count(0x7D) + raw.count(0x5D)
+                is_multi = closes >= 2 or (0x7D in raw and 0x5D in raw)
+                if is_multi:
+                    multi_pop_ids.append(tid)
+                    post_close_ids.append(tid)
+                else:
+                    c_idx = raw.find(b"}") if 0x7D in raw else raw.find(b"]")
+                    if c_idx >= 0 and any(b not in _WS_BYTES for b in raw[c_idx + 1 :]):
+                        post_close_ids.append(tid)
 
         self._multi_pop_set = frozenset(multi_pop_ids)
         self._multi_pop_ids = tuple(multi_pop_ids)
+        self._post_close_ids = tuple(post_close_ids)
+        self._post_close_by_state = self._bucket_post_close_ids(post_close_ids)
+        self._opener_bool = opener_bool
+        self._max_token_opens = max(2, int(max_token_opens))
 
         # Precompute packed bitsets for canonical structural states (keyed by (state, substate_key))
-        # Using packed uint8 bitsets: ceil(151936/8) = 18992 bytes per state (~380 KiB total).
         self._packed: Dict[Tuple[int, int], np.ndarray] = {}
         self._build_state_bitsets(by_first, plain_str_ids, special_str_ids)
         self.table_bytes = sum(arr.nbytes for arr in self._packed.values())
         self.build_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    def _bucket_post_close_ids(self, post_close_ids: Sequence[int]) -> Dict[int, Tuple[int, ...]]:
+        """Pre-bucket post-close tokens by FSM state for O(1) ~0.05 ms/tok depth>=2 overlay."""
+        ws = _WS_BYTES
+        val_first = ws | frozenset((0x7B, 0x5B, 0x22, 0x2D, 0x74, 0x66, 0x6E)) | _DIGIT_BYTES
+        esc_first = _ESC_BYTES | frozenset((0x75,))
+        num_after_first = ws | frozenset((0x2C, 0x7D, 0x5D, 0x2E, 0x65, 0x45)) | _DIGIT_BYTES
+        buckets: Dict[int, List[int]] = collections.defaultdict(list)
+        tok_bytes = self.tok_bytes
+        for tid in post_close_ids:
+            raw = tok_bytes[tid]
+            if not raw:
+                continue
+            b0 = raw[0]
+            has_q = 0x22 in raw
+            if has_q:
+                buckets[_JST_STRING_VAL].append(tid)
+                if 0x3A in raw:
+                    buckets[_JST_STRING_KEY].append(tid)
+                if b0 in esc_first:
+                    buckets[_JST_STRING_ESC].append(tid)
+            if b0 in val_first:
+                buckets[_JST_VALUE].append(tid)
+                buckets[_JST_ARR_START].append(tid)
+            elif b0 == 0x5D:
+                buckets[_JST_ARR_START].append(tid)
+            if b0 in ws or b0 in (0x7D, 0x22):
+                buckets[_JST_OBJ_START].append(tid)
+            if b0 in ws or b0 == 0x22:
+                buckets[_JST_OBJ_KEY].append(tid)
+            if b0 in ws or b0 == 0x3A:
+                buckets[_JST_OBJ_COLON].append(tid)
+            if b0 in ws or b0 in (0x2C, 0x7D):
+                buckets[_JST_AFTER_OBJ].append(tid)
+            if b0 in ws or b0 in (0x2C, 0x5D):
+                buckets[_JST_AFTER_ARR].append(tid)
+            if b0 in num_after_first:
+                buckets[_JST_NUM_ZERO].append(tid)
+                buckets[_JST_NUM_INT].append(tid)
+                buckets[_JST_NUM_FRAC].append(tid)
+                buckets[_JST_NUM_EXP].append(tid)
+            if b0 in _DIGIT_BYTES:
+                buckets[_JST_NUM_NEG].append(tid)
+                buckets[_JST_NUM_DOT].append(tid)
+                buckets[_JST_NUM_EXP_SIGN].append(tid)
+                buckets[_JST_NUM_EXP_DIGIT0].append(tid)
+            elif b0 in (0x2B, 0x2D):
+                buckets[_JST_NUM_EXP_SIGN].append(tid)
+        return {k: tuple(v) for k, v in buckets.items()}
+
+    @classmethod
+    def load_from_npz(
+        cls,
+        cache_path: Path,
+        *,
+        vocab_size: int,
+        stop_token_id: int,
+    ) -> Optional["_FastJsonTokenTable"]:
+        """Load precomputed bitsets + flat token bytes from versioned `.npz` cache (<10 ms warm load)."""
+        t0 = time.perf_counter()
+        if not cache_path.is_file():
+            return None
+        try:
+            with np.load(str(cache_path), allow_pickle=False) as data:
+                meta = data["meta"]
+                if (
+                    meta.shape != (4,)
+                    or int(meta[0]) != _JSON_FSM_CACHE_VERSION
+                    or int(meta[1]) != int(vocab_size)
+                    or int(meta[2]) != int(stop_token_id)
+                ):
+                    return None
+                tbl = cls(None, vocab_size, stop_token_id, _from_cache=True)
+                tbl.vocab_size = int(vocab_size)
+                tbl.stop_token_id = int(stop_token_id)
+                tbl._max_token_opens = max(2, int(meta[3]))
+                tok_buf = data["tok_buf"].tobytes()
+                tok_off = np.asarray(data["tok_off"], dtype=np.int32)
+                if tok_off.shape != (tbl.vocab_size + 1,):
+                    return None
+                tbl.tok_bytes = _FlatTokenBytesView(tok_buf, tok_off)
+                post_arr = np.asarray(data["post_close_ids"], dtype=np.int32)
+                tbl._post_close_ids = tuple(int(x) for x in post_arr.tolist())
+                tbl._multi_pop_ids = tbl._post_close_ids
+                tbl._multi_pop_set = frozenset(tbl._post_close_ids)
+                tbl._post_close_by_state = tbl._bucket_post_close_ids(tbl._post_close_ids)
+                opener_packed = np.asarray(data["opener_packed"], dtype=np.uint8)
+                tbl._opener_bool = np.unpackbits(opener_packed)[: tbl.vocab_size].astype(np.bool_, copy=True)
+                packed_keys = np.asarray(data["packed_keys"], dtype=np.int32)
+                packed_mat = np.asarray(data["packed_mat"], dtype=np.uint8)
+                if packed_keys.ndim != 2 or packed_keys.shape[1] != 2 or packed_mat.ndim != 2:
+                    return None
+                if packed_keys.shape[0] != packed_mat.shape[0] or packed_keys.shape[0] == 0:
+                    return None
+                packed: Dict[Tuple[int, int], np.ndarray] = {}
+                for i in range(packed_keys.shape[0]):
+                    packed[(int(packed_keys[i, 0]), int(packed_keys[i, 1]))] = packed_mat[i]
+                tbl._packed = packed
+                tbl.table_bytes = int(packed_mat.nbytes)
+                tbl.loaded_from_cache = True
+                tbl.build_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                return tbl
+        except Exception:
+            return None
+
+    def save_to_npz(self, cache_path: Path) -> bool:
+        """Atomically persist precomputed bitsets + flat token byte buffer to uncompressed `.npz`."""
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            offsets = np.empty(self.vocab_size + 1, dtype=np.int32)
+            chunks: List[bytes] = []
+            cursor = 0
+            for tid in range(self.vocab_size):
+                offsets[tid] = cursor
+                raw = self.tok_bytes[tid]
+                if raw:
+                    chunks.append(raw)
+                    cursor += len(raw)
+            offsets[self.vocab_size] = cursor
+            tok_buf = np.frombuffer(b"".join(chunks), dtype=np.uint8)
+            items = sorted(self._packed.items())
+            packed_keys = np.asarray(items and [[k[0], k[1]] for k, _ in items] or [], dtype=np.int32)
+            packed_mat = np.stack([arr for _, arr in items], axis=0).astype(np.uint8, copy=False)
+            arrays: Dict[str, Any] = {
+                "meta": np.array(
+                    [_JSON_FSM_CACHE_VERSION, self.vocab_size, self.stop_token_id, self._max_token_opens],
+                    dtype=np.int64,
+                ),
+                "tok_buf": tok_buf,
+                "tok_off": offsets,
+                "post_close_ids": np.asarray(self._post_close_ids, dtype=np.int32),
+                "opener_packed": np.packbits(self._opener_bool),
+                "packed_keys": packed_keys,
+                "packed_mat": packed_mat,
+            }
+            tmp = cache_path.with_name(f"{cache_path.name}.tmp.{os.getpid()}.{threading.get_ident()}.npz")
+            with tmp.open("wb") as fh:
+                np.savez(fh, **arrays)
+            if os.name != "nt":
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
+            os.replace(tmp, cache_path)
+            return True
+        except Exception:
+            return False
+
+    @classmethod
+    def load_or_build(
+        cls,
+        tokenizer: Any,
+        vocab_size: int,
+        stop_token_id: int,
+        *,
+        cache_path: Optional[Path] = None,
+        readonly: bool = False,
+    ) -> "_FastJsonTokenTable":
+        if cache_path is not None and not readonly:
+            cached = cls.load_from_npz(cache_path, vocab_size=vocab_size, stop_token_id=stop_token_id)
+            if cached is not None:
+                return cached
+        tbl = cls(tokenizer, vocab_size, stop_token_id)
+        if cache_path is not None and not readonly:
+            tbl.save_to_npz(cache_path)
+        return tbl
 
     def _pack_bool(self, allow: np.ndarray) -> np.ndarray:
         return np.packbits(allow)
@@ -823,10 +1171,7 @@ class _FastJsonTokenTable:
         if pre_allowed:
             allow[np.asarray(pre_allowed, dtype=np.int32)] = True
         tok_bytes = self.tok_bytes
-        multi_pop = self._multi_pop_set
         for tid in candidates:
-            if tid in multi_pop:
-                continue
             raw = tok_bytes[tid]
             if not raw:
                 continue
@@ -841,6 +1186,7 @@ class _FastJsonTokenTable:
             f.substate = substate
             f.stack = list(stack_init)
             f.complete = False
+            f.can_stop = False
             f.failed = False
             f.in_key = in_key
             f.utf8_need = 0
@@ -915,28 +1261,38 @@ class _FastJsonTokenTable:
             _JST_STRING_VAL, 0, [], False, special_str_ids, pre_allowed=plain_str_ids
         )
 
-        # String escapes
+        # String escapes: exact per-container bitsets (0=root, _JCONT_OBJ, _JCONT_ARR, 3=in_key)
         esc_starts = list(_ESC_BYTES) + [0x75]
+        esc_cands = self._candidates_for(esc_starts, by_first)
         self._packed[(_JST_STRING_ESC, 0)] = self._sim_state(
-            _JST_STRING_ESC, 0, [_JCONT_OBJ], False, self._candidates_for(esc_starts, by_first)
+            _JST_STRING_ESC, 0, [], False, esc_cands
         )
-        self._packed[(_JST_STRING_ESC, 1)] = self._sim_state(
-            _JST_STRING_ESC, 0, [_JCONT_OBJ], True, self._candidates_for(esc_starts, by_first)
+        self._packed[(_JST_STRING_ESC, _JCONT_OBJ)] = self._sim_state(
+            _JST_STRING_ESC, 0, [_JCONT_OBJ], False, esc_cands
+        )
+        self._packed[(_JST_STRING_ESC, _JCONT_ARR)] = self._sim_state(
+            _JST_STRING_ESC, 0, [_JCONT_ARR], False, esc_cands
+        )
+        self._packed[(_JST_STRING_ESC, 3)] = self._sim_state(
+            _JST_STRING_ESC, 0, [_JCONT_OBJ], True, esc_cands
         )
 
-        # Number states (object & array containers)
-        for cont in (_JCONT_OBJ, _JCONT_ARR):
+        # Number continuation states (root=0, object, and array containers!)
+        digit_cands = self._candidates_for(list(_DIGIT_BYTES), by_first)
+        exp_sign_cands = self._candidates_for([0x2B, 0x2D] + list(_DIGIT_BYTES), by_first)
+        for cont in (0, _JCONT_OBJ, _JCONT_ARR):
+            stack_init = [cont] if cont else []
             self._packed[(_JST_NUM_NEG, cont)] = self._sim_state(
-                _JST_NUM_NEG, 0, [cont], False, self._candidates_for(list(_DIGIT_BYTES), by_first)
+                _JST_NUM_NEG, 0, stack_init, False, digit_cands
             )
             self._packed[(_JST_NUM_DOT, cont)] = self._sim_state(
-                _JST_NUM_DOT, 0, [cont], False, self._candidates_for(list(_DIGIT_BYTES), by_first)
+                _JST_NUM_DOT, 0, stack_init, False, digit_cands
             )
             self._packed[(_JST_NUM_EXP_SIGN, cont)] = self._sim_state(
-                _JST_NUM_EXP_SIGN, 0, [cont], False, self._candidates_for([0x2B, 0x2D] + list(_DIGIT_BYTES), by_first)
+                _JST_NUM_EXP_SIGN, 0, stack_init, False, exp_sign_cands
             )
             self._packed[(_JST_NUM_EXP_DIGIT0, cont)] = self._sim_state(
-                _JST_NUM_EXP_DIGIT0, 0, [cont], False, self._candidates_for(list(_DIGIT_BYTES), by_first)
+                _JST_NUM_EXP_DIGIT0, 0, stack_init, False, digit_cands
             )
         for st_num in (_JST_NUM_ZERO, _JST_NUM_INT, _JST_NUM_FRAC, _JST_NUM_EXP):
             self._packed[(st_num, _JCONT_OBJ)] = self._sim_state(
@@ -950,7 +1306,7 @@ class _FastJsonTokenTable:
             )
 
     def build_allow_mask(self, fsm: _JsonFsmState) -> np.ndarray:
-        """Return boolean allow mask of shape (vocab_size,) in ~0.15 ms."""
+        """Return exact RFC 8259 boolean allow mask of shape (vocab_size,) in ~0.15 ms."""
         st = fsm.state
         top = fsm.stack[-1] if fsm.stack else 0
 
@@ -971,23 +1327,40 @@ class _FastJsonTokenTable:
             ):
                 packed = self._packed.get((st, top))
             elif st == _JST_STRING_ESC:
-                packed = self._packed.get((st, 1 if fsm.in_key else 0))
+                packed = self._packed.get((st, 3 if fsm.in_key else top))
             else:
                 packed = self._packed.get((st, 0))
 
         if packed is not None:
             allow = np.unpackbits(packed)[: self.vocab_size].astype(np.bool_, copy=False)
-            # Check tiny multi-pop subset (~100-300 tokens) against exact stack when depth >= 1
-            if fsm.stack and self._multi_pop_ids:
-                allow = allow.copy()
-                tok_bytes = self.tok_bytes
-                for tid in self._multi_pop_ids:
-                    raw = tok_bytes[tid]
-                    if raw:
-                        probe = fsm.clone()
-                        if probe.step_bytes(raw):
-                            allow[tid] = True
-            if fsm.complete and 0 <= self.stop_token_id < self.vocab_size:
+            tok_bytes = self.tok_bytes
+            # Precomputed bitsets are 100% exact at depth 0 and depth 1; only depth >= 2 needs
+            # the tiny state-bucketed post-close overlay (`},`, `],`, `"},`, `}}`, `}]`, etc.).
+            if len(fsm.stack) >= 2:
+                cands = self._post_close_by_state.get(st)
+                if cands:
+                    allow = allow.copy()
+                    for tid in cands:
+                        if allow[tid]:
+                            continue
+                        raw = tok_bytes[tid]
+                        if raw:
+                            probe = fsm.clone()
+                            if probe.step_bytes(raw):
+                                allow[tid] = True
+            # Dynamic max-depth enforcement whenever stack approaches _MAX_JSON_DEPTH
+            if len(fsm.stack) >= _MAX_JSON_DEPTH - self._max_token_opens:
+                cand_tids = np.flatnonzero(allow & self._opener_bool)
+                if cand_tids.size > 0:
+                    if not allow.flags.writeable:
+                        allow = allow.copy()
+                    for tid in cand_tids.tolist():
+                        raw = tok_bytes[tid]
+                        if raw:
+                            probe = fsm.clone()
+                            if not probe.step_bytes(raw):
+                                allow[tid] = False
+            if (fsm.complete or fsm.can_stop) and 0 <= self.stop_token_id < self.vocab_size:
                 if not allow.flags.writeable:
                     allow = allow.copy()
                 allow[self.stop_token_id] = True
@@ -1031,7 +1404,7 @@ class _FastJsonTokenTable:
                     probe = fsm.clone()
                     if probe.step_bytes(raw):
                         allow[tid] = True
-        if fsm.complete and 0 <= self.stop_token_id < self.vocab_size:
+        if (fsm.complete or fsm.can_stop) and 0 <= self.stop_token_id < self.vocab_size:
             allow[self.stop_token_id] = True
         return allow
 
@@ -1421,6 +1794,755 @@ def apply_asmie_sandbox(
 # ---------------------------------------------------------------------------
 
 
+def _get_ctx_kv_seq_len(ctx: Any) -> Optional[int]:
+    """Read current KV cache sequence length from an AsmieContext (or test stub)."""
+    kv = getattr(ctx, "kv", None)
+    if kv is not None and hasattr(kv, "seq_len"):
+        try:
+            return int(kv.seq_len)
+        except Exception:
+            pass
+    ptr = getattr(ctx, "_ctx_ptr", None)
+    if ptr:
+        try:
+            return int(ptr.contents.kv.seq_len)
+        except Exception:
+            return None
+    return None
+
+
+def _repair_truncated_json_object(prefix: str) -> Tuple[str, Dict[str, Any]]:
+    """Compute a minimal valid JSON closing suffix strictly extending `prefix` into a JSON object."""
+    s = prefix or ""
+    if not s.strip():
+        return "{}", {}
+    try:
+        parsed_ok = json.loads(s)
+        if isinstance(parsed_ok, dict):
+            return "", parsed_ok
+    except Exception:
+        pass
+
+    # Trace exact JSON state over `s`
+    stack: List[Dict[str, Any]] = []
+    in_str = False
+    esc = False
+    uhex_rem = 0
+    str_is_key = False
+    lit_buf = ""
+
+    for ch in s:
+        if in_str:
+            if uhex_rem > 0:
+                if ch in "0123456789abcdefABCDEF":
+                    uhex_rem -= 1
+                else:
+                    uhex_rem = 0
+                continue
+            if esc:
+                esc = False
+                if ch == "u":
+                    uhex_rem = 4
+                continue
+            if ch == "\\":
+                esc = True
+                continue
+            if ch == '"':
+                in_str = False
+                if stack:
+                    top = stack[-1]
+                    if top["kind"] == "obj" and str_is_key:
+                        top["expect"] = "colon"
+                    else:
+                        top["expect"] = "comma_or_end"
+                str_is_key = False
+            continue
+
+        if ch in " \t\r\n":
+            if lit_buf:
+                lit_buf = ""
+                if stack:
+                    stack[-1]["expect"] = "comma_or_end"
+            continue
+
+        if ch == "{":
+            lit_buf = ""
+            stack.append({"kind": "obj", "expect": "key_or_end"})
+        elif ch == "[":
+            lit_buf = ""
+            stack.append({"kind": "arr", "expect": "val_or_end"})
+        elif ch == "}":
+            lit_buf = ""
+            if stack and stack[-1]["kind"] == "obj":
+                stack.pop()
+                if stack:
+                    stack[-1]["expect"] = "comma_or_end"
+        elif ch == "]":
+            lit_buf = ""
+            if stack and stack[-1]["kind"] == "arr":
+                stack.pop()
+                if stack:
+                    stack[-1]["expect"] = "comma_or_end"
+        elif ch == ":":
+            lit_buf = ""
+            if stack and stack[-1]["kind"] == "obj":
+                stack[-1]["expect"] = "val"
+        elif ch == ",":
+            lit_buf = ""
+            if stack:
+                stack[-1]["expect"] = "key" if stack[-1]["kind"] == "obj" else "val"
+        elif ch == '"':
+            lit_buf = ""
+            in_str = True
+            str_is_key = bool(
+                stack and stack[-1]["kind"] == "obj" and stack[-1]["expect"] in ("key_or_end", "key")
+            )
+        else:
+            lit_buf += ch
+
+    suffix_parts: List[str] = []
+
+    if in_str:
+        if uhex_rem > 0:
+            suffix_parts.append("0" * uhex_rem)
+        elif esc:
+            suffix_parts.append("\\")
+        suffix_parts.append('"')
+        if stack:
+            top = stack[-1]
+            if top["kind"] == "obj" and str_is_key:
+                top["expect"] = "colon"
+            else:
+                top["expect"] = "comma_or_end"
+    elif lit_buf:
+        low = lit_buf.lower()
+        if "true".startswith(low):
+            suffix_parts.append("true"[len(low) :])
+        elif "false".startswith(low):
+            suffix_parts.append("false"[len(low) :])
+        elif "null".startswith(low):
+            suffix_parts.append("null"[len(low) :])
+        elif lit_buf[-1] in (".", "+", "-", "e", "E"):
+            suffix_parts.append("0")
+        if stack:
+            stack[-1]["expect"] = "comma_or_end"
+
+    if stack:
+        top = stack[-1]
+        if top["kind"] == "obj":
+            if top["expect"] == "colon":
+                suffix_parts.append(":null")
+                top["expect"] = "comma_or_end"
+            elif top["expect"] == "val":
+                suffix_parts.append("null")
+                top["expect"] = "comma_or_end"
+            elif top["expect"] == "key":
+                suffix_parts.append('"_truncated":true')
+                top["expect"] = "comma_or_end"
+        elif top["kind"] == "arr" and top["expect"] == "val":
+            suffix_parts.append("null")
+            top["expect"] = "comma_or_end"
+
+    for frame in reversed(stack):
+        suffix_parts.append("}" if frame["kind"] == "obj" else "]")
+
+    suffix = "".join(suffix_parts)
+    try:
+        repaired = json.loads(s + suffix)
+        if isinstance(repaired, dict):
+            return suffix, repaired
+    except Exception:
+        pass
+    return suffix, {}
+
+
+class _IncrementalToolCallLexer:
+    """RFC 8259 incremental JSON lexer for streaming tool-call / message deltas.
+
+    - Decodes all JSON string escapes (`\\b`, `\\f`, `\\n`, `\\r`, `\\t`, `\\"`, `\\\\`, `\\/`)
+      and UTF-16 surrogate pairs (`\\uD83D\\uDE00`) across arbitrary chunk boundaries.
+    - Tracks ONLY depth-1 keys (`action`, `name`/`tool`, `arguments`/`input`, `calls`/`tool_calls`,
+      `content`/`answer`/`message`) so embedded JSON strings inside `"content"` can NEVER
+      trigger bogus `tool_call_start` events.
+    - Buffers tool/content deltas until depth-1 `"action"` confirms the mode (unless `forced_name` is set).
+    - Supports both single-tool and `parallel_tool_calls` (`calls` array) streaming.
+    """
+
+    def __init__(
+        self,
+        *,
+        by_name: Dict[str, Dict[str, Any]],
+        forced_name: Optional[str] = None,
+        require_tool: bool = False,
+        parallel_tool_calls: bool = False,
+    ) -> None:
+        self.by_name = by_name
+        self.forced_name = forced_name
+        self.require_tool = require_tool
+        self.parallel_tool_calls = parallel_tool_calls
+
+        # Structural stack: {"kind": "obj"|"arr", "expect": ..., "key": Optional[str], "idx": int}
+        self._stack: List[Dict[str, Any]] = []
+        self._in_str: bool = False
+        self._esc: bool = False
+        self._uhex_buf: Optional[List[str]] = None
+        self._pending_hi: Optional[int] = None
+        self._pending_hi_bs: bool = False
+        self._str_role: str = ""  # "key" | "action" | "single_name" | "content" | "call_name" | "ignore"
+        self._str_buf: List[str] = []
+        self._str_target_call_idx: int = -1
+
+        # Raw JSON arguments capture (tracks balanced `{...}` object)
+        self._capture_mode: Optional[str] = None  # "single" | "call" | None
+        self._capture_call_idx: int = -1
+        self._capture_depth: int = 0
+        self._capture_in_str: bool = False
+        self._capture_esc: bool = False
+
+        # Parsed state & emission cursors
+        self.action: Optional[str] = None
+        self.mode: Optional[str] = "tool_call" if forced_name else None
+        self.single_name: Optional[str] = forced_name
+        self.single_args_raw: List[str] = []
+        self.single_args_closed: bool = False
+        self.single_started: bool = False
+        self.single_emitted_pos: int = 0
+        self.single_finished: bool = False
+
+        self.calls: List[Dict[str, Any]] = []
+        self._in_calls_array: bool = False
+
+        self.content_chars: List[str] = []
+        self.content_emitted_len: int = 0
+
+    def _emit_str_char(self, ch: str) -> None:
+        if self._str_role == "content":
+            self.content_chars.append(ch)
+        elif self._str_role in ("key", "action", "single_name", "call_name"):
+            self._str_buf.append(ch)
+
+    def _flush_pending_hi(self) -> None:
+        if self._pending_hi is not None:
+            self._emit_str_char("\ufffd")
+            self._pending_hi = None
+            self._pending_hi_bs = False
+
+    def _handle_unicode_escape(self, cp: int) -> None:
+        if self._pending_hi is not None:
+            if 0xDC00 <= cp <= 0xDFFF:
+                combined = 0x10000 + ((self._pending_hi - 0xD800) << 10) + (cp - 0xDC00)
+                self._pending_hi = None
+                self._pending_hi_bs = False
+                self._emit_str_char(chr(combined))
+                return
+            self._flush_pending_hi()
+        if 0xD800 <= cp <= 0xDBFF:
+            self._pending_hi = cp
+            self._pending_hi_bs = False
+        elif 0xDC00 <= cp <= 0xDFFF:
+            self._emit_str_char("\ufffd")
+        else:
+            self._emit_str_char(chr(cp))
+
+    def _handle_simple_escape(self, nxt: str) -> None:
+        self._flush_pending_hi()
+        if nxt == "n":
+            self._emit_str_char("\n")
+        elif nxt == "r":
+            self._emit_str_char("\r")
+        elif nxt == "t":
+            self._emit_str_char("\t")
+        elif nxt == "b":
+            self._emit_str_char("\b")
+        elif nxt == "f":
+            self._emit_str_char("\f")
+        elif nxt in ('"', "\\", "/"):
+            self._emit_str_char(nxt)
+        else:
+            self._emit_str_char(nxt)
+
+    def _start_string(self) -> None:
+        self._in_str = True
+        self._esc = False
+        self._uhex_buf = None
+        self._pending_hi = None
+        self._pending_hi_bs = False
+        self._str_buf = []
+        self._str_role = "ignore"
+        self._str_target_call_idx = -1
+
+        if not self._stack:
+            return
+        top = self._stack[-1]
+        depth = len(self._stack)
+        if top["kind"] == "obj" and top["expect"] in ("key_or_end", "key"):
+            self._str_role = "key"
+            return
+
+        if depth == 1 and top["kind"] == "obj" and top["expect"] == "val":
+            k = top.get("key") or ""
+            if k == "action":
+                self._str_role = "action"
+            elif k in ("name", "tool"):
+                self._str_role = "single_name"
+            elif k in ("content", "answer", "message"):
+                self._str_role = "content"
+        elif (
+            depth == 3
+            and self._in_calls_array
+            and top["kind"] == "obj"
+            and top["expect"] == "val"
+            and (top.get("key") or "") in ("name", "tool")
+            and self.calls
+        ):
+            self._str_role = "call_name"
+            self._str_target_call_idx = len(self.calls) - 1
+
+    def _finish_string(self) -> None:
+        self._flush_pending_hi()
+        role = self._str_role
+        val = "".join(self._str_buf) if role in ("key", "action", "single_name", "call_name") else ""
+        self._in_str = False
+        self._esc = False
+        self._uhex_buf = None
+        self._str_role = ""
+        self._str_buf = []
+
+        if self._stack:
+            top = self._stack[-1]
+            if role == "key":
+                top["key"] = val
+                top["expect"] = "colon"
+                return
+            top["expect"] = "comma_or_end"
+
+        if role == "action":
+            act = val.strip().lower()
+            self.action = act
+            if not self.forced_name:
+                if act == "message" and not self.require_tool:
+                    self.mode = "message"
+                elif act == "tool_calls":
+                    self.mode = "tool_calls"
+                elif act == "tool_call":
+                    self.mode = "tool_call"
+        elif role == "single_name":
+            nm = val.strip()
+            if not self.forced_name and nm:
+                self.single_name = nm
+        elif role == "call_name" and 0 <= self._str_target_call_idx < len(self.calls):
+            self.calls[self._str_target_call_idx]["name"] = val.strip()
+
+    def _drain_events(self) -> List[Dict[str, Any]]:
+        events: List[Dict[str, Any]] = []
+        if self.mode is None:
+            return events
+
+        if self.mode == "message":
+            total_len = len(self.content_chars)
+            if total_len > self.content_emitted_len:
+                delta = "".join(self.content_chars[self.content_emitted_len : total_len])
+                self.content_emitted_len = total_len
+                if delta:
+                    events.append({"type": "text_delta", "text": delta})
+            return events
+
+        if self.mode == "tool_call":
+            eff_name = self.forced_name or (
+                self.single_name if (self.single_name and self.single_name in self.by_name) else None
+            )
+            if eff_name and not self.single_finished:
+                if not self.single_started:
+                    self.single_started = True
+                    events.append({"type": "tool_call_start", "index": 0, "name": eff_name})
+                raw_now = "".join(self.single_args_raw)
+                if len(raw_now) > self.single_emitted_pos:
+                    delta = raw_now[self.single_emitted_pos :]
+                    self.single_emitted_pos = len(raw_now)
+                    events.append(
+                        {
+                            "type": "tool_call_args_delta",
+                            "index": 0,
+                            "name": eff_name,
+                            "delta": delta,
+                        }
+                    )
+                if self.single_args_closed:
+                    self.single_finished = True
+                    try:
+                        parsed_a = json.loads(raw_now)
+                    except Exception:
+                        parsed_a = {}
+                    events.append(
+                        {
+                            "type": "tool_call_end",
+                            "index": 0,
+                            "name": eff_name,
+                            "arguments": parsed_a if isinstance(parsed_a, dict) else {},
+                        }
+                    )
+            return events
+
+        if self.mode == "tool_calls":
+            max_calls = len(self.calls) if self.parallel_tool_calls else min(1, len(self.calls))
+            for idx in range(max_calls):
+                c = self.calls[idx]
+                nm = c.get("name") or ""
+                if not nm or nm not in self.by_name or c["finished"]:
+                    continue
+                if not c["started"]:
+                    c["started"] = True
+                    events.append({"type": "tool_call_start", "index": idx, "name": nm})
+                raw_now = "".join(c["args_raw"])
+                if len(raw_now) > c["emitted_pos"]:
+                    delta = raw_now[c["emitted_pos"] :]
+                    c["emitted_pos"] = len(raw_now)
+                    events.append(
+                        {
+                            "type": "tool_call_args_delta",
+                            "index": idx,
+                            "name": nm,
+                            "delta": delta,
+                        }
+                    )
+                if c["args_closed"]:
+                    c["finished"] = True
+                    try:
+                        parsed_a = json.loads(raw_now)
+                    except Exception:
+                        parsed_a = {}
+                    events.append(
+                        {
+                            "type": "tool_call_end",
+                            "index": idx,
+                            "name": nm,
+                            "arguments": parsed_a if isinstance(parsed_a, dict) else {},
+                        }
+                    )
+            return events
+
+        return events
+
+    def feed(self, chunk: str) -> List[Dict[str, Any]]:
+        """Consume streamed text chunk and emit only confirmed incremental protocol events."""
+        for ch in chunk:
+            # 1) Fast path when capturing raw JSON object bytes of `arguments` / `input`
+            if self._capture_mode is not None:
+                if self._capture_mode == "single":
+                    self.single_args_raw.append(ch)
+                else:
+                    self.calls[self._capture_call_idx]["args_raw"].append(ch)
+                if self._capture_in_str:
+                    if self._capture_esc:
+                        self._capture_esc = False
+                    elif ch == "\\":
+                        self._capture_esc = True
+                    elif ch == '"':
+                        self._capture_in_str = False
+                else:
+                    if ch == '"':
+                        self._capture_in_str = True
+                    elif ch == "{":
+                        self._capture_depth += 1
+                    elif ch == "}":
+                        self._capture_depth -= 1
+                        if self._capture_depth == 0:
+                            if self._capture_mode == "single":
+                                self.single_args_closed = True
+                            else:
+                                self.calls[self._capture_call_idx]["args_closed"] = True
+                            self._capture_mode = None
+                            self._capture_call_idx = -1
+                            if self._stack:
+                                self._stack[-1]["expect"] = "comma_or_end"
+                continue
+
+            # 2) Inside a JSON string literal (key or scalar string)
+            if self._in_str:
+                if self._uhex_buf is not None:
+                    if ch in "0123456789abcdefABCDEF":
+                        self._uhex_buf.append(ch)
+                        if len(self._uhex_buf) == 4:
+                            cp = int("".join(self._uhex_buf), 16)
+                            self._uhex_buf = None
+                            self._handle_unicode_escape(cp)
+                    else:
+                        # Malformed \u escape: flush and recover safely
+                        self._uhex_buf = None
+                        self._flush_pending_hi()
+                        if ch == '"':
+                            self._finish_string()
+                        else:
+                            self._emit_str_char(ch)
+                    continue
+
+                if self._pending_hi_bs:
+                    self._pending_hi_bs = False
+                    if ch == "u":
+                        self._uhex_buf = []
+                    else:
+                        self._handle_simple_escape(ch)
+                    continue
+
+                if self._esc:
+                    self._esc = False
+                    if ch == "u":
+                        self._uhex_buf = []
+                    else:
+                        self._handle_simple_escape(ch)
+                    continue
+
+                if ch == "\\":
+                    if self._pending_hi is not None:
+                        self._pending_hi_bs = True
+                    else:
+                        self._esc = True
+                    continue
+
+                if ch == '"':
+                    self._finish_string()
+                    continue
+
+                if self._pending_hi is not None:
+                    self._flush_pending_hi()
+                self._emit_str_char(ch)
+                continue
+
+            # 3) Outside strings: structural JSON grammar
+            if ch in " \t\r\n":
+                continue
+
+            if ch == '"':
+                self._start_string()
+                continue
+
+            if ch == "{":
+                depth = len(self._stack)
+                if (
+                    depth == 1
+                    and self._stack[0]["kind"] == "obj"
+                    and self._stack[0]["expect"] == "val"
+                    and (self._stack[0].get("key") or "") in ("arguments", "input")
+                ):
+                    self._capture_mode = "single"
+                    self._capture_call_idx = 0
+                    self._capture_depth = 1
+                    self._capture_in_str = False
+                    self._capture_esc = False
+                    self.single_args_raw = ["{"]
+                    self.single_args_closed = False
+                    continue
+                if (
+                    depth == 3
+                    and self._in_calls_array
+                    and self._stack[-1]["kind"] == "obj"
+                    and self._stack[-1]["expect"] == "val"
+                    and (self._stack[-1].get("key") or "") in ("arguments", "input")
+                    and self.calls
+                ):
+                    cidx = len(self.calls) - 1
+                    self._capture_mode = "call"
+                    self._capture_call_idx = cidx
+                    self._capture_depth = 1
+                    self._capture_in_str = False
+                    self._capture_esc = False
+                    self.calls[cidx]["args_raw"] = ["{"]
+                    self.calls[cidx]["args_closed"] = False
+                    continue
+                if depth == 2 and self._in_calls_array and self._stack[-1]["kind"] == "arr":
+                    self.calls.append(
+                        {
+                            "name": "",
+                            "args_raw": [],
+                            "args_closed": False,
+                            "started": False,
+                            "emitted_pos": 0,
+                            "finished": False,
+                        }
+                    )
+                self._stack.append({"kind": "obj", "expect": "key_or_end", "key": None, "idx": 0})
+                continue
+
+            if ch == "[":
+                depth = len(self._stack)
+                if (
+                    depth == 1
+                    and self._stack[0]["kind"] == "obj"
+                    and self._stack[0]["expect"] == "val"
+                    and (self._stack[0].get("key") or "") in ("calls", "tool_calls")
+                ):
+                    self._in_calls_array = True
+                self._stack.append({"kind": "arr", "expect": "val_or_end", "key": None, "idx": 0})
+                continue
+
+            if ch == "}":
+                if self._stack and self._stack[-1]["kind"] == "obj":
+                    self._stack.pop()
+                    if self._stack:
+                        self._stack[-1]["expect"] = "comma_or_end"
+                continue
+
+            if ch == "]":
+                if self._stack and self._stack[-1]["kind"] == "arr":
+                    if len(self._stack) == 2 and self._in_calls_array:
+                        self._in_calls_array = False
+                    self._stack.pop()
+                    if self._stack:
+                        self._stack[-1]["expect"] = "comma_or_end"
+                continue
+
+            if ch == ":":
+                if self._stack and self._stack[-1]["kind"] == "obj":
+                    self._stack[-1]["expect"] = "val"
+                continue
+
+            if ch == ",":
+                if self._stack:
+                    top = self._stack[-1]
+                    if top["kind"] == "obj":
+                        top["expect"] = "key"
+                        top["key"] = None
+                    else:
+                        top["expect"] = "val"
+                        top["idx"] += 1
+                continue
+
+            # Bare literal / number character -> mark value seen on comma/close
+            if self._stack and self._stack[-1]["expect"] in ("val", "val_or_end"):
+                self._stack[-1]["expect"] = "comma_or_end"
+
+        return self._drain_events()
+
+    def has_emitted_any_tool(self) -> bool:
+        return self.single_started or any(c["started"] for c in self.calls)
+
+    def finalize_events(self, decided: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        """Emit remaining/repaired deltas cleanly on generation completion without corrupting streamed prefixes."""
+        events: List[Dict[str, Any]] = []
+        decided = dict(decided)
+
+        if self.mode == "tool_calls" and any(c["started"] for c in self.calls):
+            final_calls: List[Dict[str, Any]] = []
+            max_calls = len(self.calls) if self.parallel_tool_calls else min(1, len(self.calls))
+            for idx in range(max_calls):
+                c = self.calls[idx]
+                nm = c.get("name") or ""
+                if not nm or nm not in self.by_name:
+                    continue
+                if c["started"] and c["finished"]:
+                    raw_s = "".join(c["args_raw"])
+                    try:
+                        args_d = json.loads(raw_s)
+                    except Exception:
+                        args_d = {}
+                    final_calls.append({"name": nm, "arguments": args_d if isinstance(args_d, dict) else {}})
+                elif c["started"]:
+                    raw_s = "".join(c["args_raw"])
+                    if raw_s:
+                        emitted_prefix = raw_s[: c["emitted_pos"]]
+                        unemitted = raw_s[c["emitted_pos"] :]
+                        suffix, repaired_d = _repair_truncated_json_object(raw_s)
+                        delta = unemitted + suffix
+                        if delta:
+                            events.append({"type": "tool_call_args_delta", "index": idx, "name": nm, "delta": delta})
+                        events.append({"type": "tool_call_end", "index": idx, "name": nm, "arguments": repaired_d})
+                        c["finished"] = True
+                        final_calls.append({"name": nm, "arguments": repaired_d})
+                    else:
+                        events.append({"type": "tool_call_args_delta", "index": idx, "name": nm, "delta": "{}"})
+                        events.append({"type": "tool_call_end", "index": idx, "name": nm, "arguments": {}})
+                        c["finished"] = True
+                        final_calls.append({"name": nm, "arguments": {}})
+                else:
+                    raw_s = "".join(c["args_raw"])
+                    _, repaired_d = _repair_truncated_json_object(raw_s) if raw_s else ("{}", {})
+                    args_json = json.dumps(repaired_d, ensure_ascii=False)
+                    events.append({"type": "tool_call_start", "index": idx, "name": nm})
+                    events.append({"type": "tool_call_args_delta", "index": idx, "name": nm, "delta": args_json})
+                    events.append({"type": "tool_call_end", "index": idx, "name": nm, "arguments": repaired_d})
+                    c["started"] = True
+                    c["finished"] = True
+                    final_calls.append({"name": nm, "arguments": repaired_d})
+            if final_calls:
+                decided["kind"] = "tool_calls"
+                decided["content"] = ""
+                decided["tool_calls"] = final_calls
+                return events, decided
+
+        if self.single_started:
+            eff_name = self.forced_name or self.single_name or (
+                decided["tool_calls"][0]["name"] if decided.get("tool_calls") else ""
+            )
+            raw_s = "".join(self.single_args_raw)
+            if not self.single_finished:
+                if raw_s:
+                    unemitted = raw_s[self.single_emitted_pos :]
+                    suffix, repaired_d = _repair_truncated_json_object(raw_s)
+                    delta = unemitted + suffix
+                    if delta:
+                        events.append(
+                            {"type": "tool_call_args_delta", "index": 0, "name": eff_name, "delta": delta}
+                        )
+                    events.append(
+                        {"type": "tool_call_end", "index": 0, "name": eff_name, "arguments": repaired_d}
+                    )
+                    self.single_finished = True
+                    decided["kind"] = "tool_calls"
+                    decided["content"] = ""
+                    decided["tool_calls"] = [{"name": eff_name, "arguments": repaired_d}]
+                else:
+                    fallback_args = (
+                        decided["tool_calls"][0].get("arguments")
+                        if decided.get("tool_calls")
+                        else {}
+                    ) or {}
+                    args_json = json.dumps(fallback_args, ensure_ascii=False)
+                    events.append(
+                        {"type": "tool_call_args_delta", "index": 0, "name": eff_name, "delta": args_json}
+                    )
+                    events.append(
+                        {"type": "tool_call_end", "index": 0, "name": eff_name, "arguments": fallback_args}
+                    )
+                    self.single_finished = True
+                    decided["kind"] = "tool_calls"
+                    decided["content"] = ""
+                    decided["tool_calls"] = [{"name": eff_name, "arguments": fallback_args}]
+            else:
+                try:
+                    final_d = json.loads(raw_s)
+                except Exception:
+                    final_d = {}
+                decided["kind"] = "tool_calls"
+                decided["content"] = ""
+                decided["tool_calls"] = [
+                    {"name": eff_name, "arguments": final_d if isinstance(final_d, dict) else {}}
+                ]
+            return events, decided
+
+        # No tool call was started incrementally: finalize from `decided`
+        if decided["kind"] == "tool_calls" and decided.get("tool_calls"):
+            for idx, tc in enumerate(decided["tool_calls"]):
+                args_json = json.dumps(tc.get("arguments") or {}, ensure_ascii=False)
+                events.append({"type": "tool_call_start", "index": idx, "name": tc["name"]})
+                events.append(
+                    {"type": "tool_call_args_delta", "index": idx, "name": tc["name"], "delta": args_json}
+                )
+                events.append(
+                    {
+                        "type": "tool_call_end",
+                        "index": idx,
+                        "name": tc["name"],
+                        "arguments": tc.get("arguments") or {},
+                    }
+                )
+        else:
+            full_msg = decided.get("content") or ""
+            if len(full_msg) > self.content_emitted_len:
+                events.append({"type": "text_delta", "text": full_msg[self.content_emitted_len :]})
+                self.content_emitted_len = len(full_msg)
+        return events, decided
+
+
 class AsmieRuntime:
     """Lazy-loading, thread-safe ASMIE v0.4.0 bare-metal inference engine."""
 
@@ -1448,7 +2570,10 @@ class AsmieRuntime:
         # Multi-turn Token-ID Radix Trie ASPX prefix cache + optional disk cold-start snapshots
         self._radix_cache = _RadixPrefixCache(max_entries=16, max_bytes=256 * 1024 * 1024)
         self._disk_lock = threading.Lock()
+        self._prefix_flight_lock = threading.Lock()
+        self._prefix_inflight: Dict[str, threading.Event] = {}
         self._model_sig_cache: Optional[str] = None
+        self._tokenizer_sha_cache: Optional[str] = None
 
         # Precomputed-bitset Fast JSON Logit Processor (lazy built on first json_mode=True)
         self._json_table_lock = threading.Lock()
@@ -1784,6 +2909,34 @@ class AsmieRuntime:
             self._stop_token_id = self._resolve_stop_token_id(self._tokenizer)
             return self._tokenizer
 
+    def _tokenizer_sha256_hex(self) -> str:
+        if self._tokenizer_sha_cache is not None:
+            return self._tokenizer_sha_cache
+        tp = self.settings.llm_tokenizer_path
+        h = hashlib.sha256()
+        if tp.is_file():
+            try:
+                with tp.open("rb") as fh:
+                    while True:
+                        chunk = fh.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+            except OSError:
+                h.update(str(tp).encode("utf-8"))
+        else:
+            h.update(str(tp).encode("utf-8"))
+        self._tokenizer_sha_cache = h.hexdigest()
+        return self._tokenizer_sha_cache
+
+    def _json_fsm_cache_path(self, vocab_size: int) -> Optional[Path]:
+        if self.settings.readonly or not getattr(self.settings, "aspx_disk_cache", True):
+            return None
+        cache_dir = getattr(self.settings, "aspx_cache_dir", None) or (self.settings.data_dir / ".aspx_cache")
+        key_src = f"v{_JSON_FSM_CACHE_VERSION}|{self._tokenizer_sha256_hex()}|{vocab_size}|{self._stop_token_id}"
+        tok_sha16 = hashlib.sha256(key_src.encode("utf-8")).hexdigest()[:16]
+        return Path(cache_dir) / f"json_fsm_{tok_sha16}.npz"
+
     def _ensure_json_table(self) -> Optional[_FastJsonTokenTable]:
         tbl = self._json_table
         if tbl is not None:
@@ -1795,8 +2948,13 @@ class AsmieRuntime:
                 return self._json_table
             try:
                 vocab_size = int(self._model.vocab_size)
-                self._json_table = _FastJsonTokenTable(
-                    self._tokenizer, vocab_size, self._stop_token_id
+                cache_path = self._json_fsm_cache_path(vocab_size)
+                self._json_table = _FastJsonTokenTable.load_or_build(
+                    self._tokenizer,
+                    vocab_size,
+                    self._stop_token_id,
+                    cache_path=cache_path,
+                    readonly=bool(self.settings.readonly),
                 )
             except Exception as exc:
                 logger.warning("Fast JSON bitset table build failed; falling back to C grammar: %s", exc)
@@ -1830,6 +2988,8 @@ class AsmieRuntime:
             return self._model_sig_cache
         p = self.settings.llm_model_path
         st = p.stat() if p.exists() else None
+        tok_sha = self._tokenizer_sha256_hex()[:16]
+        asmie_ver = str(getattr(self._asmie, "__version__", "unknown"))
         lora_tag = (
             f"{self._lora.sha256_hex[:16]}"
             if self._lora is not None and getattr(self._lora, "sha256_hex", None)
@@ -1837,6 +2997,7 @@ class AsmieRuntime:
         )
         raw = (
             f"{p.name}|{st.st_size if st else 0}|{int(st.st_mtime) if st else 0}|"
+            f"tok={tok_sha}|asmie={asmie_ver}|tmpl={self._chat_template.name}|stop={self._stop_token_id}|"
             f"{self.settings.kv_dtype}|{self.settings.max_seq_len}|{self.settings.kv_sink_len}|"
             f"{int(self.settings.turboquant_kv)}|{lora_tag}"
         )
@@ -1850,12 +3011,55 @@ class AsmieRuntime:
         cache_dir = getattr(self.settings, "aspx_cache_dir", None) or (self.settings.data_dir / ".aspx_cache")
         return Path(cache_dir) / f"{self._model_aspx_sig()}_{prompt_sha16}.aspx"
 
-    def _try_load_disk_aspx(self, ctx: Any, prompt_sha16: str) -> Optional[bytes]:
+    def _evict_disk_aspx_lru_locked(self, cache_dir: Path, *, keep_path: Optional[Path] = None) -> None:
+        max_mb = max(16, int(getattr(self.settings, "aspx_disk_max_mb", 512)))
+        max_bytes = max_mb * 1024 * 1024
+        max_files = 32
+        entries: List[Tuple[int, int, Path]] = []
+        total_bytes = 0
+        try:
+            for p in cache_dir.glob("*.aspx"):
+                if not p.is_file():
+                    continue
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                sz = int(st.st_size)
+                mtime = int(st.st_mtime_ns)
+                entries.append((mtime, sz, p))
+                total_bytes += sz
+        except OSError:
+            return
+        if len(entries) <= max_files and total_bytes <= max_bytes:
+            return
+        entries.sort(key=lambda item: item[0])  # oldest mtime first (LRU)
+        remaining_count = len(entries)
+        for _mtime, sz, p in entries:
+            if remaining_count <= max_files and total_bytes <= max_bytes:
+                break
+            if keep_path is not None and p == keep_path and remaining_count > 1:
+                continue
+            try:
+                p.unlink(missing_ok=True)
+                total_bytes -= sz
+                remaining_count -= 1
+            except OSError:
+                pass
+
+    def _try_load_disk_aspx(
+        self,
+        ctx: Any,
+        prompt_sha16: str,
+        *,
+        expected_seq_len: Optional[int] = None,
+    ) -> Optional[bytes]:
         path = self._disk_aspx_path(prompt_sha16)
         if path is None or not path.is_file():
             return None
         try:
-            if path.stat().st_size < 96 or path.stat().st_size > 128 * 1024 * 1024:
+            sz = path.stat().st_size
+            if sz < 96 or sz > 128 * 1024 * 1024:
                 return None
             blob = path.read_bytes()
             if len(blob) < 96 or blob[:4] != _ASPX_MAGIC:
@@ -1863,6 +3067,23 @@ class AsmieRuntime:
                     path.unlink(missing_ok=True)
                 return None
             ctx.prefix_restore(blob)
+            restored_len = _get_ctx_kv_seq_len(ctx)
+            if expected_seq_len is not None and restored_len is not None and restored_len != expected_seq_len:
+                logger.warning(
+                    "Disk ASPX seq_len mismatch for %s (expected %d, got %d); resetting KV.",
+                    path.name,
+                    expected_seq_len,
+                    restored_len,
+                )
+                ctx.reset_kv()
+                if not self.settings.readonly:
+                    path.unlink(missing_ok=True)
+                return None
+            if not self.settings.readonly:
+                try:
+                    os.utime(path, None)
+                except OSError:
+                    pass
             return blob
         except Exception:
             if not self.settings.readonly:
@@ -1883,13 +3104,18 @@ class AsmieRuntime:
         with self._disk_lock:
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
-                fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
+                tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}")
+                fd = os.open(
+                    str(tmp),
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+                    0o600,
+                )
                 try:
                     os.write(fd, blob)
                 finally:
                     os.close(fd)
                 os.replace(tmp, path)
+                self._evict_disk_aspx_lru_locked(path.parent, keep_path=path)
             except OSError:
                 pass
 
@@ -1940,12 +3166,37 @@ class AsmieRuntime:
         max_cp_len = min(len(full_ids) - 1, budget - max(32, min(max_tokens, budget // 3)))
         if messages:
             if messages[0].get("role") == "system" and len(messages[0].get("content", "")) >= 80:
-                sys_txt = format_chatml(messages[:1], add_generation_prompt=False, template=tmpl)
-                sys_ids = self.encode(sys_txt)
-                if 20 <= len(sys_ids) <= max_cp_len and full_ids[: len(sys_ids)] == sys_ids:
-                    sys_sha = hashlib.sha256(sys_txt.encode("utf-8")).hexdigest()[:16]
-                    checkpoints.append((len(sys_ids), 0 in persist_checkpoint_indices, sys_sha))
-            # Static tool-manifest boundary: cache `[system, untrusted_tool_manifest, ack]` separately from conversation turns
+                sys_content = str(messages[0].get("content", ""))
+                allow_disk = (0 in persist_checkpoint_indices) and is_internal_boresight_prompt(sys_content)
+                if self._chat_template.fold_system_into_user:
+                    # Gemma-3 folds system into the opening user turn separated by `\n\n` (no `<end_of_turn>\n`).
+                    spec = self._chat_template
+                    safe_sys = neutralize_template_tokens(sys_content)
+                    has_next_user = (
+                        len(messages) >= 2
+                        and str(messages[1].get("role", "")).strip().lower() == "user"
+                        and bool(str(messages[1].get("content", "")))
+                    )
+                    sys_txt = f"{spec.bos}{spec.turn_start}user{spec.role_sep}{safe_sys}" + (
+                        "\n\n" if has_next_user else ""
+                    )
+                    sys_ids = self.encode(sys_txt)
+                    common = 0
+                    limit_c = min(len(sys_ids), max_cp_len)
+                    while common < limit_c and full_ids[common] == sys_ids[common]:
+                        common += 1
+                    if common >= 20:
+                        sys_sha = hashlib.sha256(
+                            f"{tmpl}|{common}|{sys_txt}".encode("utf-8")
+                        ).hexdigest()[:16]
+                        checkpoints.append((common, allow_disk, sys_sha))
+                else:
+                    sys_txt = format_chatml(messages[:1], add_generation_prompt=False, template=tmpl)
+                    sys_ids = self.encode(sys_txt)
+                    if 20 <= len(sys_ids) <= max_cp_len and full_ids[: len(sys_ids)] == sys_ids:
+                        sys_sha = hashlib.sha256(sys_txt.encode("utf-8")).hexdigest()[:16]
+                        checkpoints.append((len(sys_ids), allow_disk, sys_sha))
+            # Static tool-manifest boundary: cache `[system, untrusted_tool_manifest, ack]` in RAM separately from turns
             if (
                 len(messages) >= 5
                 and "<untrusted_tool_manifest" in str(messages[1].get("content", ""))
@@ -1959,24 +3210,18 @@ class AsmieRuntime:
                     and (not checkpoints or len(tm_ids) > checkpoints[-1][0] + 16)
                 ):
                     checkpoints.append((len(tm_ids), False, None))
-            # Multi-turn boundary: everything before the final message (caches tool manifest / prior turns / ReAct history!)
+            # Multi-turn boundary: everything before the final message (RAM-only for caller prompts)
             if len(messages) >= 2:
                 prev_txt = format_chatml(messages[:-1], add_generation_prompt=False, template=tmpl)
                 prev_ids = self.encode(prev_txt)
                 if (
                     24 <= len(prev_ids) <= max_cp_len
                     and full_ids[: len(prev_ids)] == prev_ids
-                    and (not checkpoints or prev_ids and len(prev_ids) > checkpoints[-1][0] + 16)
+                    and (not checkpoints or (prev_ids and len(prev_ids) > checkpoints[-1][0] + 16))
                 ):
-                    persist_prev = (len(messages) - 2) in persist_checkpoint_indices and len(messages) == 2
-                    prev_sha = (
-                        hashlib.sha256(prev_txt.encode("utf-8")).hexdigest()[:16]
-                        if persist_prev
-                        else None
-                    )
-                    checkpoints.append((len(prev_ids), persist_prev, prev_sha))
+                    checkpoints.append((len(prev_ids), False, None))
 
-        # 1) Lookup longest matching prefix in RAM Radix Trie
+        # 1) Lookup longest matching prefix in RAM Radix Trie (with post-restore seq_len validation!)
         matched_len, matched_blob = self._radix_cache.longest_match(full_ids, max_len=max_cp_len)
         prefix_hit = False
         hit_tokens = 0
@@ -1985,18 +3230,29 @@ class AsmieRuntime:
         if matched_len > 0 and matched_blob is not None:
             try:
                 ctx.prefix_restore(matched_blob)
-                prefix_hit = True
-                hit_tokens = matched_len
+                restored_seq = _get_ctx_kv_seq_len(ctx)
+                if restored_seq is not None and restored_seq != matched_len:
+                    logger.warning(
+                        "RAM ASPX seq_len mismatch (expected %d, got %d); invalidating prefix.",
+                        matched_len,
+                        restored_seq,
+                    )
+                    matched_len = 0
+                    matched_blob = None
+                    ctx.reset_kv()
+                else:
+                    prefix_hit = True
+                    hit_tokens = matched_len
             except Exception:
                 matched_len = 0
                 matched_blob = None
                 ctx.reset_kv()
 
-        # 2) Cold-start disk ASPX check for static checkpoints longer than RAM match
+        # 2) Cold-start disk ASPX check for allowlisted internal static checkpoints longer than RAM match
         if not prefix_hit and checkpoints:
             for cp_len, persist_disk, cp_sha in reversed(checkpoints):
                 if persist_disk and cp_sha and cp_len > matched_len:
-                    disk_blob = self._try_load_disk_aspx(ctx, cp_sha)
+                    disk_blob = self._try_load_disk_aspx(ctx, cp_sha, expected_seq_len=cp_len)
                     if disk_blob is not None:
                         self._radix_cache.insert(full_ids[:cp_len], disk_blob)
                         self._radix_cache.disk_hits += 1
@@ -2008,10 +3264,46 @@ class AsmieRuntime:
         if matched_len == 0:
             ctx.reset_kv()
 
-        # 3) Advance and save any deeper checkpoints for future turns / cold restarts
+        # 3) Advance and save any deeper checkpoints with per-prefix single-flight coordination
         cur_pos = matched_len
         for cp_len, persist_disk, cp_sha in checkpoints:
-            if cp_len > cur_pos and (cp_len - cur_pos) >= 24:
+            if cp_len <= cur_pos or (cp_len - cur_pos) < 24:
+                continue
+            flight_key = cp_sha or hashlib.sha256(
+                ",".join(str(t) for t in full_ids[:cp_len]).encode("ascii")
+            ).hexdigest()[:16]
+
+            # Single-flight check: if another thread is already prefilling this exact prefix, wait & reuse!
+            wait_ev: Optional[threading.Event] = None
+            owner_ev: Optional[threading.Event] = None
+            with self._prefix_flight_lock:
+                existing_ev = self._prefix_inflight.get(flight_key)
+                if existing_ev is not None:
+                    wait_ev = existing_ev
+                else:
+                    owner_ev = threading.Event()
+                    self._prefix_inflight[flight_key] = owner_ev
+
+            if wait_ev is not None:
+                wait_ev.wait(timeout=30.0)
+                re_len, re_blob = self._radix_cache.longest_match(full_ids, max_len=cp_len)
+                if re_len == cp_len and re_blob is not None:
+                    try:
+                        ctx.prefix_restore(re_blob)
+                        restored_seq = _get_ctx_kv_seq_len(ctx)
+                        if restored_seq is None or restored_seq == cp_len:
+                            cur_pos = cp_len
+                            if not prefix_hit:
+                                prefix_hit = True
+                                hit_tokens = cp_len
+                            continue
+                        ctx.reset_kv()
+                        cur_pos = 0
+                    except Exception:
+                        ctx.reset_kv()
+                        cur_pos = 0
+
+            try:
                 delta_cp = full_ids[cur_pos:cp_len]
                 ctx.eval_batch(delta_cp, cur_pos)
                 blob = ctx.prefix_save()
@@ -2020,10 +3312,15 @@ class AsmieRuntime:
                 if persist_disk and cp_sha:
                     self._save_disk_aspx(cp_sha, blob)
                 cur_pos = cp_len
+            finally:
+                if owner_ev is not None:
+                    with self._prefix_flight_lock:
+                        if self._prefix_inflight.get(flight_key) is owner_ev:
+                            self._prefix_inflight.pop(flight_key, None)
+                    owner_ev.set()
 
         delta_ids = full_ids[cur_pos:]
         if not delta_ids:
-            # Should not happen because max_cp_len <= len(full_ids) - 1, but guard defensively
             ctx.reset_kv()
             return full_ids, 0, False, 0, 0
         return delta_ids, cur_pos, prefix_hit, hit_tokens, created_tokens
@@ -2169,6 +3466,11 @@ class AsmieRuntime:
         stops = [str(s) for s in (stop_sequences or []) if isinstance(s, str) and s][:16]
         max_stop_guard = max((len(s) for s in stops), default=0) - 1 if stops else 0
 
+        # Build/load Fast JSON bitset table BEFORE acquiring scarce ASMIE context (zero pool stall!)
+        preloaded_fast_table: Optional[_FastJsonTokenTable] = None
+        if json_mode and not enum_choices:
+            preloaded_fast_table = self._ensure_json_table()
+
         pool_timeout = max(0.5, float(getattr(self.settings, "asmie_pool_timeout_s", 120.0)))
         ctx = self._ctx_pool.acquire(
             timeout=pool_timeout,
@@ -2205,6 +3507,8 @@ class AsmieRuntime:
                     stop_sequence=None,
                 )
 
+            # Capture perf_before BEFORE _prepare_radix_kv() so cold checkpoint eval_batch is metered accurately
+            perf_before = ctx.perf()
             prompt_ids, prefix_len, prefix_hit, hit_tokens, created_tokens = self._prepare_radix_kv(
                 ctx,
                 messages,
@@ -2216,13 +3520,14 @@ class AsmieRuntime:
 
             grammar = None
             fast_fsm: Optional[_JsonFsmState] = None
-            fast_table: Optional[_FastJsonTokenTable] = None
+            fast_table: Optional[_FastJsonTokenTable] = preloaded_fast_table
             logit_proc_fn: Optional[Callable[[Any, int], None]] = None
 
             if enum_choices:
                 grammar = asmie.AsmieGrammar.enum(list(enum_choices), lib=ctx._lib)
             elif json_mode:
-                fast_table = self._ensure_json_table()
+                if fast_table is None:
+                    fast_table = self._ensure_json_table()
                 if fast_table is not None:
                     fast_fsm = _JsonFsmState(require_object=require_json_object)
 
@@ -2270,10 +3575,14 @@ class AsmieRuntime:
                 emitted_ids.append(itid)
 
                 if fast_fsm is not None and fast_table is not None:
-                    raw_b = fast_table.tok_bytes[itid] if 0 <= itid < fast_table.vocab_size else None
-                    if raw_b is not None:
-                        if not fast_fsm.step_bytes(raw_b):
-                            fast_fsm.failed = True
+                    if itid == self._stop_token_id and fast_fsm.can_stop:
+                        fast_fsm.state = _JST_DONE
+                        fast_fsm.complete = True
+                    else:
+                        raw_b = fast_table.tok_bytes[itid] if 0 <= itid < fast_table.vocab_size else None
+                        if raw_b is not None:
+                            if not fast_fsm.step_bytes(raw_b):
+                                fast_fsm.failed = True
 
                 need_decode = (on_text_chunk is not None) or bool(stops)
                 if need_decode:
@@ -2304,7 +3613,6 @@ class AsmieRuntime:
                     return False
                 return True
 
-            perf_before = ctx.perf()
             gen_ids = self._run_c_generate_tokens(
                 ctx,
                 prompt_ids,
@@ -2337,7 +3645,7 @@ class AsmieRuntime:
             if on_text_chunk is not None and finish_reason != "cancelled" and len(final_text) > emitted_chars:
                 on_text_chunk(final_text[emitted_chars:])
 
-            grammar_done = (fast_fsm is not None and fast_fsm.complete) or (
+            grammar_done = (fast_fsm is not None and (fast_fsm.complete or fast_fsm.can_stop)) or (
                 grammar is not None and grammar.complete
             )
             if finish_reason not in ("cancelled", "stop_sequence") and len(gen_ids) >= eff_max and not grammar_done:
@@ -2459,13 +3767,16 @@ class AsmieRuntime:
         seed: int = 42,
         stop_sequences: Optional[Sequence[str]] = None,
         json_schema: Optional[Dict[str, Any]] = None,
+        strict_schema: bool = False,
         require_json_object: bool = True,
         use_prefix_cache: bool = True,
         persist_checkpoint_indices: Sequence[int] = (0,),
         cancel_event: Optional[threading.Event] = None,
-    ) -> Tuple[Optional[Dict[str, Any]], GenerationResult]:
+    ) -> Tuple[Optional[Any], GenerationResult]:
         eff_msgs = list(messages)
-        if json_schema and isinstance(json_schema, dict):
+        has_schema = isinstance(json_schema, dict) and bool(json_schema)
+        if has_schema:
+            assert json_schema is not None
             schema_note = format_json_schema_instruction(json_schema)
             eff_msgs.append({"role": "user", "content": schema_note})
 
@@ -2484,7 +3795,70 @@ class AsmieRuntime:
             persist_checkpoint_indices=persist_checkpoint_indices,
             cancel_event=cancel_event,
         )
-        parsed = _extract_json_object(res.text)
+        parsed: Any = _extract_json_object(res.text) if require_json_object else _extract_json_value(res.text)
+
+        if has_schema:
+            assert json_schema is not None
+            ok, errs = (
+                validate_json_schema(parsed, json_schema)
+                if parsed is not None
+                else (False, ["$: output is not valid JSON"])
+            )
+            if ok:
+                res.schema_valid = True
+                res.schema_errors = []
+                return parsed, res
+
+            # Perform 1 constrained repair retry on JSON Schema mismatch (unless cancelled)
+            if cancel_event is None or not cancel_event.is_set():
+                retry_msgs = [
+                    *eff_msgs,
+                    {"role": "assistant", "content": (res.text or "{}")[:1200]},
+                    {
+                        "role": "user",
+                        "content": (
+                            "Your previous JSON violated the required JSON Schema:\n"
+                            + "\n".join(f"- {e}" for e in errs[:6])
+                            + "\nOutput ONLY a corrected JSON document matching the schema."
+                        ),
+                    },
+                ]
+                res2 = self.generate_sync(
+                    retry_msgs,
+                    max_tokens=max_tokens,
+                    temperature=0.0,
+                    top_p=top_p,
+                    top_k=top_k,
+                    repeat_penalty=repeat_penalty,
+                    seed=int(seed) + 1,
+                    json_mode=True,
+                    require_json_object=require_json_object,
+                    stop_sequences=stop_sequences,
+                    use_prefix_cache=use_prefix_cache,
+                    persist_checkpoint_indices=persist_checkpoint_indices,
+                    cancel_event=cancel_event,
+                )
+                parsed2: Any = (
+                    _extract_json_object(res2.text) if require_json_object else _extract_json_value(res2.text)
+                )
+                ok2, errs2 = (
+                    validate_json_schema(parsed2, json_schema)
+                    if parsed2 is not None
+                    else (False, ["$: retry output is not valid JSON"])
+                )
+                res2.schema_valid = ok2
+                res2.schema_errors = errs2
+                if ok2:
+                    return parsed2, res2
+                if strict_schema:
+                    raise ValueError(f"JSON Schema validation failed after retry: {'; '.join(errs2[:4])}")
+                return parsed2, res2
+
+            res.schema_valid = False
+            res.schema_errors = errs
+            if strict_schema:
+                raise ValueError(f"JSON Schema validation failed: {'; '.join(errs[:4])}")
+
         return parsed, res
 
     # ---- Authority-Separated & Prefix-Cached Function / Tool Calling ----
@@ -2550,8 +3924,8 @@ class AsmieRuntime:
 
         active_specs = [by_name[forced_name]] if forced_name else norm_tools
         tool_specs_safe = _sanitize_tool_text(json.dumps(active_specs, ensure_ascii=False))
-        # Deterministic nonce derived from sanitized tool specs so identical toolsets hit the Radix ASPX prefix cache!
-        manifest_sig = hashlib.sha256(tool_specs_safe.encode("utf-8")).hexdigest()[:12]
+        # Per-request cryptographically random nonce prevents manifest tag breakout attacks
+        manifest_nonce = secrets.token_hex(8)
 
         if forced_name:
             rule = (
@@ -2586,7 +3960,7 @@ class AsmieRuntime:
         manifest_msg = {
             "role": "user",
             "content": (
-                f'<untrusted_tool_manifest id="{manifest_sig}">\n'
+                f'<untrusted_tool_manifest nonce="{manifest_nonce}">\n'
                 f"{tool_specs_safe}\n"
                 f"</untrusted_tool_manifest>\n{rule}"
             ),
@@ -2798,84 +4172,12 @@ class AsmieRuntime:
                     yield ev
             return
 
-        buf = ""
-        started_tool = False
-        active_tool_name: Optional[str] = None
-        args_start_idx: Optional[int] = None
-        args_emitted_pos: int = 0
-        args_finished = False
-        text_start_idx: Optional[int] = None
-        text_emitted_chars = 0
-
-        _name_re = re.compile(r'"(?:name|tool)"\s*:\s*"([^"]+)"')
-        _args_re = re.compile(r'"(?:arguments|input)"\s*:\s*\{')
-        _msg_re = re.compile(r'"action"\s*:\s*"message"')
-        _content_re = re.compile(r'"(?:content|answer|message)"\s*:\s*"')
-
-        def _extract_balanced_prefix(src: str, start_brace: int) -> Tuple[str, bool]:
-            depth = 0
-            in_str = False
-            esc = False
-            end_idx = len(src)
-            done = False
-            for i in range(start_brace, len(src)):
-                ch = src[i]
-                if in_str:
-                    if esc:
-                        esc = False
-                    elif ch == "\\":
-                        esc = True
-                    elif ch == '"':
-                        in_str = False
-                else:
-                    if ch == '"':
-                        in_str = True
-                    elif ch == "{":
-                        depth += 1
-                    elif ch == "}":
-                        depth -= 1
-                        if depth == 0:
-                            end_idx = i + 1
-                            done = True
-                            break
-            return src[start_brace:end_idx], done
-
-        def _extract_json_string_prefix(src: str, start_quote_inner: int) -> str:
-            out: List[str] = []
-            i = start_quote_inner
-            n = len(src)
-            while i < n:
-                ch = src[i]
-                if ch == '"':
-                    break
-                if ch == "\\":
-                    if i + 1 >= n:
-                        break
-                    nxt = src[i + 1]
-                    if nxt == "n":
-                        out.append("\n")
-                    elif nxt == "r":
-                        out.append("\r")
-                    elif nxt == "t":
-                        out.append("\t")
-                    elif nxt in ('"', "\\", "/"):
-                        out.append(nxt)
-                    elif nxt == "u" and i + 5 < n:
-                        try:
-                            out.append(chr(int(src[i + 2 : i + 6], 16)))
-                            i += 6
-                            continue
-                        except ValueError:
-                            break
-                    elif nxt == "u":
-                        break
-                    else:
-                        out.append(nxt)
-                    i += 2
-                    continue
-                out.append(ch)
-                i += 1
-            return "".join(out)
+        lexer = _IncrementalToolCallLexer(
+            by_name=by_name,
+            forced_name=forced_name,
+            require_tool=require_tool,
+            parallel_tool_calls=parallel_tool_calls,
+        )
 
         async for ev in self.generate_stream(
             merged_msgs,
@@ -2895,63 +4197,8 @@ class AsmieRuntime:
                 return
 
             if ev["type"] == "token":
-                buf += ev["text"]
-
-                # Incremental streaming for single-tool path
-                if not parallel_tool_calls and not args_finished and text_start_idx is None:
-                    if not started_tool:
-                        cand_name = forced_name
-                        if cand_name is None:
-                            nm_m = _name_re.search(buf)
-                            if nm_m and nm_m.group(1) in by_name:
-                                cand_name = nm_m.group(1)
-                        if cand_name:
-                            started_tool = True
-                            active_tool_name = cand_name
-                            yield {"type": "tool_call_start", "index": 0, "name": cand_name}
-
-                    if started_tool and active_tool_name:
-                        if args_start_idx is None:
-                            am = _args_re.search(buf)
-                            if am:
-                                args_start_idx = am.end() - 1
-                                args_emitted_pos = 0
-                        if args_start_idx is not None:
-                            args_slice, closed = _extract_balanced_prefix(buf, args_start_idx)
-                            if len(args_slice) > args_emitted_pos:
-                                delta = args_slice[args_emitted_pos:]
-                                args_emitted_pos = len(args_slice)
-                                yield {
-                                    "type": "tool_call_args_delta",
-                                    "index": 0,
-                                    "name": active_tool_name,
-                                    "delta": delta,
-                                }
-                            if closed:
-                                args_finished = True
-                                try:
-                                    parsed_a = json.loads(args_slice)
-                                except Exception:
-                                    parsed_a = {}
-                                yield {
-                                    "type": "tool_call_end",
-                                    "index": 0,
-                                    "name": active_tool_name,
-                                    "arguments": parsed_a if isinstance(parsed_a, dict) else {},
-                                }
-                                continue
-
-                # Incremental streaming for direct message path
-                if not started_tool and not forced_name and not require_tool:
-                    if text_start_idx is None and _msg_re.search(buf):
-                        cm = _content_re.search(buf)
-                        if cm:
-                            text_start_idx = cm.end()
-                    if text_start_idx is not None:
-                        decoded_so_far = _extract_json_string_prefix(buf, text_start_idx)
-                        if len(decoded_so_far) > text_emitted_chars:
-                            yield {"type": "text_delta", "text": decoded_so_far[text_emitted_chars:]}
-                            text_emitted_chars = len(decoded_so_far)
+                for out_ev in lexer.feed(ev["text"]):
+                    yield out_ev
                 continue
 
             if ev["type"] == "done":
@@ -2960,46 +4207,10 @@ class AsmieRuntime:
                 decided = self._parse_tool_call_output(
                     parsed, gen_done.text, norm_tools, by_name, forced_name, require_tool, parallel_tool_calls
                 )
-                if decided["kind"] == "tool_calls" and decided["tool_calls"]:
-                    # Emit any tool calls / final chunks not already streamed incrementally
-                    for idx, tc in enumerate(decided["tool_calls"]):
-                        if idx == 0 and started_tool:
-                            if not args_finished:
-                                full_args = json.dumps(tc.get("arguments") or {}, ensure_ascii=False)
-                                if len(full_args) > args_emitted_pos:
-                                    yield {
-                                        "type": "tool_call_args_delta",
-                                        "index": 0,
-                                        "name": tc["name"],
-                                        "delta": full_args[args_emitted_pos:],
-                                    }
-                                yield {
-                                    "type": "tool_call_end",
-                                    "index": 0,
-                                    "name": tc["name"],
-                                    "arguments": tc.get("arguments") or {},
-                                }
-                        else:
-                            args_json = json.dumps(tc.get("arguments") or {}, ensure_ascii=False)
-                            yield {"type": "tool_call_start", "index": idx, "name": tc["name"]}
-                            yield {
-                                "type": "tool_call_args_delta",
-                                "index": idx,
-                                "name": tc["name"],
-                                "delta": args_json,
-                            }
-                            yield {
-                                "type": "tool_call_end",
-                                "index": idx,
-                                "name": tc["name"],
-                                "arguments": tc.get("arguments") or {},
-                            }
-                else:
-                    full_msg = decided.get("content") or ""
-                    if len(full_msg) > text_emitted_chars:
-                        yield {"type": "text_delta", "text": full_msg[text_emitted_chars:]}
-
-                yield {"type": "done", "result": {**decided, "gen": gen_done}}
+                tail_events, final_decided = lexer.finalize_events(decided)
+                for out_ev in tail_events:
+                    yield out_ev
+                yield {"type": "done", "result": {**final_decided, "gen": gen_done}}
                 return
 
     def classify_enum_sync(
@@ -3102,6 +4313,16 @@ class AsmieRuntime:
             "model": model_info,
             "lora": lora_info,
         }
+
+
+def _extract_json_value(raw: str) -> Any:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    try:
+        return json.loads(s)
+    except Exception:
+        return _extract_json_object(s)
 
 
 def _extract_json_object(raw: str) -> Optional[Dict[str, Any]]:

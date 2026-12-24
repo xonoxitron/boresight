@@ -54,12 +54,12 @@ export default function ShortcutsModal({ onClose }: { onClose: () => void }) {
             <p className={s.eyebrow}>OPTICAL INSTRUMENT CONTROLS</p>
             <h2>Keyboard Shortcuts</h2>
           </div>
-          <button type="button" className={s.close} onClick={onClose} aria-label="Close shortcuts">
+          <button type="button" className={s.close} onClick={onClose} aria-label="Esc: Close shortcuts">
             Esc
           </button>
         </header>
 
-        <div className={s.body}>
+        <div className={s.body} tabIndex={0}>
           {GROUPS.map((g) => (
             <section key={g.title} className={s.group}>
               <h3>{g.title}</h3>

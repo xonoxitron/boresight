@@ -71,6 +71,70 @@
   cursor: default;
 }
 
+.opBtnRow {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.opBtnGhost {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 5px;
+  background: var(--raise);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  font-size: 0.72rem;
+  font-variation-settings: "MONO" 0.55;
+  white-space: nowrap;
+}
+
+.opBtnGhost:hover:not(:disabled) {
+  border-color: var(--signal);
+  color: var(--signal);
+}
+
+.opBtnGhost:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.opBtnDanger {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 5px;
+  background: rgba(var(--kev-rgb), 0.14);
+  border: 1px solid var(--kev);
+  color: var(--kev);
+  font-size: 0.72rem;
+  font-weight: 600;
+  font-variation-settings: "MONO" 0.55;
+  white-space: nowrap;
+}
+
+.jsonFold {
+  display: inline-block;
+  margin-left: 6px;
+}
+
+.jsonFold summary {
+  cursor: pointer;
+  color: var(--dim);
+  font-size: 0.68rem;
+  display: inline;
+}
+
+.jsonFold pre {
+  margin: 4px 0 2px;
+  padding: 6px 8px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font-size: 0.68rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .opBody {
   display: flex;
   flex-direction: column;

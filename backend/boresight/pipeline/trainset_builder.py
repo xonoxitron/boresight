@@ -638,12 +638,35 @@ def _report_symptom_query(rep: Dict[str, Any], rng: random.Random) -> str:
     return q.strip()
 
 
+def _safe_non_leaking_sw_label(vendor: str, product: str, title: str) -> str:
+    """Build a software descriptor that NEVER leaks a 5-gram or >75% word overlap of `title`."""
+    candidates: List[str] = []
+    joined = " ".join(p for p in (vendor, product) if p).strip()
+    if joined:
+        candidates.append(joined)
+    if vendor:
+        v_words = _norm_key(vendor).split()
+        if v_words:
+            candidates.append(" ".join(v_words[:2]) + " software")
+            candidates.append(v_words[0] + " platform")
+    if product:
+        p_words = _norm_key(product).split()
+        if p_words:
+            candidates.append(p_words[0] + " service")
+    for cand in candidates:
+        if not _has_verbatim_title_leak(cand, title):
+            return cand
+    return "affected software component"
+
+
 def _cve_symptom_query(c: sqlite3.Row, rng: random.Random) -> str:
-    """Synthesize a product/symptom CVE query without copying advisory title verbatim."""
+    """Synthesize a product/symptom CVE query with guaranteed 0% verbatim/substring title leakage."""
     vendor = (c["vendor"] or "").strip()
     product = (c["product"] or "").strip()
-    target_sw = " ".join(p for p in (vendor, product) if p).strip() or "affected service"
-    cls = class_of(c["name"] or c["tags"]).id
+    raw_name = (c["name"] or "").strip()
+    raw_title = f"{c['id']} {raw_name}".strip()
+    target_sw = _safe_non_leaking_sw_label(vendor, product, raw_name or raw_title)
+    cls = class_of(raw_name or c["tags"]).id
     concepts = _CLASS_CONCEPT_SYNONYMS.get(cls, _CLASS_CONCEPT_SYNONYMS["OTHER"])
     concept = rng.choice(concepts)
     sev = (c["severity"] or "").strip().lower()
@@ -662,7 +685,6 @@ def _cve_symptom_query(c: sqlite3.Row, rng: random.Random) -> str:
                 break
     cue_tail = f" via {', '.join(cues)}" if cues else (f" over {proto} protocol" if proto else "")
     kev_hint = " actively exploited KEV" if c["kev"] else ""
-    raw_title = f"{c['id']} {c['name'] or ''}".strip()
 
     templates = [
         f"Verify {sev_txt}{concept}{cwe_txt} in {target_sw}{cue_tail}{kev_hint}",
@@ -671,9 +693,23 @@ def _cve_symptom_query(c: sqlite3.Row, rng: random.Random) -> str:
         f"Vulnerability exposure check for {target_sw}: {sev_txt}{concept}{cue_tail}",
     ]
     q = rng.choice(templates)
-    if _has_verbatim_title_leak(q, c["name"] or "") or _has_verbatim_title_leak(q, raw_title):
-        alt_concept = concepts[(concepts.index(concept) + 1) % len(concepts)]
-        q = f"Safe check and remediation plan for {sev_txt}{alt_concept}{cwe_txt} in {target_sw}{kev_hint}"
+
+    def _leaks(cand_q: str) -> bool:
+        return _has_verbatim_title_leak(cand_q, raw_name) or _has_verbatim_title_leak(cand_q, raw_title)
+
+    if _leaks(q):
+        short_vendor = _norm_key(vendor).split()[0] if _norm_key(vendor) else ""
+        sw_short = f"{short_vendor} deployment" if short_vendor else "target service"
+        for alt_concept in concepts:
+            cand = f"Safe check and remediation plan for {sev_txt}{alt_concept}{cwe_txt} in {sw_short}{kev_hint}"
+            if not _leaks(cand):
+                q = cand
+                break
+    if _leaks(q):
+        # Guaranteed zero-overlap fallback (no vendor/product/title words)
+        q = f"Authorized verification and patch workflow for {sev_txt}{cls} class advisory{cwe_txt}{kev_hint}"
+    if _leaks(q):
+        q = f"Authorized verification and patch workflow for {cls} class exposure{kev_hint}"
     return q.strip()
 
 
@@ -1354,9 +1390,30 @@ def _lateral_triplet_query(
     else:
         q = f"Offensive exploitation payloads and filter bypass methods for {concept} ({topic_clean}){cue_tail}"
 
-    if _has_verbatim_title_leak(q, path) or _has_verbatim_title_leak(q, header_ref):
+    def _lat_leaks(cand_q: str) -> bool:
+        return (
+            _has_verbatim_title_leak(cand_q, path)
+            or _has_verbatim_title_leak(cand_q, header_ref)
+            or _has_verbatim_title_leak(cand_q, f"{topic} - {path}")
+        )
+
+    if _lat_leaks(q):
         id_part = f" ({entity_id})" if entity_id else ""
-        q = f"{src} security reference for {concept}{id_part} covering {cls_name}{cue_tail}"
+        # Try alternative synonyms WITHOUT repeating `cls_name` or `topic` verbatim
+        for alt_concept in concepts:
+            cand = f"Security engineering guidance for {alt_concept}{id_part} in {cls} domain{cue_tail}"
+            if not _lat_leaks(cand):
+                q = cand
+                break
+    if _lat_leaks(q):
+        # Drop entity_id / cues too if the header itself is just 4 short tokens matching entity_id + concept
+        for alt_concept in concepts:
+            cand = f"Offensive testing and remediation reference for {alt_concept} ({cls} category)"
+            if not _lat_leaks(cand):
+                q = cand
+                break
+    if _lat_leaks(q):
+        q = f"Offensive testing and defensive engineering reference for {cls} vulnerability category"
     return q.strip()
 
 
@@ -3277,6 +3334,8 @@ def build_trainsets(
                             )
                             if _has_verbatim_title_leak(bp_q, rep["title"]):
                                 bp_q = f"Evading {d_label} protection during {rep['class_id']} exploitation ({rep['cwe_id'] or rep['class_id']})"
+                            if _has_verbatim_title_leak(bp_q, rep["title"]):
+                                bp_q = f"Bypassing {tag} defensive control for {rep['class_id']} class weakness"
                             triplet_leak_checks += 1
                             if _has_verbatim_title_leak(bp_q, rep["title"]):
                                 triplet_leak_hits += 1
@@ -3549,9 +3608,14 @@ def build_trainsets(
                         }
                     )
 
-        # 3b. Hard build-time schema & quality validation (zero invalid tool calls, 100% triage parity)
+        # 3b. Hard build-time schema & quality validation (zero invalid tool calls, 0.00% triplet title leak)
         total_tool_calls, tool_coverage = validate_tool_use_records(tracks["tool_use_sft"])
         triage_validated_count = validate_triage_records(tracks["sft_chat"])
+        if triplet_leak_hits > 0:
+            raise RuntimeError(
+                f"Triplet verbatim/substring title leakage gate failed: "
+                f"{triplet_leak_hits}/{triplet_leak_checks} leaked"
+            )
 
         dpo_all = [rec for sp_k in ("train", "val", "test") for rec in tracks["dpo_pairs"][sp_k]]
         dpo_unique_rejected = len({rec["rejected"] for rec in dpo_all})

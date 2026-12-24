@@ -1,9 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { getCveDetail, getReportDetail, getReports } from "@/lib/api";
 import { buildRailMarkdown, copyText, downloadJson, downloadText } from "@/lib/export";
 import { classPath, day, money, num, pct, programPath } from "@/lib/format";
 import { useTheme } from "@/lib/ThemeContext";
+import { useFocusTrap } from "@/lib/useFocusTrap";
+import PinToEngagementBtn from "@/components/PinToEngagementBtn";
+import type { PinArtifactKind } from "@/components/PinToEngagementBtn";
 import { SkeletonLines } from "@/components/Skeleton";
 import type {
   ChainsResponse,
@@ -147,6 +150,23 @@ export default function IntelligenceRail({
   const [reportsList, setReportsList] = useState<{ key: string; total: number; rows: ReportListItem[] } | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [exportedMd, setExportedMd] = useState(false);
+  const [isMobileRail, setIsMobileRail] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(max-width: 960px)").matches
+      : false,
+  );
+  const railRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(max-width: 960px)");
+    const update = () => setIsMobileRail(mq.matches);
+    update();
+    mq.addEventListener("change", update);
+    return () => mq.removeEventListener("change", update);
+  }, []);
+
+  useFocusTrap(railRef, Boolean(selection && isMobileRail), onClose);
 
   const clusterById = useMemo(
     () => new Map(clusters.map((c) => [c.id.toUpperCase(), c])),
@@ -157,15 +177,19 @@ export default function IntelligenceRail({
     [graph.classes],
   );
 
+  // Key detail fetches on primitive IDs (prevents duplicate requests when selection object hydrates)
+  const selectedReportId = selection?.kind === "report" ? selection.id : null;
+  const selectedCveId = selection?.kind === "cve" ? selection.id : null;
+
   // Load full report detail with AbortController cleanup
   useEffect(() => {
-    if (!selection || selection.kind !== "report") {
+    if (selectedReportId === null) {
       setReportDetail(null);
       return;
     }
     const ctrl = new AbortController();
     setReportLoading(true);
-    getReportDetail(selection.id, ctrl.signal)
+    getReportDetail(selectedReportId, ctrl.signal)
       .then((d) => {
         if (!ctrl.signal.aborted) setReportDetail(d);
       })
@@ -177,17 +201,17 @@ export default function IntelligenceRail({
         if (!ctrl.signal.aborted) setReportLoading(false);
       });
     return () => ctrl.abort();
-  }, [selection]);
+  }, [selectedReportId]);
 
   // Load full CVE detail with AbortController cleanup
   useEffect(() => {
-    if (!selection || selection.kind !== "cve") {
+    if (!selectedCveId) {
       setCveDetail(null);
       return;
     }
     const ctrl = new AbortController();
     setCveLoading(true);
-    getCveDetail(selection.id, ctrl.signal)
+    getCveDetail(selectedCveId, ctrl.signal)
       .then((d) => {
         if (!ctrl.signal.aborted) setCveDetail(d);
       })
@@ -199,7 +223,7 @@ export default function IntelligenceRail({
         if (!ctrl.signal.aborted) setCveLoading(false);
       });
     return () => ctrl.abort();
-  }, [selection]);
+  }, [selectedCveId]);
 
   // Load filtered H1 reports list for class / weakness / program / lateral / chain_edge
   const listQuery = useMemo(() => {
@@ -241,45 +265,96 @@ export default function IntelligenceRail({
 
   const activeReports = listQuery && reportsList?.key === listQuery.key ? reportsList : null;
 
-  const handleExportDossier = () => {
-    const cidForCluster =
+  const currentDossier = buildRailMarkdown({
+    selection,
+    reportDetail,
+    neighbors: neighborsData?.neighbors ?? [],
+    cveDetail,
+    cluster:
       selection.kind === "class"
-        ? selection.id.toUpperCase()
+        ? (clusterById.get(selection.id.toUpperCase()) ?? null)
         : selection.kind === "weakness"
-          ? selection.classId.toUpperCase()
+          ? (clusterById.get(selection.classId.toUpperCase()) ?? null)
           : selection.kind === "report"
-            ? (reportDetail?.class_id || selection.classId || "").toUpperCase()
+            ? (clusterById.get((reportDetail?.class_id || selection.classId || "").toUpperCase()) ?? null)
             : selection.kind === "lateral"
-              ? (selection.classId || "").toUpperCase()
-              : "";
-    const dossier = buildRailMarkdown({
-      selection,
-      reportDetail,
-      neighbors: neighborsData?.neighbors ?? [],
-      cveDetail,
-      cluster: cidForCluster ? (clusterById.get(cidForCluster) ?? null) : null,
-    });
-    if (!dossier) return;
-    downloadText(dossier.filename, dossier.content);
+              ? (clusterById.get((selection.classId || "").toUpperCase()) ?? null)
+              : null,
+  });
+
+  const handleExportDossier = () => {
+    if (!currentDossier) return;
+    downloadText(currentDossier.filename, currentDossier.content);
     setExportedMd(true);
     window.setTimeout(() => setExportedMd(false), 1600);
   };
 
+  const pinProps: { kind: PinArtifactKind; title: string; refId?: string; defaultProgram?: string } =
+    selection.kind === "report"
+      ? {
+          kind: "report",
+          title: `#${selection.id}: ${reportDetail?.title || selection.title || `Report #${selection.id}`}`,
+          refId: `report:${selection.id}`,
+          defaultProgram: reportDetail?.program_name || reportDetail?.program || selection.program || undefined,
+        }
+      : selection.kind === "cve"
+        ? {
+            kind: "cve",
+            title: `${selection.id}: ${cveDetail?.name || cveDetail?.title || selection.point?.name || selection.id}`,
+            refId: selection.id,
+          }
+        : selection.kind === "program"
+          ? {
+              kind: "hunt",
+              title: `Program Dossier: ${selection.name}`,
+              refId: `program:${selection.name}`,
+              defaultProgram: selection.name,
+            }
+          : selection.kind === "lasso"
+            ? {
+                kind: "custom",
+                title: `Semantic Lasso (${num(selection.points.length)} points)`,
+              }
+            : selection.kind === "class"
+              ? { kind: "custom", title: `Class ${selection.id}: ${selection.name || selection.id}`, refId: `class:${selection.id}` }
+              : selection.kind === "weakness"
+                ? { kind: "custom", title: `Weakness (${selection.classId}): ${selection.name}`, refId: `weakness:${selection.classId}` }
+                : selection.kind === "chain_edge"
+                  ? { kind: "custom", title: `Attack Chain: ${selection.source} <-> ${selection.target}`, refId: `chain:${selection.source}-${selection.target}` }
+                  : { kind: "custom", title: `${selection.source}: ${selection.title}`, refId: String(selection.id) };
+
   const exportBtn = (
-    <button
-      type="button"
-      className={s.railBtnGhost}
-      onClick={handleExportDossier}
-      title="Download selected dossier as Markdown (.md)"
-    >
-      {exportedMd ? "Saved .md" : "Export .md"}
-    </button>
+    <>
+      <PinToEngagementBtn
+        compact
+        kind={pinProps.kind}
+        title={pinProps.title}
+        refId={pinProps.refId}
+        contentMd={currentDossier?.content}
+        defaultProgram={pinProps.defaultProgram}
+      />
+      <button
+        type="button"
+        className={s.railBtnGhost}
+        onClick={handleExportDossier}
+        title="Download selected dossier as Markdown (.md)"
+      >
+        {exportedMd ? "Saved .md" : "Export .md"}
+      </button>
+    </>
   );
 
   const renderRailShell = (content: React.ReactNode) => (
     <>
       <div className={s.railBackdrop} onClick={onClose} aria-hidden="true" />
-      <aside className={s.rail} aria-label="Live Intelligence Rail">
+      <aside
+        ref={railRef}
+        className={s.rail}
+        aria-label="Live Intelligence Rail"
+        role={isMobileRail ? "dialog" : undefined}
+        aria-modal={isMobileRail ? true : undefined}
+        tabIndex={isMobileRail ? -1 : undefined}
+      >
         {content}
       </aside>
     </>
@@ -870,9 +945,7 @@ export default function IntelligenceRail({
       chains?.fix_chains.filter(
         (fc) =>
           (fc.report_class === srcId && fc.ref_class === tgtId) ||
-          (fc.report_class === tgtId && fc.ref_class === srcId) ||
-          fc.report_class === srcId ||
-          fc.report_class === tgtId,
+          (fc.report_class === tgtId && fc.ref_class === srcId),
       ) ?? [];
 
     return renderRailShell(

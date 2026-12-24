@@ -1,7 +1,7 @@
 import { lazy, Suspense } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import ErrorBoundary from "./components/ErrorBoundary";
-import { SystemProvider, useSystemHealth } from "./lib/SystemContext";
+import { SystemProvider } from "./lib/SystemContext";
 import { ThemeProvider } from "./lib/ThemeContext";
 import AtlasPage from "./pages/AtlasPage";
 
@@ -42,10 +42,9 @@ function RouteFallback() {
   );
 }
 
-function AuthKeyedRoutes() {
-  const { authVersion } = useSystemHealth();
+function AppRoutes() {
   return (
-    <ErrorBoundary key={authVersion} name="Boresight Application">
+    <ErrorBoundary name="Boresight Application">
       <Suspense fallback={<RouteFallback />}>
         <Routes>
           <Route path="/" element={<AtlasPage />} />
@@ -77,7 +76,7 @@ export default function App() {
     <ThemeProvider>
       <SystemProvider>
         <BrowserRouter>
-          <AuthKeyedRoutes />
+          <AppRoutes />
         </BrowserRouter>
       </SystemProvider>
     </ThemeProvider>

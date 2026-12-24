@@ -120,6 +120,43 @@
   font-weight: 500;
 }
 
+.drawerTools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 18px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.drawerTools > button {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 5px;
+  background: var(--raise);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  font-size: 0.7rem;
+  font-variation-settings: "MONO" 0.55;
+}
+
+.drawerTools > button:hover {
+  border-color: var(--signal);
+  color: var(--signal);
+}
+
+.switchCtxBtn {
+  padding: 3px 8px;
+  border-radius: 4px;
+  background: var(--signal);
+  color: var(--signal-ink);
+  font-size: 0.68rem;
+  font-weight: 600;
+  font-variation-settings: "MONO" 0.55;
+  white-space: nowrap;
+}
+
 .quickChips {
   display: flex;
   flex-wrap: wrap;

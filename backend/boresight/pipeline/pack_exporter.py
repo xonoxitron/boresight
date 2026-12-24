@@ -40,7 +40,9 @@ WASM, DuckDB, FAISS, LanceDB, or HuggingFace Datasets:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import errno
 import gzip
 import hashlib
 import hmac
@@ -51,11 +53,22 @@ import re
 import shutil
 import sqlite3
 import struct
+import sys
 import tarfile
 import tempfile
 import time
 import zipfile
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover (Windows)
+    _fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt as _msvcrt
+except ImportError:  # pragma: no cover (POSIX)
+    _msvcrt = None  # type: ignore[assignment]
 
 import numpy as np
 
@@ -370,10 +383,41 @@ _SQL_SINGLE_QUOTED_RE = re.compile(r"'(?:''|[^'])*'")
 _IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
 _AUTOINDEX_RE = re.compile(r"^sqlite_autoindex_(?P<table>[A-Za-z_][A-Za-z0-9_]*)_\d+$")
 _SAFE_FLAT_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$")
-_SAFE_FTS_INSERT_STMT_RE = re.compile(
-    r"^INSERT\s+INTO\s+(?P<fts>[A-Za-z_][A-Za-z0-9_]*)\s*\([^;]+\)\s*VALUES\s*\([^;]+\)$",
+_SAFE_FTS_TRIGGER_HDR_RE = re.compile(
+    r"^CREATE\s+TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r'(?:"?(?P<name>[A-Za-z_][A-Za-z0-9_]*)"?)\s+'
+    r"AFTER\s+(?:INSERT|DELETE|UPDATE(?:\s+OF\s+[A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*)?)\s+"
+    r'ON\s+(?:"?(?P<table>[A-Za-z_][A-Za-z0-9_]*)"?)'
+    r"(?:\s+FOR\s+EACH\s+ROW)?$",
     re.IGNORECASE | re.DOTALL,
 )
+_SAFE_FTS_INSERT_STMT_RE = re.compile(
+    r"^INSERT\s+INTO\s+(?P<fts>[A-Za-z_][A-Za-z0-9_]*)\s*"
+    r"\((?P<cols>[^()]+)\)\s*VALUES\s*\((?P<vals>[^()]+)\)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_SAFE_IDENT_ONLY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SAFE_TRIGGER_VAL_RE = re.compile(
+    r"^(?:'delete'|(?:new|old)\.[A-Za-z_][A-Za-z0-9_]*)$",
+    re.IGNORECASE,
+)
+_FORBIDDEN_TABLE_DDL_RE = re.compile(
+    r"\b(?:SELECT|ATTACH|DETACH|PRAGMA|LOAD_EXTENSION|GENERATED\s+ALWAYS)\b|\bCHECK\s*\(",
+    re.IGNORECASE,
+)
+_CREATE_VIRTUAL_FTS5_RE = re.compile(
+    r"^CREATE\s+VIRTUAL\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r'(?:"?[A-Za-z_][A-Za-z0-9_]*"?)\s+USING\s+fts5\s*\(',
+    re.IGNORECASE,
+)
+_FTS_BASE_TABLE_MAP: Dict[str, str] = {
+    "reports_fts": "reports",
+    "sections_fts": "sections",
+    "techniques_fts": "techniques",
+    "cves_fts": "cves",
+    "cve_info_fts": "cve_info",
+    "custom_docs_fts": "custom_docs",
+}
 
 
 def _utc_now() -> str:
@@ -404,9 +448,144 @@ def _fnv1a_64(text: str) -> int:
     return h
 
 
-def _sqlite_ro_uri(db_path: Path) -> str:
+def _sqlite_ro_uri(db_path: Path, *, immutable: bool = False) -> str:
     """Build a cross-platform (Linux/macOS/Windows) SQLite read-only file URI."""
-    return db_path.resolve().as_uri() + "?mode=ro"
+    suffix = "?mode=ro&immutable=1" if immutable else "?mode=ro"
+    return db_path.resolve().as_uri() + suffix
+
+
+def _resolve_work_dir(fallback_dir: Optional[Path] = None) -> Optional[Path]:
+    """Resolve configurable scratch dir (`BORESIGHT_WORK_DIR`) avoiding small 64 MiB `/tmp` tmpfs mounts."""
+    env_work = (os.environ.get("BORESIGHT_WORK_DIR") or "").strip()
+    if env_work:
+        p = Path(env_work).expanduser().resolve()
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+    try:
+        from ..config import get_settings
+
+        cfg_work = getattr(get_settings(), "work_dir", None)
+        if cfg_work is not None:
+            p = Path(cfg_work).expanduser().resolve()
+            p.mkdir(parents=True, exist_ok=True)
+            return p
+    except Exception:
+        pass
+    if fallback_dir is not None:
+        try:
+            fb = Path(fallback_dir).expanduser().resolve()
+            fb.mkdir(parents=True, exist_ok=True)
+            return fb
+        except OSError:
+            return None
+    return None
+
+
+def _has_disk_headroom(dir_path: Path, required_bytes: int) -> bool:
+    try:
+        usage = shutil.disk_usage(str(dir_path))
+        return int(usage.free) >= int(required_bytes)
+    except OSError:
+        return False
+
+
+def _fsync_file(path: Path) -> None:
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _fsync_dir(dir_path: Path) -> None:
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(str(dir_path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+@contextmanager
+def _restore_file_lock(lock_dir: Path) -> Iterator[None]:
+    """Cross-process exclusive advisory lock (`.restore.lock`) protecting atomic DB & state restores."""
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / ".restore.lock"
+    fh = lock_path.open("a+b")
+    try:
+        if _fcntl is not None:
+            _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
+        elif _msvcrt is not None:
+            fh.seek(0)
+            if fh.tell() == 0 and lock_path.stat().st_size == 0:
+                fh.write(b"\x00")
+                fh.flush()
+            fh.seek(0)
+            _msvcrt.locking(fh.fileno(), _msvcrt.LK_LOCK, 1)
+        yield
+    finally:
+        try:
+            if _fcntl is not None:
+                _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
+            elif _msvcrt is not None:
+                fh.seek(0)
+                _msvcrt.locking(fh.fileno(), _msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        fh.close()
+
+
+def _sha256_fd(fd: int) -> Tuple[str, int]:
+    """Compute SHA-256 hex digest and byte length directly from an open file descriptor."""
+    os.lseek(fd, 0, os.SEEK_SET)
+    h = hashlib.sha256()
+    total = 0
+    while True:
+        chunk = os.read(fd, 1 << 20)
+        if not chunk:
+            break
+        h.update(chunk)
+        total += len(chunk)
+    os.lseek(fd, 0, os.SEEK_SET)
+    return h.hexdigest(), total
+
+
+def _copy_fd_and_hash(fd: int, dst_path: Path) -> Tuple[str, int]:
+    """Copy an open file descriptor into `dst_path` while hashing the written bytes (zero TOCTOU)."""
+    os.lseek(fd, 0, os.SEEK_SET)
+    h = hashlib.sha256()
+    total = 0
+    with dst_path.open("wb") as out_f:
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            out_f.write(chunk)
+            h.update(chunk)
+            total += len(chunk)
+        out_f.flush()
+        os.fsync(out_f.fileno())
+    os.lseek(fd, 0, os.SEEK_SET)
+    return h.hexdigest(), total
+
+
+def _normalize_index_ddl(sql: str) -> str:
+    """Normalize a CREATE [UNIQUE] INDEX statement for strict canonical DDL comparison."""
+    cleaned = _strip_sql_comments(sql).strip().rstrip(";")
+    cleaned = re.sub(r"\bIF\s+NOT\s+EXISTS\s+", "", cleaned, flags=re.IGNORECASE)
+    cleaned = cleaned.replace('"', "")
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    cleaned = re.sub(r"\s*\(\s*", "(", cleaned)
+    cleaned = re.sub(r"\s*\)\s*", ")", cleaned)
+    cleaned = re.sub(r"\s*,\s*", ",", cleaned)
+    return cleaned.strip().lower()
 
 
 def _connect_rw(db_path: Path) -> sqlite3.Connection:
@@ -472,10 +651,12 @@ def _parse_canonical_schema(
     sp = schema_path if schema_path is not None else _resolve_schema_path()
     required_by_name: Dict[str, Tuple[str, str, str]] = {}
     allowed_index_names: Set[str] = set()
+    allowed_index_specs: Dict[str, Tuple[str, Set[str]]] = {}
     tables: Set[str] = set(_CANONICAL_BASE_TABLES)
     fts_stems: Set[str] = set(_CANONICAL_FTS_STEMS)
     triggers: Set[str] = set()
     views: Set[str] = set()
+    view_sql_by_name: Dict[str, str] = {}
 
     has_schema_file = sp is not None and sp.is_file()
     if has_schema_file and sp is not None:
@@ -487,8 +668,14 @@ def _parse_canonical_schema(
                 fts_stems.add(tname)
         for m in _CREATE_TRIGGER_RE.finditer(cleaned):
             triggers.add(m.group("name"))
-        for m in _CREATE_VIEW_RE.finditer(cleaned):
-            views.add(m.group("name"))
+        for m in re.finditer(
+            r"(CREATE\s+VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s+AS\s+.*?);",
+            cleaned,
+            re.IGNORECASE | re.DOTALL,
+        ):
+            vname = m.group("name")
+            views.add(vname)
+            view_sql_by_name[vname] = _normalize_index_ddl(m.group(1))
         for m in _CREATE_INDEX_RE.finditer(cleaned):
             uniq = "UNIQUE " if m.group("unique") else ""
             idx_name = m.group("name")
@@ -497,11 +684,21 @@ def _parse_canonical_schema(
             sql_norm = f"CREATE {uniq}INDEX IF NOT EXISTS {idx_name} ON {tbl_name} {tail}"
             required_by_name[idx_name] = (idx_name, tbl_name, sql_norm)
             allowed_index_names.add(idx_name)
+            norm_ddl = _normalize_index_ddl(sql_norm)
+            if idx_name not in allowed_index_specs:
+                allowed_index_specs[idx_name] = (tbl_name, {norm_ddl})
+            else:
+                allowed_index_specs[idx_name][1].add(norm_ddl)
 
     # Always allow all known canonical fallback indexes in the schema allowlist,
     # and enforce core indexes (or all fallback indexes if schema.sql is unavailable).
     for idx_name, tbl_name, create_sql in _FALLBACK_CANONICAL_INDEXES:
         allowed_index_names.add(idx_name)
+        norm_ddl = _normalize_index_ddl(create_sql)
+        if idx_name not in allowed_index_specs:
+            allowed_index_specs[idx_name] = (tbl_name, {norm_ddl})
+        else:
+            allowed_index_specs[idx_name][1].add(norm_ddl)
         if not has_schema_file or idx_name in _CORE_REQUIRED_INDEX_NAMES:
             required_by_name.setdefault(idx_name, (idx_name, tbl_name, create_sql))
 
@@ -515,10 +712,12 @@ def _parse_canonical_schema(
     return {
         "indexes": list(required_by_name.values()),
         "index_names": allowed_index_names,
+        "index_specs": allowed_index_specs,
         "tables": tables,
         "fts_stems": fts_stems,
         "triggers": triggers,
         "views": views,
+        "view_sql": view_sql_by_name,
     }
 
 
@@ -604,15 +803,34 @@ def _check_canonical_index_parity(
     return sorted(missing)
 
 
-def _is_safe_fts_trigger_sql(name: str, sql: Optional[str], allowed_fts_stems: Set[str]) -> bool:
-    """Ensure a canonical FTS trigger body contains only expected FTS5 INSERT sync statements."""
+def _is_safe_fts_trigger_sql(
+    name: str,
+    sql: Optional[str],
+    allowed_fts_stems: Set[str],
+    *,
+    expected_table: Optional[str] = None,
+) -> bool:
+    """Strictly validate FTS5 trigger header & body, blocking WHEN smuggling, subqueries, and function calls."""
     if not sql:
         return False
     cleaned = _strip_sql_comments(sql).strip()
-    m = re.search(r"\bBEGIN\b(.*)\bEND\s*;?\s*$", cleaned, re.IGNORECASE | re.DOTALL)
+    m = re.match(r"^(.*?)\bBEGIN\b(.*)\bEND\s*;?\s*$", cleaned, re.IGNORECASE | re.DOTALL)
     if not m:
         return False
-    body = m.group(1).strip()
+    header = " ".join(m.group(1).split()).strip()
+    body = m.group(2).strip()
+
+    # Forbid any WHEN(...) clause or arbitrary trigger condition outside BEGIN...END
+    if re.search(r"\bWHEN\b", header, re.IGNORECASE):
+        return False
+    hm = _SAFE_FTS_TRIGGER_HDR_RE.match(header)
+    if not hm:
+        return False
+    if hm.group("name") != name:
+        return False
+    if expected_table is not None and hm.group("table") != expected_table:
+        return False
+
     stmts = [s.strip() for s in body.split(";") if s.strip()]
     if not stmts or len(stmts) > 2:
         return False
@@ -625,6 +843,40 @@ def _is_safe_fts_trigger_sql(name: str, sql: Optional[str], allowed_fts_stems: S
             return False
         if not name.startswith(f"{target_fts}_"):
             return False
+        cols = [c.strip() for c in sm.group("cols").split(",")]
+        vals = [v.strip() for v in sm.group("vals").split(",")]
+        if not cols or len(cols) != len(vals):
+            return False
+        for c in cols:
+            if not _SAFE_IDENT_ONLY_RE.match(c):
+                return False
+        for v in vals:
+            if not _SAFE_TRIGGER_VAL_RE.match(v):
+                return False
+    return True
+
+
+def _is_safe_table_sql(
+    name: str,
+    sql: Optional[str],
+    allowed_fts_stems: Set[str],
+) -> bool:
+    """Audit CREATE [VIRTUAL] TABLE DDL against canonical FTS5/table invariants."""
+    if not sql:
+        return name in _SQLITE_INTERNAL_TABLES
+    cleaned = _strip_sql_comments(sql).strip()
+    if re.match(r"^CREATE\s+VIRTUAL\s+TABLE\b", cleaned, re.IGNORECASE):
+        if name not in allowed_fts_stems:
+            return False
+        if not _CREATE_VIRTUAL_FTS5_RE.match(cleaned):
+            return False
+        scrubbed_v = _SQL_SINGLE_QUOTED_RE.sub(" ", cleaned)
+        return _FORBIDDEN_TABLE_DDL_RE.search(scrubbed_v) is None
+    if not re.match(r"^CREATE\s+TABLE\b", cleaned, re.IGNORECASE):
+        return False
+    scrubbed = _SQL_SINGLE_QUOTED_RE.sub(" ", cleaned)
+    if _FORBIDDEN_TABLE_DDL_RE.search(scrubbed):
+        return False
     return True
 
 
@@ -632,12 +884,14 @@ def _audit_sqlite_schema_allowlist(
     conn: sqlite3.Connection,
     schema_path: Optional[Path] = None,
 ) -> List[str]:
-    """Validate every object in `sqlite_master` against Boresight's strict schema allowlist."""
+    """Validate every object AND DDL body in `sqlite_master` against Boresight's strict schema allowlist."""
     schema = _parse_canonical_schema(schema_path)
     allowed_tables: Set[str] = schema["tables"]
     allowed_indexes: Set[str] = schema["index_names"]
+    allowed_index_specs: Dict[str, Tuple[str, Set[str]]] = schema["index_specs"]
     allowed_triggers: Set[str] = schema["triggers"]
     allowed_views: Set[str] = schema["views"]
+    view_sql_by_name: Dict[str, str] = schema["view_sql"]
     allowed_fts_stems: Set[str] = schema["fts_stems"]
 
     violations: List[str] = []
@@ -651,21 +905,35 @@ def _audit_sqlite_schema_allowlist(
         if otype == "table":
             if oname not in allowed_tables:
                 violations.append(f"unexpected table: {oname}")
+            elif not _is_safe_table_sql(oname, sql, allowed_fts_stems):
+                violations.append(f"disallowed table DDL in {oname}")
         elif otype == "view":
             if oname not in allowed_views:
                 violations.append(f"unexpected view: {oname}")
+            elif not sql or _normalize_index_ddl(sql) != view_sql_by_name.get(oname):
+                violations.append(f"disallowed view SQL in {oname}")
         elif otype == "trigger":
             if oname not in allowed_triggers or otbl not in allowed_tables:
                 violations.append(f"unexpected trigger: {oname} on {otbl}")
-            elif not _is_safe_fts_trigger_sql(oname, sql, allowed_fts_stems):
+            elif not _is_safe_fts_trigger_sql(
+                oname, sql, allowed_fts_stems, expected_table=otbl
+            ):
                 violations.append(f"disallowed trigger SQL in {oname}")
         elif otype == "index":
-            if oname in allowed_indexes:
+            if sql is None:
+                am = _AUTOINDEX_RE.match(oname)
+                if am and am.group("table") in allowed_tables:
+                    continue
+                violations.append(f"unexpected autoindex: {oname} on {otbl}")
                 continue
-            am = _AUTOINDEX_RE.match(oname)
-            if am and am.group("table") in allowed_tables:
+            if oname not in allowed_indexes:
+                violations.append(f"unexpected index: {oname} on {otbl}")
                 continue
-            violations.append(f"unexpected index: {oname} on {otbl}")
+            spec = allowed_index_specs.get(oname)
+            if spec is not None:
+                exp_tbl, exp_ddls = spec
+                if otbl != exp_tbl or _normalize_index_ddl(sql) not in exp_ddls:
+                    violations.append(f"disallowed index DDL in {oname} on {otbl}")
         else:
             violations.append(f"unexpected schema object ({otype}): {oname}")
     return violations
@@ -754,9 +1022,20 @@ def _restore_assets_from_staging(
                 target = (dst_sub_resolved / fname).resolve()
                 if not _is_within_dir(dst_sub_resolved, target):
                     raise ValueError(f"Subdomain restore target escapes destination: {fname!r}")
-                tmp = dst_sub_resolved / f".{fname}.{os.getpid()}.tmp"
-                shutil.copy2(entry, tmp)
-                os.replace(tmp, target)
+                with tempfile.NamedTemporaryFile(
+                    dir=str(dst_sub_resolved),
+                    prefix=f".{fname}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as tf_s:
+                    tmp = Path(tf_s.name)
+                try:
+                    shutil.copy2(entry, tmp)
+                    _fsync_file(tmp)
+                    os.replace(tmp, target)
+                except Exception:
+                    tmp.unlink(missing_ok=True)
+                    raise
                 restored_sub += 1
 
     src_logo = staging_dir / "assets" / "logos"
@@ -777,9 +1056,20 @@ def _restore_assets_from_staging(
                 target = (dst_logo_resolved / fname).resolve()
                 if not _is_within_dir(dst_logo_resolved, target):
                     raise ValueError(f"Logo restore target escapes destination: {fname!r}")
-                tmp = dst_logo_resolved / f".{fname}.{os.getpid()}.tmp"
-                shutil.copy2(entry, tmp)
-                os.replace(tmp, target)
+                with tempfile.NamedTemporaryFile(
+                    dir=str(dst_logo_resolved),
+                    prefix=f".{fname}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as tf_l:
+                    tmp = Path(tf_l.name)
+                try:
+                    shutil.copy2(entry, tmp)
+                    _fsync_file(tmp)
+                    os.replace(tmp, target)
+                except Exception:
+                    tmp.unlink(missing_ok=True)
+                    raise
                 restored_logo += 1
 
     return {
@@ -1081,6 +1371,32 @@ def _run_fts_integrity_checks(conn: sqlite3.Connection) -> Dict[str, str]:
         if exists:
             conn.execute(f"INSERT INTO {fts}({fts}) VALUES ('integrity-check')")  # nosec B608
             results[fts] = "ok"
+    return results
+
+
+def _run_fts_readonly_structural_checks(conn: sqlite3.Connection) -> Dict[str, str]:
+    """Zero-copy read-only FTS5 integrity & docsize parity check safe on `?mode=ro&immutable=1`."""
+    results: Dict[str, str] = {}
+    for fts in FTS_TABLES:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (fts,)
+        ).fetchone()
+        if not exists:
+            continue
+        base_tbl = _FTS_BASE_TABLE_MAP.get(fts)
+        # Verify shadow tables (`_config`, `_data`, `_idx`, `_docsize`) are readable
+        conn.execute(f"SELECT COUNT(*) FROM {fts}_config").fetchone()  # nosec B608
+        conn.execute(f"SELECT COUNT(*) FROM {fts}_data").fetchone()  # nosec B608
+        conn.execute(f"SELECT COUNT(*) FROM {fts}_idx").fetchone()  # nosec B608
+        docsize_cnt = int(conn.execute(f"SELECT COUNT(*) FROM {fts}_docsize").fetchone()[0])  # nosec B608
+        if base_tbl and _table_exists(conn, base_tbl):
+            base_cnt = int(conn.execute(f"SELECT COUNT(*) FROM {base_tbl}").fetchone()[0])  # nosec B608
+            if docsize_cnt != base_cnt:
+                raise RuntimeError(
+                    f"FTS5 {fts} docsize count ({docsize_cnt}) != base table {base_tbl} count ({base_cnt})"
+                )
+        conn.execute(f"SELECT rowid FROM {fts} LIMIT 1").fetchone()  # nosec B608
+        results[fts] = "ok"
     return results
 
 
@@ -1473,8 +1789,16 @@ def verify_pack(
     *,
     expected_manifest_sha256: Optional[str] = None,
     check_indexes: bool = True,
+    work_dir: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
-    """Cryptographically and structurally verify a Portable Knowledge Pack."""
+    """Cryptographically and structurally verify a Portable Knowledge Pack.
+
+    Eliminates 64 MiB `/tmp` ENOSPC crashes by opening `boresight.db` via a pinned
+    read-only FD (`?mode=ro&immutable=1`) and hashing that exact FD (closing TOCTOU).
+    Full copy-based FTS5 `integrity-check` runs in `BORESIGHT_WORK_DIR` (or tempdir)
+    only when sufficient disk headroom exists; otherwise zero-copy immutable FTS5
+    structural & docsize parity verification runs directly on the pinned FD.
+    """
     pdir = Path(pack_dir).resolve()
     manifest_path = pdir / "manifest.json"
     if not manifest_path.is_file() or manifest_path.is_symlink():
@@ -1502,62 +1826,116 @@ def verify_pack(
     errors.extend(file_errors)
 
     # 2. Verify SQLite integrity + schema allowlist + index parity + FK check + all 6 FTS5 checks
-    # Copy DB to a temp file for FTS5 integrity-check so we NEVER mutate exported boresight.db mtime/hash
+    # Pin boresight.db via an open O_RDONLY|O_NOFOLLOW FD and re-verify its exact digest (zero TOCTOU).
     db_file = pdir / "boresight.db"
     db_checks: Dict[str, Any] = {}
     if db_file.is_file() and not db_file.is_symlink():
         schema_violations: List[str] = []
-        ro_conn = sqlite3.connect(_sqlite_ro_uri(db_file), uri=True)
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        db_fd: Optional[int] = None
         try:
-            ro_conn.execute("PRAGMA trusted_schema = OFF;")
-            schema_violations = _audit_sqlite_schema_allowlist(ro_conn)
-            db_checks["trusted_schema"] = "OFF"
-            db_checks["unexpected_schema_objects"] = schema_violations
-            if schema_violations:
+            db_fd = os.open(str(db_file), open_flags)
+            pinned_sha, pinned_size = _sha256_fd(db_fd)
+            db_spec = files_spec.get("boresight.db") or {}
+            exp_db_sha = str(db_spec.get("sha256") or "").strip().lower()
+            if exp_db_sha and not hmac.compare_digest(pinned_sha.lower(), exp_db_sha):
                 errors.append(
-                    f"Untrusted SQLite schema objects detected ({len(schema_violations)}): "
-                    + "; ".join(schema_violations[:10])
+                    f"TOCTOU/SHA-256 mismatch on pinned boresight.db FD: expected {exp_db_sha}, got {pinned_sha}"
                 )
+            db_checks["pinned_sha256"] = pinned_sha
 
-            if check_indexes:
-                missing_indexes = _check_canonical_index_parity(ro_conn)
-                db_checks["missing_indexes"] = missing_indexes
-                db_checks["index_parity"] = len(missing_indexes) == 0
-                if missing_indexes:
-                    errors.append(
-                        f"Missing canonical SQLite indexes ({len(missing_indexes)}): "
-                        + ", ".join(missing_indexes)
-                    )
+            proc_fd_path = Path(f"/proc/self/fd/{db_fd}")
+            if sys.platform.startswith("linux") and proc_fd_path.exists():
+                ro_uri = f"file:/proc/self/fd/{db_fd}?mode=ro&immutable=1"
             else:
-                db_checks["missing_indexes"] = []
-                db_checks["index_parity"] = None
+                ro_uri = _sqlite_ro_uri(db_file, immutable=True)
 
-            ic = ro_conn.execute("PRAGMA integrity_check;").fetchone()[0]
-            fk = ro_conn.execute("PRAGMA foreign_key_check;").fetchall()
-            jm = ro_conn.execute("PRAGMA journal_mode;").fetchone()[0]
-            db_checks["integrity_check"] = ic
-            db_checks["foreign_key_violations"] = len(fk)
-            db_checks["journal_mode"] = jm
-            if ic != "ok":
-                errors.append(f"PRAGMA integrity_check failed: {ic}")
-            if fk:
-                errors.append(f"PRAGMA foreign_key_check found {len(fk)} violations")
+            ro_conn = sqlite3.connect(ro_uri, uri=True)
+            try:
+                ro_conn.execute("PRAGMA trusted_schema = OFF;")
+                schema_violations = _audit_sqlite_schema_allowlist(ro_conn)
+                db_checks["trusted_schema"] = "OFF"
+                db_checks["unexpected_schema_objects"] = schema_violations
+                if schema_violations:
+                    errors.append(
+                        f"Untrusted SQLite schema objects detected ({len(schema_violations)}): "
+                        + "; ".join(schema_violations[:10])
+                    )
+
+                if check_indexes:
+                    missing_indexes = _check_canonical_index_parity(ro_conn)
+                    db_checks["missing_indexes"] = missing_indexes
+                    db_checks["index_parity"] = len(missing_indexes) == 0
+                    if missing_indexes:
+                        errors.append(
+                            f"Missing canonical SQLite indexes ({len(missing_indexes)}): "
+                            + ", ".join(missing_indexes)
+                        )
+                else:
+                    db_checks["missing_indexes"] = []
+                    db_checks["index_parity"] = None
+
+                ic = ro_conn.execute("PRAGMA integrity_check;").fetchone()[0]
+                fk = ro_conn.execute("PRAGMA foreign_key_check;").fetchall()
+                jm = ro_conn.execute("PRAGMA journal_mode;").fetchone()[0]
+                db_checks["integrity_check"] = ic
+                db_checks["foreign_key_violations"] = len(fk)
+                db_checks["journal_mode"] = jm
+                if ic != "ok":
+                    errors.append(f"PRAGMA integrity_check failed: {ic}")
+                if fk:
+                    errors.append(f"PRAGMA foreign_key_check found {len(fk)} violations")
+
+                if not schema_violations:
+                    try:
+                        db_checks["fts5"] = _run_fts_readonly_structural_checks(ro_conn)
+                        db_checks["fts5_mode"] = "readonly_immutable"
+                    except Exception as exc:
+                        errors.append(f"FTS5 read-only integrity-check failed: {exc}")
+            finally:
+                ro_conn.close()
+
+            # Optional full FTS5 write-command integrity-check on a hash-verified copy
+            # ONLY when scratch dir has headroom (prevents 64 MiB /tmp ENOSPC in Docker/K8s).
+            skip_copy = os.environ.get("BORESIGHT_VERIFY_NO_COPY", "0").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            )
+            if not schema_violations and not skip_copy:
+                explicit_work = Path(work_dir).expanduser().resolve() if work_dir is not None else _resolve_work_dir()
+                scratch_base = explicit_work if explicit_work is not None else Path(tempfile.gettempdir())
+                if explicit_work is not None:
+                    scratch_base.mkdir(parents=True, exist_ok=True)
+                headroom_needed = pinned_size + (64 * 1024 * 1024)
+                if _has_disk_headroom(scratch_base, headroom_needed):
+                    try:
+                        with tempfile.TemporaryDirectory(
+                            prefix="boresight_verify_",
+                            dir=str(scratch_base),
+                        ) as td:
+                            tmp_db = Path(td) / "check.db"
+                            copy_sha, _copy_sz = _copy_fd_and_hash(db_fd, tmp_db)
+                            if not hmac.compare_digest(copy_sha.lower(), pinned_sha.lower()):
+                                errors.append("Pinned copy SHA-256 mismatch during FTS5 verification")
+                            else:
+                                rw_tmp = sqlite3.connect(str(tmp_db))
+                                try:
+                                    rw_tmp.execute("PRAGMA trusted_schema = OFF;")
+                                    db_checks["fts5"] = _run_fts_integrity_checks(rw_tmp)
+                                    db_checks["fts5_mode"] = "full_copy_verified"
+                                except Exception as exc:
+                                    errors.append(f"FTS5 integrity-check failed: {exc}")
+                                finally:
+                                    rw_tmp.close()
+                    except OSError as exc:
+                        if exc.errno != errno.ENOSPC:
+                            errors.append(f"FTS5 temp copy failed: {exc}")
+        except OSError as exc:
+            errors.append(f"Failed to open boresight.db safely: {exc}")
         finally:
-            ro_conn.close()
-
-        # Only execute FTS5 write integrity-checks on temp copy if schema allowlist passed
-        if not schema_violations:
-            with tempfile.TemporaryDirectory(prefix="boresight_verify_") as td:
-                tmp_db = Path(td) / "check.db"
-                shutil.copy2(db_file, tmp_db)
-                rw_tmp = sqlite3.connect(str(tmp_db))
-                try:
-                    rw_tmp.execute("PRAGMA trusted_schema = OFF;")
-                    db_checks["fts5"] = _run_fts_integrity_checks(rw_tmp)
-                except Exception as exc:
-                    errors.append(f"FTS5 integrity-check failed: {exc}")
-                finally:
-                    rw_tmp.close()
+            if db_fd is not None:
+                os.close(db_fd)
     else:
         errors.append("Missing boresight.db")
 
@@ -1703,10 +2081,21 @@ def _extract_pack_archive(
                 file_count += 1
                 if file_count > MAX_IMPORT_ARCHIVE_FILES:
                     raise ValueError("Pack archive exceeds maximum member file count.")
-                # Reject symlinks stored in zip unix external_attr (0o120000)
+                # Reject ALL non-regular unix modes (symlinks 0o120000, FIFOs 0o010000,
+                # char devices 0o020000, block devices 0o060000, sockets 0o140000)
                 unix_mode = (info.external_attr >> 16) & 0o170000
                 if unix_mode == 0o120000:
                     raise ValueError(f"Symlinks are forbidden in pack archive: {info.filename!r}")
+                if unix_mode != 0:
+                    if info.is_dir():
+                        if unix_mode != 0o040000:
+                            raise ValueError(
+                                f"Non-directory unix mode ({oct(unix_mode)}) forbidden in pack archive: {info.filename!r}"
+                            )
+                    elif unix_mode != 0o100000:
+                        raise ValueError(
+                            f"Non-regular file mode ({oct(unix_mode)}) forbidden in pack archive: {info.filename!r}"
+                        )
                 rel = _validate_archive_member_name(info.filename)
                 if rel == Path("."):
                     continue
@@ -1735,7 +2124,8 @@ def _extract_pack_archive(
                 total_extracted += written
     elif name_low.endswith((".tar.gz", ".tgz", ".tar")):
         with tarfile.open(archive_path, "r:*") as tf:
-            for member in tf.getmembers():
+            # Stream tar headers lazily to prevent header-flood OOM before member-count cap
+            while (member := tf.next()) is not None:
                 file_count += 1
                 if file_count > MAX_IMPORT_ARCHIVE_FILES:
                     raise ValueError("Pack archive exceeds maximum member file count.")
@@ -1781,56 +2171,143 @@ def _extract_pack_archive(
     )
 
 
-def _atomic_restore_sqlite(src_db: Path, dst_db: Path) -> None:
-    """Atomically copy `src_db` to `dst_db`, enable WAL mode, verify integrity, and swap cleanly."""
-    dst_db.parent.mkdir(parents=True, exist_ok=True)
-    tmp_dst = dst_db.parent / f".{dst_db.name}.import.{os.getpid()}.tmp"
-    shutil.copy2(src_db, tmp_dst)
+def _stage_validated_sqlite(src_db: Path, target_dir: Path, name_prefix: str) -> Path:
+    """Stage `src_db` into a unique O_EXCL temp file in `target_dir`, audit under trusted_schema=OFF, and fsync."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        dir=str(target_dir),
+        prefix=f".{name_prefix}.restore.",
+        suffix=".tmp",
+        delete=False,
+    ) as tf:
+        tmp_dst = Path(tf.name)
     try:
-        conn = sqlite3.connect(str(tmp_dst), timeout=30.0)
+        shutil.copy2(src_db, tmp_dst)
+        conn = sqlite3.connect(str(tmp_dst), timeout=30.0, isolation_level=None)
         try:
-            conn.execute("PRAGMA journal_mode = WAL;")
-            conn.execute("PRAGMA synchronous = NORMAL;")
-            conn.execute("PRAGMA foreign_keys = ON;")
+            # ALWAYS disable trusted_schema BEFORE integrity_check or schema inspection
+            conn.execute("PRAGMA trusted_schema = OFF;")
+            violations = _audit_sqlite_schema_allowlist(conn)
+            if violations:
+                raise RuntimeError(
+                    f"Restored DB failed schema allowlist: {'; '.join(violations[:10])}"
+                )
             ic = conn.execute("PRAGMA integrity_check;").fetchone()[0]
             if ic != "ok":
                 raise RuntimeError(f"Restored DB failed integrity_check: {ic}")
+            # Keep staged file in DELETE journal mode so bytes 18-19 are (1, 1) during swap;
+            # SQLite will never replay stale -wal frames onto the swapped file before WAL re-enable.
+            conn.execute("PRAGMA journal_mode = DELETE;")
         finally:
             conn.close()
-
-        if dst_db.exists():
-            for sc in (Path(f"{dst_db}-wal"), Path(f"{dst_db}-shm")):
-                if sc.exists():
-                    sc.unlink()
-        os.replace(tmp_dst, dst_db)
-    except Exception:
-        tmp_dst.unlink(missing_ok=True)
-        raise
-    finally:
         for sc in (Path(f"{tmp_dst}-wal"), Path(f"{tmp_dst}-shm")):
-            if sc.exists():
-                sc.unlink()
+            sc.unlink(missing_ok=True)
+        _fsync_file(tmp_dst)
+        return tmp_dst
+    except Exception:
+        for sc in (tmp_dst, Path(f"{tmp_dst}-wal"), Path(f"{tmp_dst}-shm")):
+            sc.unlink(missing_ok=True)
+        raise
 
 
-def _atomic_write_secret_file(src_file: Path, dst_file: Path, mode: int = 0o600) -> None:
-    """Atomically install a sensitive key file with strict `0600` permissions."""
-    dst_file.parent.mkdir(parents=True, exist_ok=True)
-    raw = src_file.read_bytes()
-    tmp_dst = dst_file.parent / f".{dst_file.name}.restore.{os.getpid()}.tmp"
-    fd = os.open(str(tmp_dst), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), mode)
+def _finalize_wal_post_swap(dst_db: Path) -> None:
+    """Clean orphaned sidecars AFTER swap and re-enable WAL mode safely."""
+    for sc in (Path(f"{dst_db}-wal"), Path(f"{dst_db}-shm")):
+        sc.unlink(missing_ok=True)
+    conn = sqlite3.connect(str(dst_db), timeout=30.0)
     try:
-        os.write(fd, raw)
+        conn.execute("PRAGMA trusted_schema = OFF;")
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA foreign_keys = ON;")
     finally:
-        os.close(fd)
+        conn.close()
+    _fsync_dir(dst_db.parent)
+
+
+def _atomic_restore_sqlite(src_db: Path, dst_db: Path, *, acquire_lock: bool = True) -> None:
+    """Atomically stage, verify (`trusted_schema=OFF`), fsync, lock, and swap `src_db` -> `dst_db`.
+
+    NEVER unlinks live `-wal`/`-shm` prior to `os.replace()`.
+    """
+    dst_db.parent.mkdir(parents=True, exist_ok=True)
+
+    def _do_swap() -> None:
+        tmp_dst = _stage_validated_sqlite(src_db, dst_db.parent, dst_db.name)
+        rollback_path: Optional[Path] = None
+        try:
+            if dst_db.is_file():
+                with tempfile.NamedTemporaryFile(
+                    dir=str(dst_db.parent),
+                    prefix=f".{dst_db.name}.rollback.",
+                    suffix=".bak",
+                    delete=False,
+                ) as rf:
+                    rollback_path = Path(rf.name)
+                shutil.copy2(dst_db, rollback_path)
+                _fsync_file(rollback_path)
+
+            # Swap staged DELETE-mode DB directly without touching live -wal/-shm first!
+            os.replace(tmp_dst, dst_db)
+            _finalize_wal_post_swap(dst_db)
+        except Exception:
+            tmp_dst.unlink(missing_ok=True)
+            if rollback_path is not None and rollback_path.is_file():
+                try:
+                    os.replace(rollback_path, dst_db)
+                    _fsync_dir(dst_db.parent)
+                except OSError:
+                    pass
+            raise
+        finally:
+            if rollback_path is not None:
+                rollback_path.unlink(missing_ok=True)
+
+    if acquire_lock:
+        with _restore_file_lock(dst_db.parent):
+            _do_swap()
+    else:
+        _do_swap()
+
+
+def _stage_secret_file(src_file: Path, target_dir: Path, name_prefix: str, mode: int = 0o600) -> Path:
+    """Stage a sensitive key file using O_EXCL unique NamedTemporaryFile with 0600 mode and fsync."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    raw = src_file.read_bytes()
+    with tempfile.NamedTemporaryFile(
+        dir=str(target_dir),
+        prefix=f".{name_prefix}.restore.",
+        suffix=".tmp",
+        delete=False,
+    ) as tf:
+        tmp_dst = Path(tf.name)
+        try:
+            os.chmod(tmp_dst, mode)
+        except OSError:
+            pass
+        tf.write(raw)
+        tf.flush()
+        os.fsync(tf.fileno())
     try:
         os.chmod(tmp_dst, mode)
     except OSError:
         pass
-    os.replace(tmp_dst, dst_file)
+    return tmp_dst
+
+
+def _atomic_write_secret_file(src_file: Path, dst_file: Path, mode: int = 0o600) -> None:
+    """Atomically install a sensitive key file with strict `0600` permissions and fsync."""
+    tmp_dst = _stage_secret_file(src_file, dst_file.parent, dst_file.name, mode=mode)
     try:
-        os.chmod(dst_file, mode)
-    except OSError:
-        pass
+        os.replace(tmp_dst, dst_file)
+        try:
+            os.chmod(dst_file, mode)
+        except OSError:
+            pass
+        _fsync_dir(dst_file.parent)
+    except Exception:
+        tmp_dst.unlink(missing_ok=True)
+        raise
 
 
 def import_pack(
@@ -1845,8 +2322,13 @@ def import_pack(
 ) -> Dict[str, Any]:
     """Verify a Portable Knowledge Pack directory or `.tar.gz`/`.tgz`/`.zip` archive and restore `boresight.db` + assets atomically."""
     src_path = Path(pack_dir).expanduser().resolve()
+    dst_db_preview = Path(target_db_path).expanduser().resolve()
     if src_path.is_file():
-        with tempfile.TemporaryDirectory(prefix="boresight_import_") as td:
+        work_base = _resolve_work_dir(fallback_dir=dst_db_preview.parent)
+        with tempfile.TemporaryDirectory(
+            prefix="boresight_import_",
+            dir=str(work_base) if work_base is not None else None,
+        ) as td:
             extracted_dir = _extract_pack_archive(src_path, Path(td))
             res = import_pack(
                 extracted_dir,
@@ -1865,7 +2347,7 @@ def import_pack(
         raise RuntimeError(f"Refusing to import invalid pack: {ver['errors']}")
 
     src_db = src_path / "boresight.db"
-    dst_db = Path(target_db_path).resolve()
+    dst_db = dst_db_preview
     if dst_db.exists() and not overwrite:
         raise FileExistsError(f"Target DB already exists (pass overwrite=True): {dst_db}")
 
@@ -1981,7 +2463,11 @@ def backup_state(
         else (db_p.parent / "logos")
     )
 
-    with tempfile.TemporaryDirectory(prefix="boresight_backup_") as td:
+    work_base = _resolve_work_dir(fallback_dir=dest_p.parent)
+    with tempfile.TemporaryDirectory(
+        prefix="boresight_backup_",
+        dir=str(work_base) if work_base is not None else None,
+    ) as td:
         staging = Path(td)
 
         # 1. Online backup of main corpus DB (keeping ALL private data intact)
@@ -2054,7 +2540,13 @@ def backup_state(
 
         # 6. Package atomically into `.tar.gz`, preserving `0600` on keys and archive when keys included
         has_sensitive = has_receipt_key or has_receipt_keyring
-        tmp_archive = dest_p.parent / f".{dest_p.name}.{os.getpid()}.tmp"
+        with tempfile.NamedTemporaryFile(
+            dir=str(dest_p.parent),
+            prefix=f".{dest_p.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf_arc:
+            tmp_archive = Path(tf_arc.name)
         try:
             with tarfile.open(tmp_archive, "w:gz") as tf:
                 tf.add(manifest_path, arcname="backup_manifest.json")
@@ -2065,6 +2557,7 @@ def backup_state(
                         ti.mode = 0o600
                     with fp.open("rb") as fh:
                         tf.addfile(ti, fh)
+            _fsync_file(tmp_archive)
             if has_sensitive:
                 try:
                     os.chmod(tmp_archive, 0o600)
@@ -2076,12 +2569,15 @@ def backup_state(
                     os.chmod(dest_p, 0o600)
                 except OSError:
                     pass
+            _fsync_dir(dest_p.parent)
         except Exception:
             tmp_archive.unlink(missing_ok=True)
             raise
 
     return {
+        "ok": True,
         "backed_up": True,
+        "archive": str(dest_p),
         "archive_path": str(dest_p),
         "archive_bytes": dest_p.stat().st_size,
         "archive_sha256": _sha256_file(dest_p),
@@ -2152,83 +2648,157 @@ def restore_state(
         else (dst_db.parent / "logos")
     )
 
-    with tempfile.TemporaryDirectory(prefix="boresight_restore_") as td:
-        extracted = _extract_pack_archive(
-            arch_p,
-            Path(td),
-            required_manifest="backup_manifest.json",
-        )
-        manifest_path = extracted / "backup_manifest.json"
-        actual_manifest_sha256 = _sha256_file(manifest_path)
+    work_base = _resolve_work_dir(fallback_dir=dst_db.parent)
+    with _restore_file_lock(dst_db.parent):
+        with tempfile.TemporaryDirectory(
+            prefix="boresight_restore_",
+            dir=str(work_base) if work_base is not None else None,
+        ) as td:
+            extracted = _extract_pack_archive(
+                arch_p,
+                Path(td),
+                required_manifest="backup_manifest.json",
+            )
+            manifest_path = extracted / "backup_manifest.json"
+            actual_manifest_sha256 = _sha256_file(manifest_path)
 
-        if expected_manifest_sha256 is not None:
-            exp_sha = expected_manifest_sha256.strip().lower()
-            if not hmac.compare_digest(actual_manifest_sha256.lower(), exp_sha):
-                raise RuntimeError(
-                    f"Backup manifest SHA-256 mismatch: expected {exp_sha}, got {actual_manifest_sha256}"
+            if expected_manifest_sha256 is not None:
+                exp_sha = expected_manifest_sha256.strip().lower()
+                if not hmac.compare_digest(actual_manifest_sha256.lower(), exp_sha):
+                    raise RuntimeError(
+                        f"Backup manifest SHA-256 mismatch: expected {exp_sha}, got {actual_manifest_sha256}"
+                    )
+
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if manifest.get("schema") != "boresight-state-backup-v1":
+                raise ValueError(f"Unsupported backup manifest schema: {manifest.get('schema')!r}")
+            files_spec: Dict[str, Dict[str, Any]] = manifest.get("files") or {}
+            if not files_spec or "boresight.db" not in files_spec:
+                raise ValueError("backup_manifest.json is missing required boresight.db entry")
+
+            verified_files, _unmanifested, file_errors = _verify_directory_manifest_files(
+                extracted, files_spec, manifest_filename="backup_manifest.json"
+            )
+            if file_errors:
+                raise RuntimeError(f"Refusing to restore invalid backup: {file_errors}")
+
+            src_db = extracted / "boresight.db"
+            src_state = extracted / "state" / "boresight_state.db"
+            src_key = extracted / "keys" / ".receipt_key"
+            src_keyring = extracted / "keys" / ".receipt_keys.json"
+
+            # Refuse overwrite unless explicitly authorized BEFORE touching any destination file
+            if not overwrite:
+                if dst_db.exists():
+                    raise FileExistsError(f"Target DB already exists (pass overwrite=True): {dst_db}")
+                if src_state.is_file() and dst_state.exists():
+                    raise FileExistsError(f"Target state DB already exists (pass overwrite=True): {dst_state}")
+                if src_key.is_file() and dst_key.exists():
+                    raise FileExistsError(f"Target receipt key already exists (pass overwrite=True): {dst_key}")
+                if src_keyring.is_file() and dst_keyring.exists():
+                    raise FileExistsError(
+                        f"Target receipt keyring already exists (pass overwrite=True): {dst_keyring}"
+                    )
+
+            # Verify SQLite snapshots under trusted_schema=OFF BEFORE staging/replacing destination files
+            _verify_backup_sqlite(src_db)
+            if src_state.is_file():
+                _verify_backup_sqlite(src_state)
+
+            # Pre-stage ALL files (SQLite DBs + 0600 keys) into unique temp files in target dirs
+            # and build a rollback journal so a mid-restore failure NEVER causes split-brain state!
+            staged_ops: List[Tuple[Path, Path, bool, Optional[int]]] = []
+            # Each tuple: (staged_tmp, final_dst, is_sqlite, chmod_mode)
+            rollback_journal: List[Tuple[Path, Optional[Path]]] = []
+            swapped_targets: List[Path] = []
+            restored_state: Optional[str] = None
+            restored_key: Optional[str] = None
+            restored_keyring: Optional[str] = None
+
+            try:
+                staged_ops.append((_stage_validated_sqlite(src_db, dst_db.parent, dst_db.name), dst_db, True, None))
+                if src_state.is_file():
+                    staged_ops.append(
+                        (_stage_validated_sqlite(src_state, dst_state.parent, dst_state.name), dst_state, True, None)
+                    )
+                    restored_state = str(dst_state)
+                if src_key.is_file():
+                    staged_ops.append((_stage_secret_file(src_key, dst_key.parent, dst_key.name, 0o600), dst_key, False, 0o600))
+                    restored_key = str(dst_key)
+                if src_keyring.is_file():
+                    staged_ops.append(
+                        (
+                            _stage_secret_file(src_keyring, dst_keyring.parent, dst_keyring.name, 0o600),
+                            dst_keyring,
+                            False,
+                            0o600,
+                        )
+                    )
+                    restored_keyring = str(dst_keyring)
+
+                # Capture rollback snapshots for all pre-existing destination files
+                for _staged, final_dst, _is_db, _mode in staged_ops:
+                    if final_dst.is_file():
+                        with tempfile.NamedTemporaryFile(
+                            dir=str(final_dst.parent),
+                            prefix=f".{final_dst.name}.rollback.",
+                            suffix=".bak",
+                            delete=False,
+                        ) as rf:
+                            rb_path = Path(rf.name)
+                        shutil.copy2(final_dst, rb_path)
+                        _fsync_file(rb_path)
+                        rollback_journal.append((final_dst, rb_path))
+                    else:
+                        rollback_journal.append((final_dst, None))
+
+                # Perform atomic swaps (NEVER unlinking live -wal/-shm prior to os.replace!)
+                sqlite_swapped: List[Path] = []
+                for staged_tmp, final_dst, is_db, chmod_mode in staged_ops:
+                    os.replace(staged_tmp, final_dst)
+                    swapped_targets.append(final_dst)
+                    if chmod_mode is not None:
+                        try:
+                            os.chmod(final_dst, chmod_mode)
+                        except OSError:
+                            pass
+                    if is_db:
+                        sqlite_swapped.append(final_dst)
+
+                # Post-swap WAL finalization + dir fsync
+                for db_target in sqlite_swapped:
+                    _finalize_wal_post_swap(db_target)
+                for _staged, final_dst, is_db, _mode in staged_ops:
+                    if not is_db:
+                        _fsync_dir(final_dst.parent)
+
+                restored_assets = _restore_assets_from_staging(
+                    extracted,
+                    subdomains_dst=dst_subdomains,
+                    logos_dst=dst_logos,
                 )
-
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if manifest.get("schema") != "boresight-state-backup-v1":
-            raise ValueError(f"Unsupported backup manifest schema: {manifest.get('schema')!r}")
-        files_spec: Dict[str, Dict[str, Any]] = manifest.get("files") or {}
-        if not files_spec or "boresight.db" not in files_spec:
-            raise ValueError("backup_manifest.json is missing required boresight.db entry")
-
-        verified_files, _unmanifested, file_errors = _verify_directory_manifest_files(
-            extracted, files_spec, manifest_filename="backup_manifest.json"
-        )
-        if file_errors:
-            raise RuntimeError(f"Refusing to restore invalid backup: {file_errors}")
-
-        src_db = extracted / "boresight.db"
-        src_state = extracted / "state" / "boresight_state.db"
-        src_key = extracted / "keys" / ".receipt_key"
-        src_keyring = extracted / "keys" / ".receipt_keys.json"
-
-        # Refuse overwrite unless explicitly authorized BEFORE touching any destination file
-        if not overwrite:
-            if dst_db.exists():
-                raise FileExistsError(f"Target DB already exists (pass overwrite=True): {dst_db}")
-            if src_state.is_file() and dst_state.exists():
-                raise FileExistsError(f"Target state DB already exists (pass overwrite=True): {dst_state}")
-            if src_key.is_file() and dst_key.exists():
-                raise FileExistsError(f"Target receipt key already exists (pass overwrite=True): {dst_key}")
-            if src_keyring.is_file() and dst_keyring.exists():
-                raise FileExistsError(
-                    f"Target receipt keyring already exists (pass overwrite=True): {dst_keyring}"
-                )
-
-        # Verify SQLite snapshots BEFORE replacing destination files
-        _verify_backup_sqlite(src_db)
-        if src_state.is_file():
-            _verify_backup_sqlite(src_state)
-
-        # Atomically restore corpus DB + optional state DB + strict 0600 keys + assets
-        _atomic_restore_sqlite(src_db, dst_db)
-
-        restored_state: Optional[str] = None
-        if src_state.is_file():
-            _atomic_restore_sqlite(src_state, dst_state)
-            restored_state = str(dst_state)
-
-        restored_key: Optional[str] = None
-        if src_key.is_file():
-            _atomic_write_secret_file(src_key, dst_key, mode=0o600)
-            restored_key = str(dst_key)
-
-        restored_keyring: Optional[str] = None
-        if src_keyring.is_file():
-            _atomic_write_secret_file(src_keyring, dst_keyring, mode=0o600)
-            restored_keyring = str(dst_keyring)
-
-        restored_assets = _restore_assets_from_staging(
-            extracted,
-            subdomains_dst=dst_subdomains,
-            logos_dst=dst_logos,
-        )
+            except Exception:
+                # Roll back all already-swapped files atomically from rollback journal
+                for final_dst, rb_path in reversed(rollback_journal):
+                    if final_dst in swapped_targets:
+                        try:
+                            if rb_path is not None and rb_path.is_file():
+                                os.replace(rb_path, final_dst)
+                            else:
+                                final_dst.unlink(missing_ok=True)
+                            _fsync_dir(final_dst.parent)
+                        except OSError:
+                            pass
+                raise
+            finally:
+                for staged_tmp, _final_dst, _is_db, _mode in staged_ops:
+                    staged_tmp.unlink(missing_ok=True)
+                for _final_dst, rb_path in rollback_journal:
+                    if rb_path is not None:
+                        rb_path.unlink(missing_ok=True)
 
     return {
+        "ok": True,
         "restored": True,
         "archive_path": str(arch_p),
         "manifest_sha256": actual_manifest_sha256,

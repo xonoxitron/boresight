@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
@@ -560,7 +561,12 @@ def _events_affect_version(version: str, events: Sequence[Dict[str, Any]]) -> bo
 
 
 def osv_version_affected(version: str, affected_ranges: Any) -> bool:
-    """Return True if `version` falls inside any OSV.dev affected range specification."""
+    """Return True if `version` falls inside any OSV.dev affected range specification.
+
+    Accepts BOTH:
+    - canonical list of OSV range dicts / flat dicts / version strings, AND
+    - structured dict `{"ranges": [...], "versions": [...]}` (or single range dict).
+    """
     ver = (version or "").strip()
     if not ver:
         return False
@@ -570,6 +576,23 @@ def osv_version_affected(version: str, affected_ranges: Any) -> bool:
             ranges = json.loads(ranges)
         except Exception:
             return False
+
+    if isinstance(ranges, dict):
+        # Explicit enumerated `versions` list on the wrapper object
+        versions = ranges.get("versions")
+        if isinstance(versions, list) and any(
+            isinstance(v, str) and compare_semver(ver, v) == 0 for v in versions
+        ):
+            return True
+        # Wrapped `ranges` array
+        inner_ranges = ranges.get("ranges")
+        if isinstance(inner_ranges, list) and osv_version_affected(ver, inner_ranges):
+            return True
+        # Single range dict directly containing `events` or flat bounds
+        if "events" in ranges or any(k in ranges for k in ("introduced", "fixed", "last_affected")):
+            return osv_version_affected(ver, [ranges])
+        return False
+
     if not isinstance(ranges, list):
         return False
 
@@ -585,6 +608,10 @@ def osv_version_affected(version: str, affected_ranges: Any) -> bool:
         if isinstance(versions, list) and any(
             isinstance(v, str) and compare_semver(ver, v) == 0 for v in versions
         ):
+            return True
+        # Nested wrapper dict inside list
+        nested_ranges = entry.get("ranges")
+        if isinstance(nested_ranges, list) and osv_version_affected(ver, nested_ranges):
             return True
         # Standard OSV.dev `events` list
         events = entry.get("events")
@@ -607,6 +634,90 @@ def osv_version_affected(version: str, affected_ranges: Any) -> bool:
             else:
                 return True
     return False
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python Offline CVSS 3.0 / 3.1 Base Score Calculator (FIRST.org spec)
+# ---------------------------------------------------------------------------
+
+_CVSS3_AV = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.20}
+_CVSS3_AC = {"L": 0.77, "H": 0.44}
+_CVSS3_PR_U = {"N": 0.85, "L": 0.62, "H": 0.27}
+_CVSS3_PR_C = {"N": 0.85, "L": 0.68, "H": 0.50}
+_CVSS3_UI = {"N": 0.85, "R": 0.62}
+_CVSS3_CIA = {"N": 0.0, "L": 0.22, "H": 0.56}
+_CVSS3_PREFIX_RE = re.compile(r"^CVSS:(3\.[01])/(.*)$", re.I)
+
+
+def _cvss31_roundup(val: float) -> float:
+    """Exact FIRST.org CVSS v3.1 Appendix A integer-scaled Roundup."""
+    int_input = round(val * 100000.0)
+    if (int_input % 10000) == 0:
+        return int_input / 100000.0
+    return (math.floor(int_input / 10000.0) + 1.0) / 10.0
+
+
+def _cvss30_roundup(val: float) -> float:
+    """FIRST.org CVSS v3.0 Roundup."""
+    return math.ceil(round(val, 10) * 10.0) / 10.0
+
+
+def compute_cvss_base_score(vector: str) -> Optional[float]:
+    """Compute numeric CVSS 3.0 / 3.1 Base Score (0.0..10.0) offline from a vector string.
+
+    Returns `None` if `vector` is empty, unsupported, or missing mandatory base metrics.
+    """
+    raw = (vector or "").strip()
+    if not raw or len(raw) > 256:
+        return None
+    m = _CVSS3_PREFIX_RE.match(raw)
+    if not m:
+        return None
+    ver = m.group(1)
+    body = m.group(2)
+    metrics: Dict[str, str] = {}
+    for part in body.split("/"):
+        if ":" not in part:
+            return None
+        k, v = part.split(":", 1)
+        k_up = k.strip().upper()
+        v_up = v.strip().upper()
+        if not k_up or not v_up:
+            return None
+        metrics[k_up] = v_up
+
+    scope = metrics.get("S")
+    if scope not in ("U", "C"):
+        return None
+    av = _CVSS3_AV.get(metrics.get("AV", ""))
+    ac = _CVSS3_AC.get(metrics.get("AC", ""))
+    pr_tbl = _CVSS3_PR_C if scope == "C" else _CVSS3_PR_U
+    pr = pr_tbl.get(metrics.get("PR", ""))
+    ui = _CVSS3_UI.get(metrics.get("UI", ""))
+    c = _CVSS3_CIA.get(metrics.get("C", ""))
+    i = _CVSS3_CIA.get(metrics.get("I", ""))
+    a = _CVSS3_CIA.get(metrics.get("A", ""))
+    if None in (av, ac, pr, ui, c, i, a):
+        return None
+
+    iss = 1.0 - ((1.0 - float(c)) * (1.0 - float(i)) * (1.0 - float(a)))
+    if scope == "U":
+        impact = 6.42 * iss
+    else:
+        impact = 7.52 * (iss - 0.029) - 3.25 * ((iss - 0.02) ** 15)
+
+    if impact <= 0.0:
+        return 0.0
+
+    exploitability = 8.22 * float(av) * float(ac) * float(pr) * float(ui)
+    if scope == "U":
+        raw_score = min(impact + exploitability, 10.0)
+    else:
+        raw_score = min(1.08 * (impact + exploitability), 10.0)
+
+    if ver == "3.0":
+        return _cvss30_roundup(raw_score)
+    return _cvss31_roundup(raw_score)
 
 
 def match_osv_advisories(
@@ -656,7 +767,7 @@ def match_osv_advisories(
     ver_clean = (version or "").strip() or None
     for r in rows:
         try:
-            ranges = json.loads(r["affected_ranges"] or "[]")
+            ranges: Any = json.loads(r["affected_ranges"] or "[]")
         except Exception:
             ranges = []
         if ver_clean is not None and not osv_version_affected(ver_clean, ranges):
@@ -673,6 +784,9 @@ def match_osv_advisories(
             refs = json.loads(r["refs_json"] or "[]")
         except Exception:
             refs = []
+        cvss_val = r["cvss"]
+        if cvss_val is None and isinstance(r["severity"], str) and r["severity"].upper().startswith("CVSS:3."):
+            cvss_val = compute_cvss_base_score(r["severity"])
         out.append(
             {
                 "id": r["id"],
@@ -682,7 +796,7 @@ def match_osv_advisories(
                 "summary": r["summary"],
                 "details": r["details"],
                 "severity": r["severity"],
-                "cvss": r["cvss"],
+                "cvss": cvss_val,
                 "affected_ranges": ranges,
                 "fixed_versions": fixed_versions,
                 "published": r["published"],

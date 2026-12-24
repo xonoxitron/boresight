@@ -22,7 +22,7 @@ export BORESIGHT_OFFLINE=1
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy || true
 
 BUILD_DOCKER=0
-IMAGE_TAG="boresight:0.4.0-local"
+IMAGE_TAG="boresight:0.5.0-local"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -132,7 +132,7 @@ if [[ -f "$SVC" && -f "$REFRESH_SVC" && -f "$REFRESH_TMR" ]]; then
   require_pattern "$SVC" '^RestrictNamespaces=yes$' "boresight.service sets RestrictNamespaces=yes"
   require_pattern "$SVC" '^IPAddressDeny=any$' "boresight.service enforces IPAddressDeny=any"
   require_pattern "$SVC" '^IPAddressAllow=localhost$' "boresight.service allows localhost only"
-  require_pattern "$SVC" '^TasksMax=64$' "boresight.service caps TasksMax=64"
+  require_pattern "$SVC" '^TasksMax=256$' "boresight.service caps TasksMax=256"
   require_pattern "$SVC" '^SystemCallFilter=@system-service$' "boresight.service enables seccomp @system-service filter"
   require_pattern "$SVC" '^UMask=0077$' "boresight.service sets UMask=0077"
   require_pattern "$REFRESH_SVC" '^Type=oneshot$' "boresight-refresh.service uses oneshot offline sync"

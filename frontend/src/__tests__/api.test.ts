@@ -1,11 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  authFetch,
   clearApiToken,
+  formatDoctorDetail,
+  formatPolicyViolation,
   getGraph,
+  getSystemDoctor,
   getSystemHealth,
   invalidateClientCache,
   onAuthRequired,
   runEnrich,
+  runEnrichDiff,
   runTriage,
   setApiToken,
   streamSsePost,
@@ -174,5 +179,200 @@ describe("api.ts auth token propagation, cache invalidation & response normalize
     expect(out.duplicate_risk).toBeCloseTo(0.25, 4);
     expect(out.program_profile?.valid_rate).toBeCloseTo(0.8, 4);
     expect(out.program_profile?.duplicate_rate).toBeCloseTo(0.12, 4);
+  });
+
+  it("formats structured doctor details and enrich/diff policy violations without [object Object]", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        ok: true,
+        profile: "full",
+        version: "0.5.0",
+        checks: [
+          {
+            check: "asmie_v0.4.0",
+            ok: true,
+            critical: true,
+            detail: { lib_path: "libasmie.so", threads: 6, kv_dtype: "i8", cpu: { arch: "x86_64", avx2: true } },
+          },
+          {
+            check: "sqlite_fts5",
+            ok: true,
+            critical: true,
+            detail: { quick_check: "ok", fts_tables: 6, reports: 15316 },
+          },
+        ],
+      }),
+    );
+
+    const doc = await getSystemDoctor({ fast: true });
+    expect(doc.checks).toHaveLength(2);
+    for (const c of doc.checks) {
+      expect(c.detail).not.toContain("[object Object]");
+      expect(c.detail.length).toBeGreaterThan(5);
+      expect(c.rawDetail).toBeTruthy();
+    }
+    expect(doc.checks[0].detail).toContain("threads=6");
+    expect(doc.checks[0].detail).toContain("kv_dtype=i8");
+    expect(doc.checks[1].detail).toContain("reports=15316");
+    expect(formatDoctorDetail({ nested: { a: 1, b: "ok" } })).not.toContain("[object Object]");
+
+    // Enrich with structured policy_violations dicts + osv_advisories + bypasses
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        summary: {
+          total_findings: 1,
+          raw_input_findings: 1,
+          truncated: false,
+          policy_passed: false,
+          fail_on: "kev",
+        },
+        policy_violations: [
+          {
+            rule_id: "CVE-2024-3400",
+            title: "PAN-OS Command Injection",
+            priority: "P0-KEV",
+            severity: "critical",
+            target: "https://vpn.edge.example",
+            reason: "CISA KEV active or EPSS above threshold",
+          },
+        ],
+        findings: [
+          {
+            title: "PAN-OS Command Injection",
+            severity: "critical",
+            kev_active: true,
+            cves: ["CVE-2024-3400"],
+            osv_advisories: [
+              {
+                id: "GHSA-xxxx-yyyy-zzzz",
+                ecosystem: "PyPI",
+                package: "requests",
+                aliases: ["CVE-2024-3400"],
+                summary: "Credential leak on redirect",
+                severity: "high",
+                cvss: 7.5,
+                fixed_versions: ["2.32.0"],
+              },
+            ],
+            bypasses: [
+              {
+                id: 889911,
+                title: "Bypassed WAF filter via double URL encoding",
+                program: "Acme",
+                got_past: ["waf", "url-filter"],
+              },
+            ],
+          },
+        ],
+      }),
+    );
+
+    const enr = await runEnrich({ content: "{}", fail_on: "kev" });
+    expect(enr.policy_violations).toHaveLength(1);
+    expect(enr.policy_violations[0]).not.toContain("[object Object]");
+    expect(enr.policy_violations[0]).toContain("[P0-KEV]");
+    expect(enr.policy_violations[0]).toContain("PAN-OS Command Injection");
+    expect(enr.policy_violations[0]).toContain("CISA KEV active");
+    expect(enr.findings[0].osv_advisories?.[0].id).toBe("GHSA-xxxx-yyyy-zzzz");
+    expect(enr.findings[0].osv_advisories?.[0].fixed_versions).toEqual(["2.32.0"]);
+    expect(enr.findings[0].bypasses?.[0].id).toBe(889911);
+    expect(enr.findings[0].bypasses?.[0].got_past).toEqual(["waf", "url-filter"]);
+    expect(formatPolicyViolation({ priority: "P1", title: "SSRF", reason: "severity=high" })).toBe(
+      "[P1] SSRF: severity=high",
+    );
+  });
+
+  it("normalizes runEnrichDiff escalation deltas (previous_priority/severity/kev) and policy_violations", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        summary: {
+          new_count: 0,
+          escalated_count: 1,
+          fixed_count: 0,
+          persisting_count: 0,
+          policy_passed: false,
+        },
+        policy_violations: [
+          {
+            priority: "P0-KEV",
+            title: "Apache Traversal",
+            reason: "CISA KEV active",
+          },
+        ],
+        new: [],
+        escalated: [
+          {
+            fingerprint: "fp_1234",
+            title: "Apache Traversal",
+            priority: "P0-KEV",
+            effective_severity: "critical",
+            kev_active: true,
+            previous_priority: "P2-MED",
+            previous_severity: "medium",
+            previous_kev_active: false,
+            epss_delta: 0.42,
+          },
+        ],
+        persisting: [],
+        fixed: [],
+        markdown: "# Diff",
+      }),
+    );
+
+    const diff = await runEnrichDiff({
+      baseline: "{}",
+      current: "{}",
+      fail_on: "kev",
+      fail_on_new: false,
+    });
+    expect(diff.policy_passed).toBe(false);
+    expect(diff.policy_violations[0]).not.toContain("[object Object]");
+    expect(diff.policy_violations[0]).toContain("[P0-KEV] Apache Traversal: CISA KEV active");
+    expect(diff.items).toHaveLength(1);
+    const esc = diff.items[0];
+    expect(esc.previous_priority).toBe("P2-MED");
+    expect(esc.previous_severity).toBe("medium");
+    expect(esc.previous_kev_active).toBe(false);
+    expect(esc.reason).toContain("P2-MED -> P0");
+    expect(esc.reason).toContain("sev medium -> critical");
+    expect(esc.reason).toContain("added to CISA KEV");
+  });
+
+  it("forwards cvss_vector and cvss_score in runTriage and detects 403 scope challenges in authFetch", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        mode: "deterministic",
+        template: "h1",
+        duplicate_risk: 10,
+        informative_risk: 5,
+        predicted_class: "SSRF",
+        predicted_severity: "critical",
+        nearest_neighbors: [],
+        impact_strengthening_steps: [],
+      }),
+    );
+
+    await runTriage({
+      title: "SSRF",
+      description: "Repro",
+      cvss_vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H",
+      cvss_score: 10.0,
+      template: "h1",
+    });
+    const sent = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
+    expect(sent.cvss_vector).toBe("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H");
+    expect(sent.cvss_score).toBe(10.0);
+
+    const authSpy = vi.fn();
+    const unsub = onAuthRequired(authSpy);
+    fetchMock.mockResolvedValueOnce(mockJsonResponse({ detail: "Token lacks required scope: admin" }, 403));
+    await authFetch("/api/subdomains?program=Shopify");
+    expect(authSpy).toHaveBeenCalledTimes(1);
+
+    // Read-only 403 must NOT trigger auth modal
+    fetchMock.mockResolvedValueOnce(mockJsonResponse({ detail: "Database is read-only" }, 403));
+    await authFetch("/api/subdomains?program=Shopify");
+    expect(authSpy).toHaveBeenCalledTimes(1);
+    unsub();
   });
 });

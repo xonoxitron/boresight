@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import Sheet from "@/components/Sheet";
 import { Meter, Sev } from "@/components/Bars";
+import PinToEngagementBtn from "@/components/PinToEngagementBtn";
 import { SkeletonLines } from "@/components/Skeleton";
 import { getCveDetail } from "@/lib/api";
 import { copyText } from "@/lib/export";
@@ -135,6 +136,23 @@ export default function CveDetailPage() {
         >
           Analyze {cve.id} in Workbench →
         </Link>
+        <PinToEngagementBtn
+          kind="cve"
+          title={`${cve.id}: ${cve.name || cve.title || product || "CVE Record"}`}
+          refId={cve.id}
+          contentMd={[
+            `# ${cve.id}: ${cve.name || cve.title || ""}`,
+            "",
+            `- **Severity**: ${cve.severity || "unknown"}${cve.cvss != null ? ` (CVSS ${cve.cvss})` : ""}`,
+            cve.epss != null ? `- **EPSS**: ${(cve.epss * 100).toFixed(2)}%` : null,
+            cve.kev ? "- **CISA KEV**: Exploited in the wild" : null,
+            cve.description ? `\n## Description\n\n${cve.description}` : null,
+            cve.template ? `\n## Verification\n\n\`\`\`bash\n${nucleiCmd}\n\`\`\`` : null,
+          ]
+            .filter((x): x is string => x !== null)
+            .join("\n")}
+          payload={{ id: cve.id, cvss: cve.cvss, epss: cve.epss, kev: Boolean(cve.kev), product }}
+        />
         <Link to={`/?lens=cves&cve=${encodeURIComponent(cve.id)}`}>Open on CVE Risk Matrix</Link>
         <a
           href={`https://nvd.nist.gov/vuln/detail/${encodeURIComponent(cve.id)}`}

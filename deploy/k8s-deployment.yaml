@@ -1,4 +1,4 @@
-# Boresight v0.4.0: Hardened Air-Gapped Kubernetes Deployment, Service & NetworkPolicy
+# Boresight v0.5.0: Hardened Air-Gapped Kubernetes Deployment, Service & NetworkPolicy
 #
 # Runs Boresight strictly offline (BORESIGHT_OFFLINE=1, BORESIGHT_READONLY=1) with:
 # - Non-root UID/GID 65532, readOnlyRootFilesystem: true, RuntimeDefault seccomp
@@ -15,9 +15,12 @@ metadata:
   name: boresight
   labels:
     app.kubernetes.io/name: boresight
-    app.kubernetes.io/version: "0.4.0"
+    app.kubernetes.io/version: "0.5.0"
     app.kubernetes.io/component: security-intelligence
 spec:
+  # Single replica recommended when using local MCP sessions, rate-limit buckets,
+  # or writable BORESIGHT_STATE_DB; scale replicas > 1 only in pure BORESIGHT_READONLY=1
+  # stateless search mode with sticky ingress or without persistent HTTP MCP sessions.
   replicas: 1
   selector:
     matchLabels:
@@ -26,8 +29,11 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: boresight
-        app.kubernetes.io/version: "0.4.0"
+        app.kubernetes.io/version: "0.5.0"
       annotations:
+        # When BORESIGHT_API_TOKEN or BORESIGHT_API_TOKENS is set, /metrics requires
+        # bearer auth: configure a dedicated read-scoped token Secret in your Prometheus
+        # ServiceMonitor (authorization.credentials) or set prometheus.io/scrape: "false".
         prometheus.io/scrape: "true"
         prometheus.io/port: "8787"
         prometheus.io/path: "/metrics"
@@ -42,7 +48,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: boresight
-          image: ghcr.io/xonoxitron/boresight:0.4.0
+          image: ghcr.io/xonoxitron/boresight:0.5.0
           imagePullPolicy: IfNotPresent
           args:
             - "serve"
@@ -62,6 +68,13 @@ spec:
               value: "/data/boresight.db"
             - name: BORESIGHT_MODELS_DIR
               value: "/data/models"
+            - name: BORESIGHT_WORK_DIR
+              value: "/tmp/boresight"
+            # Optional writable state overlay (uncomment with state-data PVC below):
+            # - name: BORESIGHT_STATE_DB
+            #   value: "/state/boresight-state.db"
+            # - name: BORESIGHT_WORK_DIR
+            #   value: "/state/work"
             - name: BORESIGHT_KV_DTYPE
               value: "i8"
             - name: BORESIGHT_LOG_FORMAT
@@ -122,15 +135,23 @@ spec:
               readOnly: true
             - name: tmp-dir
               mountPath: /tmp
+            # Optional writable state overlay PVC (persists receipts/sessions/engagements):
+            # - name: state-data
+            #   mountPath: /state
       volumes:
         - name: corpus-data
           persistentVolumeClaim:
             claimName: boresight-data-pvc
             readOnly: true
+        # Disk-backed 512Mi emptyDir avoids ENOSPC during verify-pack without
+        # consuming pod RAM limits.
         - name: tmp-dir
           emptyDir:
-            medium: Memory
-            sizeLimit: 64Mi
+            sizeLimit: 512Mi
+        # Optional writable state overlay PVC:
+        # - name: state-data
+        #   persistentVolumeClaim:
+        #     claimName: boresight-state-pvc
 ---
 apiVersion: v1
 kind: Service
@@ -138,7 +159,7 @@ metadata:
   name: boresight
   labels:
     app.kubernetes.io/name: boresight
-    app.kubernetes.io/version: "0.4.0"
+    app.kubernetes.io/version: "0.5.0"
 spec:
   type: ClusterIP
   selector:
@@ -155,7 +176,7 @@ metadata:
   name: boresight-offline-zero-egress
   labels:
     app.kubernetes.io/name: boresight
-    app.kubernetes.io/version: "0.4.0"
+    app.kubernetes.io/version: "0.5.0"
 spec:
   podSelector:
     matchLabels:
@@ -164,7 +185,21 @@ spec:
     - Ingress
     - Egress
   ingress:
-    - ports:
+    - # Restrict ingress to trusted internal ingress/monitoring namespaces in production:
+      # from:
+      #   - namespaceSelector:
+      #       matchLabels:
+      #         kubernetes.io/metadata.name: ingress-internal
+      #     podSelector:
+      #       matchLabels:
+      #         app.kubernetes.io/name: ingress-nginx
+      #   - namespaceSelector:
+      #       matchLabels:
+      #         kubernetes.io/metadata.name: monitoring
+      #     podSelector:
+      #       matchLabels:
+      #         app.kubernetes.io/name: prometheus
+      ports:
         - protocol: TCP
           port: 8787
   # Strictly deny all outbound egress from Boresight pods (100% air-gapped runtime)

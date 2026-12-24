@@ -189,6 +189,7 @@ export type ReceiptRecord = {
   session_id?: string | null;
   caller?: string;
   tool_name: string;
+  args?: Record<string, unknown>;
   args_json?: string;
   args_sha256?: string;
   result_sha256?: string;
@@ -272,6 +273,8 @@ export type TriageResponse = {
   rationale?: string;
   verdict_summary?: string;
   finding_draft_md?: string | null;
+  cvss_vector?: string | null;
+  cvss_score?: number | null;
   receipt?: ReceiptRecord | null;
   tok_per_sec?: number;
   latency_ms?: number;
@@ -308,6 +311,25 @@ export type HuntResponse = {
   receipt?: ReceiptRecord | null;
 };
 
+export type OsvAdvisoryItem = {
+  id: string;
+  ecosystem?: string | null;
+  package?: string | null;
+  aliases?: string[];
+  summary?: string | null;
+  severity?: string | null;
+  cvss?: number | null;
+  affected_ranges?: string[];
+  fixed_versions?: string[];
+};
+
+export type FindingBypassItem = {
+  id: number;
+  title: string;
+  program?: string | null;
+  got_past?: string[];
+};
+
 export type EnrichedFinding = {
   index?: number;
   fingerprint?: string;
@@ -328,6 +350,8 @@ export type EnrichedFinding = {
   nuclei_cmd?: string | null;
   description?: string | null;
   remediation?: string | null;
+  osv_advisories?: OsvAdvisoryItem[];
+  bypasses?: FindingBypassItem[];
   h1_precedents: {
     id: number;
     title: string;
@@ -374,6 +398,9 @@ export type EnrichDiffItem = {
   reason?: string | null;
   epss_delta?: number | null;
   prev_priority?: string | null;
+  previous_priority?: string | null;
+  previous_severity?: string | null;
+  previous_kev_active?: boolean | null;
 };
 
 export type EnrichDiffResponse = {
@@ -482,6 +509,7 @@ export type SystemDoctorCheck = {
   name: string;
   ok: boolean;
   detail: string;
+  rawDetail?: unknown;
   severity?: "ok" | "warn" | "error";
 };
 
@@ -510,6 +538,9 @@ export type SystemModelEntry = {
   active?: boolean;
   size_mb?: number | null;
   sha256_prefix?: string | null;
+  verified?: boolean | null;
+  sha256_match?: boolean | null;
+  verification_detail?: string | null;
 };
 
 export type SystemModelsResponse = {
@@ -518,6 +549,12 @@ export type SystemModelsResponse = {
   active_embedder?: string | null;
   active_lora?: string | null;
   sandbox_layers?: string[];
+  verification?: {
+    ok: boolean;
+    checked: number;
+    failed: number;
+    summary?: string;
+  } | null;
 };
 
 export type ReceiptVerifyResponse = {
@@ -525,6 +562,13 @@ export type ReceiptVerifyResponse = {
   checked: number;
   broken_ids: string[];
   key_ids?: string[];
+};
+
+export type ReceiptRotateResponse = {
+  rotated: boolean;
+  key_id?: string | null;
+  prev_key_id?: string | null;
+  detail?: string | null;
 };
 
 export type EngagementSummary = {
@@ -544,6 +588,7 @@ export type EngagementArtifact = {
   engagement_slug?: string;
   kind: string;
   title: string;
+  ref_id?: string | null;
   content_md?: string | null;
   payload_json?: unknown;
   receipt_id?: string | null;

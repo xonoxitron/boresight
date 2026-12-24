@@ -20,8 +20,13 @@ export default function PayloadsPage() {
   const [allTotal, setAllTotal] = useState(0);
   const [topics, setTopics] = useState<PayloadTopicSummary[]>([]);
   const [sources, setSources] = useState<TechniqueSourceSummary[]>([]);
-  const [filter, setFilter] = useState("");
+  const [filter, setFilter] = useState(() => searchParams.get("q") || "");
   const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    const qParam = searchParams.get("q") || "";
+    if (qParam) setFilter(qParam);
+  }, [searchParams]);
 
   useEffect(() => {
     const ctrl = new AbortController();

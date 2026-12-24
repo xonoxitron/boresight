@@ -1,9 +1,9 @@
 ---
 name: boresight
-description: Query and operate Boresight v0.4.0 (100% local, zero-cloud offensive-security intelligence engine powered by ASMIE v0.4.0 & C99 AVX2/NEON Int8 SIMD) via 16-tool MCP 2025-06-18 + 5 boresight://* Resources, zero-server Python SDK (BoresightKB & AsyncBoresightKB), streaming OpenAI/Ollama/Anthropic tool calling, 1-command hunt/enrich/diff/triage/engagement/init CLI workflows, WCAG 2.1 AA Command Deck /api/semantic-map, or Rust/C99/Go/Node ARAG v1 for bug bounty recon dossiers, multi-scanner/SBOM enrichment, pre-report triage & drafts, WAF/SSRF/2FA bypasses, CVE/KEV/EPSS/OSV/Nuclei auditing, and MITRE ATT&CK/OWASP/SigmaHQ purple-teaming.
+description: Query and operate Boresight v0.5.0 (100% local, zero-cloud offensive-security intelligence engine powered by ASMIE v0.4.0 & C99 AVX2/AVX-512 VNNI/NEON Int8 SIMD) via 16-tool MCP 2025-06-18 + 5 boresight://* Resources, zero-server Python SDK (BoresightKB & AsyncBoresightKB), streaming OpenAI/Ollama/Anthropic tool calling, 1-command hunt/enrich/diff/triage/engagement/export/init CLI workflows, signed offline evidence bundles, mandatory axe-core WCAG 2.1 AA Command Deck /api/semantic-map, or Rust/C99/Go/Node ARAG v1 for bug bounty recon dossiers, multi-scanner/SBOM enrichment, pre-report triage & drafts, WAF/SSRF/2FA bypasses, CVE/KEV/EPSS/OSV/Nuclei auditing, and MITRE ATT&CK/OWASP/SigmaHQ purple-teaming.
 ---
 
-# Boresight: Agent Skill Reference (`v0.4.0`)
+# Boresight: Agent Skill Reference (`v0.5.0`)
 
 Use this skill when performing **authorized** bug bounty reconnaissance, pre-submission finding triage, feature test planning, defense-bypass research, software-stack CVE auditing, purple-team threat modeling and SIEM detection design, private pentest note indexing, or air-gapped security intelligence backed by **Boresight** (`15,316` HackerOne reports, `43,082` passages, `10,088` entries across `11` lateral infosec feeds, `6,354` CVEs with CISA KEV/FIRST EPSS/Nuclei YAML, `2,006,593` Chaos subdomains, and `74,840` 384d Int8 vectors).
 
@@ -53,7 +53,7 @@ Generate validated configs for Claude Code, Claude Desktop, Cursor, Antigravity,
 
 ### All 16 Read-Only MCP Tools (`boresight_*` / `hexbrain_*` aliases) & 5 MCP Resources
 
-Every `tools/call` returns `structuredContent` with an `HMAC-SHA256` verification receipt (`_receipt.receipt_id`, `_receipt.receipt_hmac`). Retrieval v2 resolves exact security IDs (`CVE-*`, `CWE-*`, `T1552.005`, `CAPEC-*`, `WSTG-*`, `#341876`) with `100%` Hit@1 (`9/9`).
+Every `tools/call` returns `structuredContent` with an `HMAC-SHA256` verification receipt (`_receipt.receipt_id`, `_receipt.receipt_hmac`). Retrieval v3 resolves exact security IDs (`CVE-*`, `CWE-*`, `T1552.005`, `CAPEC-*`, `WSTG-*`, `#341876`) with `100%` Hit@1 (`9/9`, `16.0 ms`) and `0.9675` cross-scope MRR@10.
 
 | Task | Tool to Call | Key Arguments |
 | :--- | :--- | :--- |
@@ -63,7 +63,7 @@ Every `tools/call` returns `structuredContent` with an `HMAC-SHA256` verificatio
 | **4. Get reproduction playbooks** | `boresight_get_testing_playbook` | `{"topic": "SSRF", "program": "Shopify", "limit": 5}` |
 | **5. Discover defense bypasses** | `boresight_find_bypasses` | `{"protection": "ssrf", "blocked_by": "IPv4 allowlist", "limit": 5}` (18 defense categories + fix-regression chains) |
 | **6. Pull payloads, ATT&CK, OWASP, SigmaHQ, GTFOBins** | `boresight_find_payloads` | `{"need": "kerberoasting", "source": "MITRE-ATTACK", "limit": 4}` (see 11 sources below) |
-| **7. Retrieval v2 hybrid semantic + BM25 + exact-ID search** | `boresight_semantic_search` | `{"query": "...", "scope": "all\|reports\|sections\|techniques\|cves\|custom_docs", "source": "...", "mode": "hybrid", "rrf_k": 60, "alpha": 0.55, "limit": 8}` |
+| **7. Retrieval v3 hybrid semantic + BM25 + graph + exact-ID search** | `boresight_semantic_search` | `{"query": "...", "scope": "all\|reports\|sections\|techniques\|cves\|custom_docs", "source": "...", "mode": "hybrid", "rrf_k": 60, "alpha": 0.55, "limit": 8}` |
 | **8. Inspect full disclosed write-up** | `boresight_get_report` | `{"id": 341876, "max_chars": 15000}` (offline SQLite only; returns body, summary, CVSS/CWE, HTTP requests) |
 | **9. Check duplicates & nearest prior art** | `boresight_similar_reports` | `{"id": 341876, "limit": 8}` (Int8 cosine neighbors + `original_report_id` cluster + `report_refs`) |
 | **10. Audit software stack CVEs** | `boresight_find_cves` | `{"technologies": ["apache 2.4.49", "grafana 8.3.0"], "only_exploited": false, "limit": 8}` (KEV, EPSS, Nuclei hints) |
@@ -76,7 +76,7 @@ Every `tools/call` returns `structuredContent` with an `HMAC-SHA256` verificatio
 
 - **Built-in MCP Prompts**: `prompts/get` with `name: "hunt_program"`, `"check_finding"`, `"triage_scanner_output"`, or `"analyze_cve"`.
 - **MCP Resources (`resources/list`, `resources/templates/list`, `resources/read`)**: `boresight://stats`, `boresight://classes`, `boresight://report/{id}`, `boresight://cve/{id}`, `boresight://program/{name}`.
-- **Production Guides**: [`docs/API_REFERENCE.md`](../../docs/API_REFERENCE.md), [`docs/THREAT_MODEL.md`](../../docs/THREAT_MODEL.md), [`docs/AIRGAPPED_OPERATIONS.md`](../../docs/AIRGAPPED_OPERATIONS.md), [`docs/LORA_COOKBOOK.md`](../../docs/LORA_COOKBOOK.md), [`docs/TROUBLESHOOTING.md`](../../docs/TROUBLESHOOTING.md).
+- **Production Guides**: [`docs/API_REFERENCE.md`](../../docs/API_REFERENCE.md), [`docs/THREAT_MODEL.md`](../../docs/THREAT_MODEL.md), [`docs/AIRGAPPED_OPERATIONS.md`](../../docs/AIRGAPPED_OPERATIONS.md), [`docs/LORA_COOKBOOK.md`](../../docs/LORA_COOKBOOK.md), [`docs/UPGRADING.md`](../../docs/UPGRADING.md), [`docs/TROUBLESHOOTING.md`](../../docs/TROUBLESHOOTING.md).
 
 ### Valid `source` Filters (11 Lateral Infosec Corpora)
 
@@ -143,17 +143,19 @@ with BoresightKB("data/boresight.db", readonly=True) as kb:
     sim = kb.similar_reports(341876, limit=5)
 ```
 
-### CLI Automation (`0` ok · `1` error · `2` usage/policy breach)
+### CLI Automation (`0` ok · `1` error · `2` usage/policy breach; 21 commands)
 
 ```bash
-# 1-command fresh-clone bootstrap & model verification
+# 1-command fresh-clone bootstrap & 8 model profiles
+# Profiles: full | default-3b | embedder-only | bge | all | edge | workstation-7b | reranker-minilm
 .venv/bin/boresight init --embedder-only --dry-run --json
 .venv/bin/boresight models list --profile full
 .venv/bin/boresight doctor --fast --json
 
-# 1-command Target Attack Dossier & Multi-Scanner/SBOM Enricher
+# 1-command Target Attack Dossier, Multi-Scanner/SBOM Enricher & PR Baseline Diff
 .venv/bin/boresight hunt Shopify --focus "webhook SSRF" --tech "nginx 1.24" --out dossier.md
-.venv/bin/boresight enrich scan.jsonl --fail-on kev --sarif-out enriched.sarif
+.venv/bin/boresight enrich scan.jsonl --fail-on kev --baseline prev.json --fail-on-new --sarif-out enriched.sarif
+.venv/bin/boresight diff prev.json current.json --fail-on kev --fail-on-new
 
 # Machine-readable search (table | json | jsonl | md)
 .venv/bin/boresight search "CVE-2024-3400" --scope all --mode hybrid --format json
@@ -163,10 +165,17 @@ with BoresightKB("data/boresight.db", readonly=True) as kb:
 # Grounded local ASMIE v0.4.0 Q&A (cites #report_id inline)
 .venv/bin/boresight ask "Summarize top GitLab SSRF bypass techniques." --program GitLab --format json
 
-# Index private engagement note (writes to custom_docs + Int8 vector table)
+# Private notes, engagements, sessions, receipts, ecosystem export, backup/restore & shell completion
 .venv/bin/boresight add-doc ./notes/finding.md --program target --class SSRF --severity high --tags ssrf,imds
+.venv/bin/boresight doc list
+.venv/bin/boresight engagement list
+.venv/bin/boresight session list
+.venv/bin/boresight receipts verify
+.venv/bin/boresight export --target metamorph --program Shopify
+.venv/bin/boresight backup --out state-backup.tar.gz
+.venv/bin/boresight completion bash
 
-# Verify or import air-gapped 360-degree Portable Knowledge Pack (dir, .tar.gz, or .zip)
+# Verify, import, or pull air-gapped 360-degree Portable Knowledge Pack (dir, .tar.gz, or .zip)
 .venv/bin/boresight pack verify data/portable/latest
 ```
 

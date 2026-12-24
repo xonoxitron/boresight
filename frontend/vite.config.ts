@@ -30,6 +30,22 @@ export default defineConfig({
         target: "http://127.0.0.1:8787",
         changeOrigin: false,
       },
+      "/healthz": {
+        target: "http://127.0.0.1:8787",
+        changeOrigin: false,
+      },
+      "/readyz": {
+        target: "http://127.0.0.1:8787",
+        changeOrigin: false,
+      },
+      "/metrics": {
+        target: "http://127.0.0.1:8787",
+        changeOrigin: false,
+      },
+      "/mcp": {
+        target: "http://127.0.0.1:8787",
+        changeOrigin: false,
+      },
     },
   },
   build: {

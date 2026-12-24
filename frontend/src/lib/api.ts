@@ -15,17 +15,20 @@ import type {
   EngagementArtifact,
   EngagementDetail,
   EngagementSummary,
+  FindingBypassItem,
   Graph,
   GraphSurface,
   HuntResponse,
   IngestStatus,
   LateralLinkItem,
+  OsvAdvisoryItem,
   PayloadPassage,
   PayloadTopicSummary,
   ProgramDetailResponse,
   ProgramMatrixResponse,
   ProgramMatrixRow,
   ReceiptRecord,
+  ReceiptRotateResponse,
   ReceiptVerifyResponse,
   ReportDetail,
   ReportListItem,
@@ -66,6 +69,10 @@ function readInitialSessionToken(): string | null {
   } catch {
     return null;
   }
+}
+
+export function hasSessionPersistedToken(): boolean {
+  return Boolean(readInitialSessionToken());
 }
 
 export function getApiToken(): string | null {
@@ -160,10 +167,74 @@ function isAuthChallenge(status: number, msg: string): boolean {
 export async function authFetch(url: string, init?: RequestInit): Promise<Response> {
   const headers = getAuthHeaders(init?.headers);
   const res = await fetch(url, { ...init, headers });
-  if (res.status === 401) {
-    notifyAuthRequired("Authentication required (401). Enter your local BORESIGHT_API_TOKEN.");
+  if (res.status === 401 || res.status === 403) {
+    let msg = `${res.status} ${res.statusText}`;
+    try {
+      const cloned = res.clone();
+      const err = await cloned.json();
+      if (err?.detail) msg = typeof err.detail === "string" ? err.detail : JSON.stringify(err.detail);
+      else if (err?.error) {
+        msg =
+          typeof err.error === "string"
+            ? err.error
+            : typeof err.error?.message === "string"
+              ? err.error.message
+              : JSON.stringify(err.error);
+      }
+    } catch {
+      /* ignore non-JSON body */
+    }
+    if (isAuthChallenge(res.status, msg)) {
+      notifyAuthRequired(
+        msg || "Authentication required. Enter a valid local BORESIGHT_API_TOKEN with sufficient scope.",
+      );
+    }
   }
   return res;
+}
+
+/** Pre-validate a candidate Bearer token against GET /api/v1/system/health before unlocking or mutating token state. */
+export async function validateApiToken(
+  candidate: string,
+  signal?: AbortSignal,
+): Promise<{ ok: true } | { ok: false; status: number; message: string }> {
+  const cleaned = candidate.trim();
+  if (!cleaned) {
+    return { ok: false, status: 400, message: "Enter the local BORESIGHT_API_TOKEN value." };
+  }
+  try {
+    const res = await fetch("/api/v1/system/health", {
+      method: "GET",
+      headers: { Authorization: `Bearer ${cleaned}` },
+      signal,
+    });
+    if (res.ok) {
+      return { ok: true };
+    }
+    let msg = `${res.status} ${res.statusText}`;
+    try {
+      const err = await res.json();
+      if (err?.detail) msg = typeof err.detail === "string" ? err.detail : JSON.stringify(err.detail);
+      else if (err?.error) {
+        msg = typeof err.error === "string" ? err.error : JSON.stringify(err.error);
+      }
+    } catch {
+      /* ignore non-JSON body */
+    }
+    if (res.status === 401) {
+      return { ok: false, status: 401, message: msg || "Invalid or expired bearer token (401)." };
+    }
+    if (res.status === 403) {
+      return { ok: false, status: 403, message: msg || "Token lacks required scope (403)." };
+    }
+    return { ok: false, status: res.status, message: msg };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      message: err instanceof Error ? err.message : "Could not reach local Boresight server.",
+    };
+  }
 }
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -920,6 +991,8 @@ export async function runTriage(
     program?: string;
     weakness?: string;
     severity_claim?: string;
+    cvss_vector?: string;
+    cvss_score?: number;
     template?: TriageTemplate;
   },
   signal?: AbortSignal,
@@ -934,6 +1007,8 @@ export async function runTriage(
       program: payload.program || undefined,
       weakness: payload.weakness || undefined,
       severity_claim: payload.severity_claim || undefined,
+      cvss_vector: payload.cvss_vector || undefined,
+      cvss_score: typeof payload.cvss_score === "number" ? payload.cvss_score : undefined,
       template: payload.template || "h1",
     }),
     signal,
@@ -1014,6 +1089,13 @@ export async function runTriage(
       : [],
     verdict_summary: raw.verdict_summary,
     finding_draft_md: typeof raw.finding_draft_md === "string" ? raw.finding_draft_md : null,
+    cvss_vector: typeof raw?.cvss_vector === "string" ? raw.cvss_vector : payload.cvss_vector ?? null,
+    cvss_score:
+      typeof raw?.cvss_score === "number"
+        ? raw.cvss_score
+        : typeof payload.cvss_score === "number"
+          ? payload.cvss_score
+          : null,
     receipt: raw.receipt ?? null,
     tok_per_sec: raw?.telemetry?.decode_tok_per_sec ?? raw?.tok_per_sec,
     latency_ms: raw?.telemetry?.latency_ms ?? raw?.latency_ms,
@@ -1079,6 +1161,64 @@ export async function runHunt(
   };
 }
 
+/** Format structured policy violation objects cleanly as `[priority] title: reason` (never `[object Object]`). */
+export function formatPolicyViolation(v: unknown): string {
+  if (v === null || v === undefined) return "";
+  if (typeof v === "string") return v;
+  if (typeof v === "number" || typeof v === "boolean") return String(v);
+  if (typeof v === "object") {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const obj = v as Record<string, any>;
+    const pri = obj.priority
+      ? `[${String(obj.priority)}] `
+      : obj.severity
+        ? `[${String(obj.severity).toUpperCase()}] `
+        : "";
+    const title = String(obj.title || obj.rule_id || obj.target || "Policy violation").trim();
+    const reason = obj.reason ? `: ${String(obj.reason)}` : "";
+    const targetSuffix =
+      obj.target && !title.includes(String(obj.target)) ? ` (${String(obj.target)})` : "";
+    return `${pri}${title}${targetSuffix}${reason}`.trim();
+  }
+  return String(v);
+}
+
+/** Format structured doctor check `detail` dicts into concise `k=v` summaries (never `[object Object]`). */
+export function formatDoctorDetail(detail: unknown): string {
+  if (detail === null || detail === undefined) return "";
+  if (typeof detail === "string") return detail;
+  if (typeof detail === "number" || typeof detail === "boolean") return String(detail);
+  if (Array.isArray(detail)) {
+    return detail.map((x) => formatDoctorDetail(x)).filter(Boolean).join(", ");
+  }
+  if (typeof detail === "object") {
+    const parts: string[] = [];
+    for (const [k, v] of Object.entries(detail as Record<string, unknown>)) {
+      if (v === null || v === undefined || v === "") continue;
+      if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+        parts.push(`${k}=${String(v)}`);
+      } else if (Array.isArray(v)) {
+        parts.push(
+          `${k}=[${v
+            .map((x) => (typeof x === "object" && x !== null ? JSON.stringify(x) : String(x)))
+            .join(",")}]`,
+        );
+      } else if (typeof v === "object") {
+        const sub = Object.entries(v as Record<string, unknown>)
+          .filter(([, sv]) => sv !== null && sv !== undefined && sv !== "")
+          .slice(0, 6)
+          .map(([sk, sv]) =>
+            typeof sv === "object" && sv !== null ? `${sk}=${JSON.stringify(sv)}` : `${sk}=${String(sv)}`,
+          )
+          .join(", ");
+        if (sub) parts.push(`${k}={${sub}}`);
+      }
+    }
+    return parts.join(" · ");
+  }
+  return String(detail);
+}
+
 // Shared normalizer for enriched findings (reused by runEnrich and runEnrichDiff)
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function normalizeEnrichedFinding(f: any, idx: number, defaultScanner = "scanner"): EnrichedFinding {
@@ -1091,6 +1231,53 @@ function normalizeEnrichedFinding(f: any, idx: number, defaultScanner = "scanner
       source: x?.source ? String(x.source) : undefined,
       topic: x?.topic ? String(x.topic) : undefined,
     }));
+  };
+
+  const normOsvList = (arr: unknown): OsvAdvisoryItem[] => {
+    if (!Array.isArray(arr)) return [];
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    return arr.map((x: any, k: number) => {
+      const toStrList = (val: unknown): string[] => {
+        if (Array.isArray(val)) {
+          return val.map((v) => (typeof v === "object" && v !== null ? JSON.stringify(v) : String(v)));
+        }
+        if (typeof val === "string" && val.trim()) {
+          try {
+            const p = JSON.parse(val);
+            if (Array.isArray(p)) {
+              return p.map((v) => (typeof v === "object" && v !== null ? JSON.stringify(v) : String(v)));
+            }
+          } catch {
+            return [val.trim()];
+          }
+        }
+        return [];
+      };
+      return {
+        id: String(x?.id ?? x?.advisory_id ?? `OSV-${k + 1}`),
+        ecosystem: x?.ecosystem ? String(x.ecosystem) : null,
+        package: x?.package ? String(x.package) : null,
+        aliases: toStrList(x?.aliases ?? x?.aliases_json),
+        summary: x?.summary ? String(x.summary) : null,
+        severity: x?.severity ? String(x.severity) : null,
+        cvss: typeof x?.cvss === "number" ? x.cvss : null,
+        affected_ranges: toStrList(x?.affected_ranges),
+        fixed_versions: toStrList(x?.fixed_versions),
+      };
+    });
+  };
+
+  const normBypassList = (arr: unknown): FindingBypassItem[] => {
+    if (!Array.isArray(arr)) return [];
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    return arr
+      .map((b: any) => ({
+        id: Number(b?.id ?? b?.report_id ?? 0),
+        title: String(b?.title ?? `Report #${b?.id ?? b?.report_id ?? 0}`),
+        program: b?.program ?? b?.program_name ?? null,
+        got_past: Array.isArray(b?.got_past) ? b.got_past.map(String) : [],
+      }))
+      .filter((b) => b.id > 0);
   };
 
   const kev = Boolean(f?.kev_active ?? f?.kev ?? f?.cisa_kev ?? f?.cve?.kev);
@@ -1200,6 +1387,8 @@ function normalizeEnrichedFinding(f: any, idx: number, defaultScanner = "scanner
     nuclei_cmd: nucleiCmd ? String(nucleiCmd) : null,
     description: desc ? String(desc) : null,
     remediation: rem ? String(rem) : null,
+    osv_advisories: normOsvList(f?.osv_advisories),
+    bypasses: normBypassList(f?.bypasses),
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     h1_precedents: precRaw.map((p: any) => ({
       id: Number(p?.id ?? p?.report_id ?? 0),
@@ -1295,11 +1484,12 @@ export async function runEnrich(
     sum.raw_input_findings ?? raw?.raw_input_findings ?? sum.total_findings ?? findings.length,
   );
   const truncated = Boolean(sum.truncated ?? raw?.truncated ?? rawInputFindings > findings.length);
-  const policyViolations: string[] = Array.isArray(raw?.policy_violations)
-    ? raw.policy_violations.map(String)
+  const rawViolations = Array.isArray(raw?.policy_violations)
+    ? raw.policy_violations
     : Array.isArray(sum?.policy_violations)
-      ? sum.policy_violations.map(String)
+      ? sum.policy_violations
       : [];
+  const policyViolations: string[] = rawViolations.map(formatPolicyViolation).filter(Boolean);
   const policyPassed =
     typeof raw?.policy_passed === "boolean"
       ? raw.policy_passed
@@ -1382,13 +1572,55 @@ export async function runEnrichDiff(
     arr.forEach((entry: any, idx: number) => {
       const fRaw = entry?.finding ?? entry;
       const finding = normalizeEnrichedFinding(fRaw, idx, "diff");
+      const prevPriority = entry?.previous_priority ?? entry?.prev_priority ?? null;
+      const prevSeverity = entry?.previous_severity ?? entry?.prev_severity ?? null;
+      const prevKev =
+        typeof entry?.previous_kev_active === "boolean"
+          ? entry.previous_kev_active
+          : typeof entry?.prev_kev_active === "boolean"
+            ? entry.prev_kev_active
+            : null;
+      const epssDelta =
+        typeof entry?.epss_delta === "number"
+          ? entry.epss_delta
+          : typeof entry?.epss_delta_pct === "number"
+            ? entry.epss_delta_pct / 100
+            : null;
+
+      let reason: string | null = entry?.reason
+        ? String(entry.reason)
+        : entry?.escalation_reason
+          ? String(entry.escalation_reason)
+          : null;
+      if (!reason && status === "ESCALATED") {
+        const parts: string[] = [];
+        if (prevPriority) parts.push(`${String(prevPriority)} -> ${finding.priority}`);
+        if (
+          prevSeverity &&
+          finding.severity &&
+          String(prevSeverity).toLowerCase() !== finding.severity.toLowerCase()
+        ) {
+          parts.push(`sev ${String(prevSeverity)} -> ${finding.severity}`);
+        }
+        if (prevKev === false && finding.kev) {
+          parts.push("added to CISA KEV");
+        }
+        if (epssDelta != null && epssDelta !== 0) {
+          parts.push(`EPSS ${epssDelta >= 0 ? "+" : ""}${(epssDelta * 100).toFixed(1)}%`);
+        }
+        if (parts.length > 0) reason = parts.join(" · ");
+      }
+
       items.push({
         status,
         fingerprint: String(entry?.fingerprint ?? finding.fingerprint ?? `${status}-${idx}`),
         finding,
-        reason: entry?.reason ?? entry?.escalation_reason ?? null,
-        epss_delta: typeof entry?.epss_delta === "number" ? entry.epss_delta : null,
-        prev_priority: entry?.prev_priority ? String(entry.prev_priority) : null,
+        reason,
+        epss_delta: epssDelta,
+        prev_priority: prevPriority ? String(prevPriority) : null,
+        previous_priority: prevPriority ? String(prevPriority) : null,
+        previous_severity: prevSeverity ? String(prevSeverity) : null,
+        previous_kev_active: prevKev,
       });
     });
   };
@@ -1399,11 +1631,14 @@ export async function runEnrichDiff(
   pushBucket(raw?.fixed, "FIXED");
 
   const sum = raw?.summary ?? {};
-  const policyViolations: string[] = Array.isArray(raw?.policy_violations)
-    ? raw.policy_violations.map(String)
+  const rawDiffViolations = Array.isArray(raw?.policy_violations)
+    ? raw.policy_violations
     : Array.isArray(sum?.policy_violations)
-      ? sum.policy_violations.map(String)
-      : [];
+      ? sum.policy_violations
+      : Array.isArray(raw?.current_summary?.policy_violations)
+        ? raw.current_summary.policy_violations
+        : [];
+  const policyViolations: string[] = rawDiffViolations.map(formatPolicyViolation).filter(Boolean);
 
   return {
     policy_passed: Boolean(sum?.policy_passed ?? raw?.policy_passed ?? true),
@@ -1481,6 +1716,20 @@ export async function verifyReceiptsChain(
   };
 }
 
+export async function rotateReceiptKey(): Promise<ReceiptRotateResponse> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const raw = await fetchJson<any>("/api/v1/receipts/rotate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+  });
+  return {
+    rotated: Boolean(raw?.rotated ?? raw?.ok ?? true),
+    key_id: raw?.key_id ?? raw?.active_key_id ?? null,
+    prev_key_id: raw?.prev_key_id ?? raw?.previous_key_id ?? null,
+    detail: raw?.detail ?? raw?.message ?? null,
+  };
+}
+
 export async function getSystemHealth(signal?: AbortSignal): Promise<SystemHealth> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const raw = await fetchJson<any>("/api/v1/system/health", { signal });
@@ -1505,7 +1754,7 @@ export async function getSystemHealth(signal?: AbortSignal): Promise<SystemHealt
   return {
     ok: raw?.status === "ok" || Boolean(raw?.ok),
     offline_mode: Boolean(raw?.offline_mode ?? true),
-    version: raw?.version ?? "0.4.0",
+    version: raw?.version ?? "0.5.0",
     uptime_sec: raw?.uptime_s ?? raw?.uptime_sec,
     asmie: {
       available: Boolean(a.available),
@@ -1564,16 +1813,20 @@ export async function getSystemDoctor(
   const raw = await fetchJson<any>(`/api/v1/system/doctor?${sp.toString()}`, { signal });
   const rawChecks = Array.isArray(raw?.checks) ? raw.checks : [];
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const checks: SystemDoctorCheck[] = rawChecks.map((c: any) => ({
-    name: String(c?.check ?? c?.name ?? "check"),
-    ok: Boolean(c?.ok),
-    detail: String(c?.detail ?? c?.message ?? ""),
-    severity: c?.ok ? "ok" : c?.critical === false ? "warn" : "error",
-  }));
+  const checks: SystemDoctorCheck[] = rawChecks.map((c: any) => {
+    const rawDetail = c?.detail ?? c?.message;
+    return {
+      name: String(c?.check ?? c?.name ?? "check"),
+      ok: Boolean(c?.ok),
+      detail: formatDoctorDetail(rawDetail),
+      rawDetail: typeof rawDetail === "object" && rawDetail !== null ? rawDetail : undefined,
+      severity: c?.ok ? "ok" : c?.critical === false ? "warn" : "error",
+    };
+  });
   return {
     ok: Boolean(raw?.ok ?? checks.every((c) => c.ok)),
     checks,
-    summary: raw?.profile ? `Profile: ${raw.profile} (${raw.version || "0.4.0"})` : undefined,
+    summary: raw?.profile ? `Profile: ${raw.profile} (${raw.version || "0.5.0"})` : undefined,
     raw,
   };
 }
@@ -1612,25 +1865,63 @@ export async function getSystemModels(
     : Array.isArray(raw?.models)
       ? raw.models
       : [];
+  const rawVer = raw?.verification && typeof raw.verification === "object" ? raw.verification : null;
+  const verById = new Map<string, { ok?: boolean; detail?: string }>();
+  if (rawVer && Array.isArray(rawVer.results)) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    for (const r of rawVer.results as any[]) {
+      const k = String(r?.id ?? r?.name ?? r?.filename ?? "");
+      if (k) {
+        verById.set(k, {
+          ok: Boolean(r?.ok ?? r?.sha256_match),
+          detail: r?.detail ? String(r.detail) : undefined,
+        });
+      }
+    }
+  }
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const models: SystemModelEntry[] = rawArtifacts.map((a: any) => {
     const bytes = Number(a?.bytes ?? a?.actual_bytes ?? a?.expected_bytes ?? 0);
+    const id = String(a?.id ?? a?.name ?? a?.filename ?? "artifact");
+    const vMatch = verById.get(id);
+    const shaMatch =
+      typeof a?.sha256_match === "boolean"
+        ? a.sha256_match
+        : typeof vMatch?.ok === "boolean"
+          ? vMatch.ok
+          : null;
     return {
-      id: String(a?.id ?? a?.name ?? a?.filename ?? "artifact"),
+      id,
       kind: String(a?.kind ?? a?.role ?? a?.group ?? "model"),
       path: a?.path ? String(a.path) : undefined,
       exists: Boolean(a?.present ?? a?.exists),
       active: Boolean(a?.active),
       size_mb: bytes > 0 ? bytes / (1024 * 1024) : null,
       sha256_prefix: a?.sha256 ? String(a.sha256).slice(0, 12) : null,
+      verified: opts?.verify ? shaMatch !== null : null,
+      sha256_match: shaMatch,
+      verification_detail: vMatch?.detail ?? (a?.verification_detail ? String(a.verification_detail) : null),
     };
   });
+  const verification = rawVer
+    ? {
+        ok: Boolean(rawVer.ok ?? rawVer.passed ?? Number(rawVer.failed ?? 0) === 0),
+        checked: Number(
+          rawVer.checked ??
+            rawVer.total ??
+            (Array.isArray(rawVer.results) ? rawVer.results.length : models.filter((m) => m.exists).length),
+        ),
+        failed: Number(rawVer.failed ?? 0),
+        summary: rawVer.summary ? String(rawVer.summary) : undefined,
+      }
+    : null;
   return {
     models,
     active_llm: raw?.active_llm ?? null,
     active_embedder: raw?.active_embedder ?? null,
     active_lora: raw?.active_lora ?? null,
     sandbox_layers: Array.isArray(raw?.sandbox_layers) ? raw.sandbox_layers.map(String) : undefined,
+    verification,
   };
 }
 
@@ -1700,9 +1991,14 @@ export async function getEngagement(slug: string, signal?: AbortSignal): Promise
     engagement_slug: a?.engagement_slug ?? slug,
     kind: String(a?.kind ?? "custom"),
     title: String(a?.title ?? "Artifact"),
+    ref_id: a?.ref_id ? String(a.ref_id) : null,
     content_md: typeof a?.content_md === "string" ? a.content_md : null,
     payload_json: a?.payload ?? a?.payload_json ?? null,
-    receipt_id: a?.receipt_id ?? a?.ref_id ?? null,
+    receipt_id: a?.receipt_id
+      ? String(a.receipt_id)
+      : a?.payload?.receipt?.receipt_id
+        ? String(a.payload.receipt.receipt_id)
+        : null,
     created_at: a?.created_at,
   }));
   return {
@@ -1727,6 +2023,7 @@ export async function addEngagementArtifact(
     kind: string;
     title: string;
     ref_id?: string;
+    receipt_id?: string;
     content_md?: string;
     payload?: unknown;
   },
@@ -1743,14 +2040,180 @@ export async function addEngagementArtifact(
     engagement_slug: slug,
     kind: String(a?.kind ?? artifact.kind),
     title: String(a?.title ?? artifact.title),
+    ref_id: a?.ref_id ?? artifact.ref_id ?? null,
+    receipt_id: a?.receipt_id ?? artifact.receipt_id ?? null,
     content_md: typeof a?.content_md === "string" ? a.content_md : artifact.content_md ?? null,
     payload_json: a?.payload ?? a?.payload_json ?? artifact.payload ?? null,
     created_at: a?.created_at,
   };
 }
 
+export async function updateEngagement(
+  slug: string,
+  patch: {
+    name?: string;
+    program?: string;
+    target?: string;
+    scope?: string[];
+    status?: string;
+    notes?: string;
+  },
+): Promise<EngagementSummary> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const raw = await fetchJson<any>(`/api/v1/engagements/${encodeURIComponent(slug)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  const e = raw?.engagement ?? raw;
+  return {
+    slug: String(e?.slug ?? slug),
+    name: String(e?.name ?? e?.title ?? patch.name ?? slug),
+    program: e?.program ?? e?.target ?? null,
+    scope: Array.isArray(e?.scope) ? e.scope.join(", ") : e?.scope ? String(e.scope) : null,
+    status: String(e?.status ?? patch.status ?? "active"),
+    notes: e?.notes ?? null,
+    artifact_count: typeof e?.artifact_count === "number" ? e.artifact_count : undefined,
+    created_at: e?.created_at,
+    updated_at: e?.updated_at,
+  };
+}
+
 export async function deleteEngagement(slug: string): Promise<void> {
   await fetchJson(`/api/v1/engagements/${encodeURIComponent(slug)}`, { method: "DELETE" });
+}
+
+export async function deleteEngagementArtifact(slug: string, artifactId: number | string): Promise<void> {
+  await fetchJson(
+    `/api/v1/engagements/${encodeURIComponent(slug)}/artifacts/${encodeURIComponent(String(artifactId))}`,
+    { method: "DELETE" },
+  );
+}
+
+export async function downloadEngagementBundle(
+  slug: string,
+  signal?: AbortSignal,
+): Promise<{ blob: Blob; filename: string }> {
+  const url = `/api/v1/engagements/${encodeURIComponent(slug)}/bundle`;
+  let res = await authFetch(url, { method: "POST", signal });
+  if (res.status === 405) {
+    res = await authFetch(url, { method: "GET", signal });
+  }
+  if (!res.ok) {
+    let msg = `${res.status} ${res.statusText}`;
+    try {
+      const err = await res.json();
+      if (err?.detail) msg = typeof err.detail === "string" ? err.detail : JSON.stringify(err.detail);
+    } catch {
+      /* ignore */
+    }
+    throw new ApiError(msg, res.status);
+  }
+  const cd = res.headers.get("content-disposition") || "";
+  const m = cd.match(/filename="?([^";]+)"?/i);
+  const filename = m?.[1] || `boresight-engagement-${slug}-bundle.zip`;
+  return { blob: await res.blob(), filename };
+}
+
+export type CitationPreview = {
+  kind: "report" | "cve" | "cwe" | "attack";
+  id: string;
+  title: string;
+  badge?: string;
+  meta: string;
+  excerpt?: string;
+  href: string;
+  starburstHref?: string;
+};
+
+/** Cached citation preview lookup for hover/focus cards in Writeup (`#report`, `CVE-*`, `CWE-*`, `T####`). */
+export async function getCitationPreview(
+  kind: CitationPreview["kind"],
+  id: string,
+  signal?: AbortSignal,
+): Promise<CitationPreview | null> {
+  const normId = id.trim().toUpperCase();
+  const cacheKey = `cite:${kind}:${normId}`;
+  const cached = cacheGet<CitationPreview>(cacheKey);
+  if (cached) return cached;
+
+  try {
+    if (kind === "report") {
+      const numId = Number(normId);
+      if (!Number.isFinite(numId) || numId <= 0) return null;
+      const rep = await getReportDetail(numId, signal);
+      const prog = rep.program_name || rep.program || "HackerOne";
+      const meta = [
+        prog,
+        rep.severity && rep.severity !== "none" ? rep.severity.toUpperCase() : null,
+        rep.bounty ? `$${Math.round(rep.bounty).toLocaleString("en-US")}` : null,
+        rep.cwe_id || rep.weakness || null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      const out: CitationPreview = {
+        kind: "report",
+        id: `#${numId}`,
+        title: rep.title || `Report #${numId}`,
+        badge: rep.class_id || rep.severity?.toUpperCase() || "REPORT",
+        meta,
+        excerpt: (rep.summary || rep.body || "").replace(/\s+/g, " ").trim().slice(0, 180),
+        href: `/report/${numId}`,
+        starburstHref: `/?lens=semantic&report=${numId}`,
+      };
+      cacheSet(cacheKey, out);
+      return out;
+    }
+
+    if (kind === "cve") {
+      const cve = await getCveDetail(normId, signal);
+      const meta = [
+        cve.severity ? cve.severity.toUpperCase() : null,
+        cve.cvss != null ? `CVSS ${cve.cvss.toFixed(1)}` : null,
+        cve.epss != null ? `EPSS ${(cve.epss * 100).toFixed(1)}%` : null,
+        cve.kev ? "CISA KEV" : null,
+        cve.product ? cve.product.replace(/_/g, " ") : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      const out: CitationPreview = {
+        kind: "cve",
+        id: normId,
+        title: cve.name || cve.title || normId,
+        badge: cve.kev ? "CISA KEV" : cve.severity?.toUpperCase() || "CVE",
+        meta,
+        excerpt: (cve.description || "").replace(/\s+/g, " ").trim().slice(0, 180),
+        href: `/cve/${encodeURIComponent(normId)}`,
+        starburstHref: `/?lens=cves&cve=${encodeURIComponent(normId)}`,
+      };
+      cacheSet(cacheKey, out);
+      return out;
+    }
+
+    const source = kind === "cwe" ? "MITRE-CWE" : "MITRE-ATTACK";
+    const res = await semanticSearch(
+      { query: normId, scope: "techniques", source, mode: "hybrid", limit: 3 },
+      signal,
+    );
+    const hit = res.results[0];
+    if (!hit) return null;
+    const out: CitationPreview = {
+      kind,
+      id: normId,
+      title: hit.title || normId,
+      badge: hit.source || source,
+      meta: [hit.topic, hit.class_id].filter(Boolean).join(" · ") || source,
+      excerpt: (hit.snippet || "").replace(/\s+/g, " ").trim().slice(0, 180),
+      href: hit.topic
+        ? `/payloads/${encodeURIComponent(hit.topic)}?source=${encodeURIComponent(hit.source || source)}`
+        : `/payloads?source=${encodeURIComponent(source)}`,
+    };
+    cacheSet(cacheKey, out);
+    return out;
+  } catch (err) {
+    if ((err as Error)?.name === "AbortError") throw err;
+    return null;
+  }
 }
 
 export async function getIngestStatus(signal?: AbortSignal): Promise<IngestStatus> {

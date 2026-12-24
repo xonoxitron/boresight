@@ -5,6 +5,7 @@ import ReportList, { StatusFilter } from "@/components/ReportList";
 import { Sev } from "@/components/Bars";
 import Writeup from "@/components/Writeup";
 import ReceiptChip from "@/components/ReceiptChip";
+import PinToEngagementBtn from "@/components/PinToEngagementBtn";
 import { SkeletonLines, SkeletonRows } from "@/components/Skeleton";
 import {
   createCustomDoc,
@@ -17,6 +18,7 @@ import {
   buildNotesBundleMarkdown,
   buildNotesCsv,
   buildReportsCsv,
+  buildSemanticHitsCsv,
   downloadText,
 } from "@/lib/export";
 import { money, num, shortHash } from "@/lib/format";
@@ -84,6 +86,27 @@ export default function BrowsePage() {
     const t = setTimeout(() => setDebouncedQ(query.trim()), 220);
     return () => clearTimeout(t);
   }, [query]);
+
+  // Sync ?tab= and ?note=<slug> deep-links from FindModal / external links
+  const requestedNoteSlug = searchParams.get("note");
+  useEffect(() => {
+    const paramTab = searchParams.get("tab") === "notes" ? "notes" : null;
+    if (paramTab === "notes" && tab !== "notes") {
+      setTab("notes");
+    }
+  }, [searchParams, tab]);
+
+  useEffect(() => {
+    if (!requestedNoteSlug || notes.length === 0) return;
+    const target = notes.find(
+      (n) =>
+        n.slug.toLowerCase() === requestedNoteSlug.toLowerCase() ||
+        String(n.id) === requestedNoteSlug,
+    );
+    if (target) {
+      setActiveNote(target);
+    }
+  }, [requestedNoteSlug, notes]);
 
   // Fetch initial custom notes count on mount so tab badge is immediately accurate
   useEffect(() => {
@@ -347,21 +370,31 @@ export default function BrowsePage() {
       return;
     }
 
-    // Multi-file batch upsert
+    // Multi-file batch upsert with explicit slug collision disambiguation (never silently overwrite!)
     setNoteSaving(true);
     setNotesError(null);
     let imported = 0;
+    const renamed: string[] = [];
+    const usedSlugs = new Set(notes.map((n) => n.slug.toLowerCase()));
     try {
       for (const file of list) {
         const txt = await file.text();
         if (!txt.trim()) continue;
         const baseName = file.name.replace(/\.(md|markdown|txt)$/i, "");
-        const slug =
+        const baseSlug =
           baseName
             .toLowerCase()
             .replace(/[^a-z0-9]+/g, "-")
             .replace(/^-|-$/g, "")
-            .slice(0, 64) || `note-${Date.now().toString(36)}`;
+            .slice(0, 56) || `note-${Date.now().toString(36)}`;
+        let slug = baseSlug;
+        if (usedSlugs.has(slug.toLowerCase())) {
+          let suffix = 2;
+          while (usedSlugs.has(`${baseSlug}-${suffix}`.toLowerCase())) suffix++;
+          slug = `${baseSlug}-${suffix}`;
+          renamed.push(`${baseSlug} -> ${slug}`);
+        }
+        usedSlugs.add(slug.toLowerCase());
         await createCustomDoc({
           slug,
           title: baseName,
@@ -373,7 +406,11 @@ export default function BrowsePage() {
         });
         imported++;
       }
-      setNoteMsg(`Imported ${imported} Markdown files into local custom_docs + FTS5 + Int8 vectors.`);
+      setNoteMsg(
+        `Imported ${imported} Markdown files into local custom_docs + FTS5 + Int8 vectors.${
+          renamed.length > 0 ? ` Disambiguated colliding slugs: ${renamed.join(", ")}.` : ""
+        }`,
+      );
       loadNotes(noteSearch.trim());
     } catch (err) {
       setNotesError(err instanceof Error ? err.message : "Bulk import failed");
@@ -540,12 +577,16 @@ export default function BrowsePage() {
               <span className={p.badge} role="status" aria-live="polite">
                 {loading ? "Querying..." : `${num(total)} matches · ${effectiveMode || mode}`}
               </span>
-              {!semHits && rows.length > 0 && (
+              {((semHits && semHits.length > 0) || (!semHits && rows.length > 0)) && (
                 <button
                   type="button"
                   className={s.miniExportBtn}
                   onClick={() =>
-                    downloadText("boresight-reports.csv", buildReportsCsv(rows), "text/csv;charset=utf-8")
+                    downloadText(
+                      semHits ? "boresight-semantic-hits.csv" : "boresight-reports.csv",
+                      semHits ? buildSemanticHitsCsv(semHits) : buildReportsCsv(rows),
+                      "text/csv;charset=utf-8",
+                    )
                   }
                 >
                   Export .csv
@@ -580,7 +621,7 @@ export default function BrowsePage() {
                       : h.kind === "cve"
                         ? `/cve/${encodeURIComponent(String(h.id))}`
                         : h.kind === "custom_doc"
-                          ? `/browse?tab=notes`
+                          ? `/browse?tab=notes&note=${encodeURIComponent(h.slug || String(h.id))}`
                           : `/report/${h.report_id ?? h.id}`;
                   return (
                     <li key={`${h.kind}-${h.id}-${i}`}>
@@ -922,6 +963,15 @@ export default function BrowsePage() {
                   <div className={s.noteHead}>
                     <strong>{doc.title}</strong>
                     <div className={s.noteActions}>
+                      <PinToEngagementBtn
+                        compact
+                        kind="note"
+                        title={doc.title}
+                        refId={doc.slug}
+                        contentMd={doc.content}
+                        payload={{ slug: doc.slug, program: doc.program, vuln_class: doc.vuln_class, tags: doc.tags }}
+                        defaultProgram={doc.program || undefined}
+                      />
                       <button
                         type="button"
                         onClick={() =>

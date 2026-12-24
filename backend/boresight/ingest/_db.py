@@ -5,12 +5,18 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import gzip
+import io
+import ipaddress
 import json
+import os
 from pathlib import Path
 import random
+import socket
 import sqlite3
 import subprocess
 import time
+import zipfile
 from typing import Any, Iterable, Iterator, Sequence
 
 import httpx
@@ -18,15 +24,182 @@ import httpx
 try:
     from .. import __version__ as _BORESIGHT_VERSION
 except Exception:
-    _BORESIGHT_VERSION = "0.4.0"
+    _BORESIGHT_VERSION = "0.5.0"
 
 USER_AGENT = f"boresight-ingest/{_BORESIGHT_VERSION}"
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_DB_PATH = REPO_ROOT / "data" / "boresight.db"
-DEFAULT_SCHEMA_PATH = REPO_ROOT / "db" / "schema.sql"
-DEFAULT_LOGOS_DIR = REPO_ROOT / "data" / "logos"
-DEFAULT_SUBDOMAINS_DIR = REPO_ROOT / "data" / "subdomains"
+
+
+def default_data_dir() -> Path:
+    env = (os.environ.get("BORESIGHT_DATA_DIR") or "").strip()
+    if env:
+        return Path(env).expanduser().resolve()
+    return (REPO_ROOT / "data").resolve()
+
+
+def default_db_path() -> Path:
+    env = (os.environ.get("BORESIGHT_DB") or os.environ.get("HEXBRAIN_DB") or "").strip()
+    if env:
+        return Path(env).expanduser().resolve()
+    return (default_data_dir() / "boresight.db").resolve()
+
+
+def default_models_dir() -> Path:
+    env = (os.environ.get("BORESIGHT_MODELS_DIR") or "").strip()
+    if env:
+        return Path(env).expanduser().resolve()
+    return (default_data_dir() / "models").resolve()
+
+
+def default_logos_dir(db_path: Path | str | None = None) -> Path:
+    if (os.environ.get("BORESIGHT_DATA_DIR") or "").strip():
+        return (default_data_dir() / "logos").resolve()
+    if db_path is not None:
+        cand = Path(db_path).expanduser().resolve().parent / "logos"
+        if cand.exists() or Path(db_path).expanduser().resolve().parent != (REPO_ROOT / "data").resolve():
+            return cand
+    return (default_data_dir() / "logos").resolve()
+
+
+def default_subdomains_dir(db_path: Path | str | None = None) -> Path:
+    if (os.environ.get("BORESIGHT_DATA_DIR") or "").strip():
+        return (default_data_dir() / "subdomains").resolve()
+    if db_path is not None:
+        cand = Path(db_path).expanduser().resolve().parent / "subdomains"
+        if cand.exists() or Path(db_path).expanduser().resolve().parent != (REPO_ROOT / "data").resolve():
+            return cand
+    return (default_data_dir() / "subdomains").resolve()
+
+
+def default_schema_path() -> Path:
+    try:
+        from ..config import get_settings
+
+        cand = get_settings().schema_path
+        if cand.is_file():
+            return cand
+    except Exception:
+        pass
+    return (REPO_ROOT / "db" / "schema.sql").resolve()
+
+
+DEFAULT_DB_PATH = default_db_path()
+DEFAULT_SCHEMA_PATH = default_schema_path()
+DEFAULT_LOGOS_DIR = default_logos_dir()
+DEFAULT_SUBDOMAINS_DIR = default_subdomains_dir()
+
+SAFE_GIT_FLAGS: tuple[str, ...] = (
+    "-c",
+    "core.symlinks=false",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "protocol.file.allow=never",
+)
+
+_DECOMPRESS_CHUNK = 64 * 1024
+
+
+def run_safe_git(
+    args: Sequence[str],
+    *,
+    timeout: float = 300.0,
+    check: bool = True,
+    capture_output: bool = False,
+    text: bool = False,
+) -> subprocess.CompletedProcess[Any]:
+    """Run git with hardened config disabling symlinks, fsmonitor hooks, and local file:// protocol."""
+    cmd = ["git", *SAFE_GIT_FLAGS, *args]
+    return subprocess.run(
+        cmd,
+        check=check,
+        timeout=timeout,
+        capture_output=capture_output,
+        text=text,
+    )
+
+
+def validate_global_host(host: str) -> bool:
+    """Resolve DNS for `host` and verify EVERY resolved IP is globally routable (anti-DNS-rebinding SSRF)."""
+    clean = (host or "").strip().lower().rstrip(".")
+    if not clean or clean == "localhost" or clean.endswith((".local", ".internal", ".localhost")):
+        return False
+    try:
+        ipaddress.ip_address(clean)
+        # Reject raw IP literals unconditionally
+        return False
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(clean, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    seen_any = False
+    for _fam, _stype, _proto, _canon, sockaddr in infos:
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            return False
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        seen_any = True
+        if (
+            not ip.is_global
+            or ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            return False
+    return seen_any
+
+
+def read_gzip_bounded(raw_gz: bytes, *, max_bytes: int = 128 * 1024 * 1024) -> bytes:
+    """Decompress gzip stream incrementally while enforcing an exact hard output byte cap."""
+    out = bytearray()
+    with gzip.GzipFile(fileobj=io.BytesIO(raw_gz), mode="rb") as gzf:
+        while True:
+            rem = max_bytes - len(out)
+            chunk = gzf.read(min(_DECOMPRESS_CHUNK, rem + 1))
+            if not chunk:
+                break
+            if len(out) + len(chunk) > max_bytes:
+                raise ValueError(f"Gzip payload exceeded max decompressed cap ({max_bytes} bytes)")
+            out.extend(chunk)
+    return bytes(out)
+
+
+def read_zip_member_bounded(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    *,
+    max_entry_bytes: int = 16 * 1024 * 1024,
+    remaining_total: int | None = None,
+) -> bytes:
+    """Stream-read a single ZIP member with symlink/special-mode rejection and strict byte caps."""
+    unix_mode = (info.external_attr >> 16) & 0o170000
+    if unix_mode != 0 and unix_mode != 0o100000:
+        raise ValueError(f"Non-regular file mode ({oct(unix_mode)}) forbidden in ZIP member: {info.filename!r}")
+    cap = max_entry_bytes if remaining_total is None else min(max_entry_bytes, int(remaining_total))
+    if cap < 0 or int(info.file_size) > cap:
+        raise ValueError(f"ZIP member {info.filename!r} exceeds decompressed safety cap ({cap} bytes)")
+    out = bytearray()
+    with zf.open(info, "r") as member_f:
+        while True:
+            rem = cap - len(out)
+            chunk = member_f.read(min(_DECOMPRESS_CHUNK, rem + 1))
+            if not chunk:
+                break
+            if len(out) + len(chunk) > cap:
+                raise ValueError(f"ZIP member {info.filename!r} exceeded actual decompressed cap ({cap} bytes)")
+            out.extend(chunk)
+    return bytes(out)
 
 FTS_TABLES = (
     "reports_fts",
@@ -176,13 +349,13 @@ def ensure_ingest_schema(conn: sqlite3.Connection) -> None:
 
 
 def connect_db(
-    db_path: Path | str = DEFAULT_DB_PATH,
+    db_path: Path | str | None = None,
     *,
     init_schema: bool = False,
-    schema_path: Path | str = DEFAULT_SCHEMA_PATH,
+    schema_path: Path | str | None = None,
 ) -> sqlite3.Connection:
     """Open SQLite with Boresight's mandatory WAL + FK + 30s busy_timeout pragmas."""
-    path = Path(db_path)
+    path = Path(db_path).expanduser().resolve() if db_path is not None else default_db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=30.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
@@ -197,10 +370,11 @@ def connect_db(
 
 def apply_schema(
     conn: sqlite3.Connection,
-    schema_path: Path | str = DEFAULT_SCHEMA_PATH,
+    schema_path: Path | str | None = None,
 ) -> None:
     """Apply canonical db/schema.sql idempotently plus incremental ingest migrations."""
-    sql = Path(schema_path).read_text(encoding="utf-8")
+    resolved_schema = Path(schema_path) if schema_path is not None else default_schema_path()
+    sql = resolved_schema.read_text(encoding="utf-8")
     conn.executescript(sql)
     ensure_ingest_schema(conn)
 
@@ -336,11 +510,11 @@ def resilient_http_get(
 
 
 def git_ls_remote_head(repo_url: str, *, timeout: float = 20.0) -> str | None:
-    """Resolve upstream git HEAD commit SHA without cloning via `git ls-remote`."""
+    """Resolve upstream git HEAD commit SHA without cloning via hardened `git ls-remote`."""
     git_url = repo_url if repo_url.endswith(".git") else f"{repo_url}.git"
     try:
-        proc = subprocess.run(
-            ["git", "ls-remote", git_url, "HEAD"],
+        proc = run_safe_git(
+            ["ls-remote", git_url, "HEAD"],
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -690,11 +864,14 @@ def verify_db_integrity(conn: sqlite3.Connection) -> dict[str, Any]:
 
 def collect_db_stats(
     conn: sqlite3.Connection,
-    db_path: Path | str = DEFAULT_DB_PATH,
-    logos_dir: Path | str = DEFAULT_LOGOS_DIR,
-    subdomains_dir: Path | str = DEFAULT_SUBDOMAINS_DIR,
+    db_path: Path | str | None = None,
+    logos_dir: Path | str | None = None,
+    subdomains_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Collect comprehensive corpus, feed, and disk statistics."""
+    resolved_db = Path(db_path).expanduser().resolve() if db_path is not None else default_db_path()
+    resolved_logos = Path(logos_dir).expanduser().resolve() if logos_dir is not None else default_logos_dir(resolved_db)
+    resolved_subs = Path(subdomains_dir).expanduser().resolve() if subdomains_dir is not None else default_subdomains_dir(resolved_db)
     q1 = lambda sql: conn.execute(sql).fetchone()[0]
     tables = {
         str(r[0])
@@ -747,13 +924,13 @@ def collect_db_stats(
         "SELECT COUNT(*) AS programs, COALESCE(SUM(total), 0) AS subdomains FROM program_assets"
     ).fetchone()
 
-    db_file = Path(db_path)
+    db_file = resolved_db
     db_bytes = db_file.stat().st_size if db_file.exists() else 0
     wal_file = Path(str(db_file) + "-wal")
     wal_bytes = wal_file.stat().st_size if wal_file.exists() else 0
-    logos_path = Path(logos_dir)
+    logos_path = resolved_logos
     logo_files = list(logos_path.glob("*")) if logos_path.exists() else []
-    sub_path = Path(subdomains_dir)
+    sub_path = resolved_subs
     sub_files = list(sub_path.glob("*.txt.gz")) if sub_path.exists() else []
 
     runs = [

@@ -222,22 +222,105 @@
 }
 
 .artifactHead {
-  cursor: pointer;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: space-between;
   gap: 10px;
   padding: 10px 14px;
   background: var(--bg);
   border-bottom: 1px solid var(--line);
-  list-style: none;
 }
 
-.artifactHead small {
+.artifactToggle {
+  cursor: pointer;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  background: none;
+  border: none;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.artifactMeta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
   margin-left: auto;
+}
+
+.artifactMeta small {
   color: var(--dim);
   font-size: 0.7rem;
   font-variation-settings: "MONO" 0.6;
+}
+
+.artActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.editGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.editGrid select {
+  width: 100%;
+  padding: 8px 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  font-size: 0.84rem;
+}
+
+.trendHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.trendLegend {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 0.68rem;
+  color: var(--dim);
+  font-variation-settings: "MONO" 0.55;
+}
+
+.trendLegend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.trendLegend i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.trendSvg {
+  width: 100%;
+  height: auto;
+  max-height: 170px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  font-family: var(--font-mono);
 }
 
 .artifactBody {

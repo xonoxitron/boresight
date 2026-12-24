@@ -43,3 +43,90 @@
   color: var(--local);
   opacity: 1;
 }
+
+.citeWrap {
+  position: relative;
+  display: inline-block;
+}
+
+.citeLink {
+  font-variation-settings: "MONO" 0.55;
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-underline-offset: 2px;
+}
+
+.citeCard {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 5px);
+  z-index: 42;
+  width: min(320px, 82vw);
+  padding: 10px 12px;
+  background: var(--panel);
+  border: 1px solid var(--line-hi);
+  border-radius: 6px;
+  box-shadow: 0 14px 34px rgba(var(--shadow-rgb), 0.42);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  text-align: left;
+  font-size: 0.78rem;
+  line-height: 1.4;
+  color: var(--ink);
+}
+
+.citeTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.7rem;
+  font-variation-settings: "MONO" 0.65;
+  color: var(--signal);
+}
+
+.citeBadge {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--raise);
+  border: 1px solid var(--line);
+  color: var(--local);
+  font-size: 0.64rem;
+}
+
+.citeTitle {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.citeMeta {
+  font-size: 0.7rem;
+  color: var(--dim);
+  font-variation-settings: "MONO" 0.5;
+}
+
+.citeExcerpt {
+  font-size: 0.74rem;
+  color: var(--ink);
+  opacity: 0.85;
+}
+
+.citeLoading {
+  font-size: 0.72rem;
+  color: var(--dim);
+  font-variation-settings: "MONO" 0.55;
+}
+
+.citeFoot {
+  display: flex;
+  gap: 10px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+  font-size: 0.7rem;
+  font-variation-settings: "MONO" 0.55;
+}
+
+.citeFoot a {
+  color: var(--signal);
+}

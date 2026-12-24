@@ -16,6 +16,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 import sys
@@ -1289,6 +1290,18 @@ def generate_lora_artifacts(
         repo_root_rel = "."
 
     base_path = repo_root / base_model_rel
+    if not base_path.is_file():
+        env_models = (os.environ.get("BORESIGHT_MODELS_DIR") or "").strip()
+        env_data = (os.environ.get("BORESIGHT_DATA_DIR") or "").strip()
+        for alt_dir in (
+            Path(env_models).expanduser().resolve() if env_models else None,
+            (Path(env_data).expanduser().resolve() / "models") if env_data else None,
+        ):
+            if alt_dir is not None:
+                cand = alt_dir / "llm" / Path(base_model_rel).name
+                if cand.is_file():
+                    base_path = cand
+                    break
     geo = resolve_base_model_geometry(base_path, repo_root)
 
     n_layers = int(geo["n_layers"])

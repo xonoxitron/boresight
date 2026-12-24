@@ -1,5 +1,5 @@
 name: "Boresight Offline Scanner & SBOM Enricher"
-description: "100% offline security scanner (Nuclei, Burp, SARIF, Nmap) and CycloneDX/SPDX SBOM enrichment with CISA KEV/EPSS, H1 precedents, MITRE ATT&CK, OWASP fixes, SigmaHQ rules, PR summary, and SARIF upload."
+description: "100% offline security scanner (Nuclei, Burp, SARIF, Nmap) and CycloneDX/SPDX SBOM enrichment with CISA KEV/EPSS, H1 precedents, MITRE ATT&CK, OWASP fixes, SigmaHQ rules, baseline diffing, PR summary, and SARIF upload."
 author: "xonoxitron"
 branding:
   icon: "crosshair"
@@ -10,13 +10,21 @@ inputs:
     description: "Path to scanner or SBOM file (Nuclei JSONL, Burp XML, SARIF 2.1.0, Nmap XML, CycloneDX/SPDX JSON)"
     required: true
   format:
-    description: "Input format: auto | nuclei | burp | sarif | nmap | sbom"
+    description: "Input format: auto | nuclei | burp | sarif | nmap | sbom | ebpf-sentinel | metamorph"
     required: false
     default: "auto"
   fail-on:
     description: "CI policy gate threshold (exits non-zero on breach): none | kev | critical | high | medium | low"
     required: false
     default: "kev"
+  baseline:
+    description: "Optional baseline scanner file or enriched JSON snapshot to diff against for PR regression gating"
+    required: false
+    default: ""
+  fail-on-new:
+    description: "When baseline is set, exit 2 only on net-new or escalated regressions (true or false)"
+    required: false
+    default: "false"
   epss-threshold:
     description: "FIRST EPSS percentage threshold for elevated risk flagging (0-100)"
     required: false
@@ -38,7 +46,11 @@ inputs:
     required: false
     default: ""
   pack-sha256:
-    description: "Expected 64-hex SHA-256 checksum for pack-url download verification"
+    description: "Expected 64-hex SHA-256 checksum for pack-url archive download verification"
+    required: false
+    default: ""
+  pack-manifest-sha256:
+    description: "Optional expected 64-hex SHA-256 checksum of manifest.json inside the Portable Knowledge Pack"
     required: false
     default: ""
   embedder-only:
@@ -58,9 +70,9 @@ inputs:
     required: false
     default: "3.12"
   boresight-version:
-    description: "Boresight version to install when run from marketplace (ignored for local action checkout)"
+    description: "Boresight version to install (uses local action checkout when matching or set to 'local')"
     required: false
-    default: "0.4.0"
+    default: "0.5.0"
 
 outputs:
   md-path:
@@ -70,7 +82,7 @@ outputs:
     description: "Path to generated JSON enrichment report"
     value: ${{ steps.enrich.outputs.json_path }}
   sarif-path:
-    description: "Path to generated SARIF 2.1.0 report"
+    description: "Path to generated SARIF 2.1.0 report (non-empty only when created)"
     value: ${{ steps.enrich.outputs.sarif_path }}
   policy-passed:
     description: "Whether the --fail-on security policy gate passed (true or false)"
@@ -86,77 +98,145 @@ runs:
   using: "composite"
   steps:
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
       with:
         python-version: ${{ inputs.python-version }}
 
-    - name: Restore cached Boresight embedder & Portable Pack
-      uses: actions/cache@v4
+    - name: Restore cached Boresight models & Portable Pack archive
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: |
           ~/.cache/boresight/models
-          ~/.cache/boresight/pack
-        key: boresight-ci-v0.4.0-${{ runner.os }}-${{ inputs.embedder-only }}-${{ inputs.pack-sha256 || 'local' }}
+          ~/.cache/boresight/pack-archive
+        key: boresight-ci-v0.5.0-${{ runner.os }}-${{ inputs.embedder-only }}-${{ inputs.pack-sha256 || 'local' }}
         restore-keys: |
-          boresight-ci-v0.4.0-${{ runner.os }}-${{ inputs.embedder-only }}-
+          boresight-ci-v0.5.0-${{ runner.os }}-${{ inputs.embedder-only }}-
 
     - name: Install Boresight CLI
       shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_BORESIGHT_VERSION: ${{ inputs.boresight-version }}
       run: |
         set -euo pipefail
         python -m pip install --upgrade pip
-        if [ -f "${{ github.action_path }}/pyproject.toml" ]; then
-          python -m pip install "${{ github.action_path }}"
+        LOCAL_VER=""
+        if [ -f "${ACTION_PATH}/pyproject.toml" ]; then
+          LOCAL_VER="$(python - "${ACTION_PATH}/pyproject.toml" << 'PY'
+        import sys, tomllib
+        with open(sys.argv[1], "rb") as f:
+            print(tomllib.load(f).get("project", {}).get("version", ""))
+        PY
+          )"
+        fi
+        if [ -f "${ACTION_PATH}/pyproject.toml" ] && {
+          [ -z "${INPUT_BORESIGHT_VERSION}" ] \
+          || [ "${INPUT_BORESIGHT_VERSION}" = "local" ] \
+          || [ "${INPUT_BORESIGHT_VERSION}" = "${LOCAL_VER}" ];
+        }; then
+          python -m pip install "${ACTION_PATH}"
         else
-          python -m pip install "boresight==${{ inputs.boresight-version }}"
+          python -m pip install "boresight==${INPUT_BORESIGHT_VERSION}"
         fi
 
     - name: Provision embedder & verify Portable Knowledge Pack
       id: provision
       shell: bash
       env:
-        BORESIGHT_MODELS_DIR: ${{ runner.temp }}/boresight-cache/models
+        RUNNER_TEMP_DIR: ${{ runner.temp }}
+        INPUT_EMBEDDER_ONLY: ${{ inputs.embedder-only }}
+        INPUT_DB_PATH: ${{ inputs.db-path }}
+        INPUT_PACK_PATH: ${{ inputs.pack-path }}
+        INPUT_PACK_URL: ${{ inputs.pack-url }}
+        INPUT_PACK_SHA256: ${{ inputs.pack-sha256 }}
+        INPUT_PACK_MANIFEST_SHA256: ${{ inputs.pack-manifest-sha256 }}
       run: |
         set -euo pipefail
-        CACHE_ROOT="$HOME/.cache/boresight"
-        mkdir -p "$CACHE_ROOT/models" "$CACHE_ROOT/pack" "${{ runner.temp }}/boresight-out"
+        CACHE_ROOT="${HOME}/.cache/boresight"
+        WORK_DIR="${RUNNER_TEMP_DIR}/boresight-work"
+        OUT_DIR="${RUNNER_TEMP_DIR}/boresight-out"
+        mkdir -p "${CACHE_ROOT}/models" "${CACHE_ROOT}/pack-archive" "${WORK_DIR}" "${OUT_DIR}"
 
-        export BORESIGHT_MODELS_DIR="$CACHE_ROOT/models"
-        if [ "${{ inputs.embedder-only }}" = "true" ]; then
+        export BORESIGHT_MODELS_DIR="${CACHE_ROOT}/models"
+        if [ "${INPUT_EMBEDDER_ONLY}" = "true" ]; then
           boresight models pull --profile embedder-only
         else
           boresight models pull --profile full
         fi
 
-        RESOLVED_DB="${{ inputs.db-path }}"
-        if [ -z "$RESOLVED_DB" ]; then
-          PACK_SRC="${{ inputs.pack-path }}"
-          if [ -z "$PACK_SRC" ] && [ -n "${{ inputs.pack-url }}" ]; then
-            PACK_ARCHIVE="$CACHE_ROOT/pack/boresight-pack.tar.gz"
-            if [ ! -f "$PACK_ARCHIVE" ]; then
-              curl -fsSL --retry 3 -o "${PACK_ARCHIVE}.part" "${{ inputs.pack-url }}"
-              if [ -n "${{ inputs.pack-sha256 }}" ]; then
-                echo "${{ inputs.pack-sha256 }}  ${PACK_ARCHIVE}.part" | sha256sum -c -
+        verify_sha256() {
+          python - "$1" "$2" << 'PY'
+        import hashlib, sys
+        path, expected = sys.argv[1], sys.argv[2].strip().lower()
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        actual = h.hexdigest()
+        if actual != expected:
+            print(f"::error::SHA-256 mismatch for {path}: expected {expected}, got {actual}", file=sys.stderr)
+            raise SystemExit(1)
+        PY
+        }
+
+        RESOLVED_DB="${INPUT_DB_PATH}"
+        if [ -z "${RESOLVED_DB}" ]; then
+          PACK_SRC="${INPUT_PACK_PATH}"
+          if [ -z "${PACK_SRC}" ] && [ -n "${INPUT_PACK_URL}" ]; then
+            URL_CLEAN="${INPUT_PACK_URL%%\?*}"
+            URL_CLEAN="${URL_CLEAN%%\#*}"
+            SUFFIX=".tar.gz"
+            case "${URL_CLEAN}" in
+              *.zip) SUFFIX=".zip" ;;
+              *.tgz) SUFFIX=".tgz" ;;
+              *.tar.gz) SUFFIX=".tar.gz" ;;
+            esac
+            PACK_ARCHIVE="${CACHE_ROOT}/pack-archive/boresight-pack${SUFFIX}"
+
+            NEED_DOWNLOAD=1
+            if [ -f "${PACK_ARCHIVE}" ]; then
+              if [ -n "${INPUT_PACK_SHA256}" ]; then
+                if verify_sha256 "${PACK_ARCHIVE}" "${INPUT_PACK_SHA256}" 2>/dev/null; then
+                  NEED_DOWNLOAD=0
+                else
+                  echo "::warning::Cached pack archive failed SHA-256 check; re-downloading fresh archive."
+                  rm -f "${PACK_ARCHIVE}"
+                fi
+              else
+                echo "::warning::pack-sha256 not set; discarding cached pack archive to avoid serving stale data."
+                rm -f "${PACK_ARCHIVE}"
               fi
-              mv "${PACK_ARCHIVE}.part" "$PACK_ARCHIVE"
             fi
-            PACK_SRC="$PACK_ARCHIVE"
+
+            if [ "${NEED_DOWNLOAD}" -eq 1 ]; then
+              curl -fsSL --retry 3 -o "${PACK_ARCHIVE}.part" "${INPUT_PACK_URL}"
+              if [ -n "${INPUT_PACK_SHA256}" ]; then
+                verify_sha256 "${PACK_ARCHIVE}.part" "${INPUT_PACK_SHA256}"
+              fi
+              mv -f "${PACK_ARCHIVE}.part" "${PACK_ARCHIVE}"
+            fi
+            PACK_SRC="${PACK_ARCHIVE}"
           fi
 
-          if [ -z "$PACK_SRC" ]; then
+          if [ -z "${PACK_SRC}" ]; then
             echo "::error::Provide one of inputs.db-path, inputs.pack-path, or inputs.pack-url." >&2
             exit 1
           fi
 
-          RESOLVED_DB="$CACHE_ROOT/pack/boresight.db"
-          if [ -d "$PACK_SRC" ]; then
-            BORESIGHT_OFFLINE=1 boresight pack verify "$PACK_SRC"
+          # Import into ephemeral WORK_DIR (not ~/.cache) so cache never stores both archive and unpacked DB
+          RESOLVED_DB="${WORK_DIR}/boresight.db"
+          MANIFEST_ARGS=()
+          if [ -n "${INPUT_PACK_MANIFEST_SHA256}" ]; then
+            MANIFEST_ARGS+=(--expected-manifest-sha256 "${INPUT_PACK_MANIFEST_SHA256}")
           fi
-          BORESIGHT_OFFLINE=1 boresight pack import "$PACK_SRC" "$RESOLVED_DB" --overwrite
+          if [ -d "${PACK_SRC}" ]; then
+            BORESIGHT_OFFLINE=1 boresight pack verify "${PACK_SRC}" "${MANIFEST_ARGS[@]}"
+          fi
+          BORESIGHT_OFFLINE=1 boresight pack import "${PACK_SRC}" "${RESOLVED_DB}" --overwrite "${MANIFEST_ARGS[@]}"
         fi
 
-        echo "db_path=$RESOLVED_DB" >> "$GITHUB_OUTPUT"
-        echo "models_dir=$CACHE_ROOT/models" >> "$GITHUB_OUTPUT"
+        echo "db_path=${RESOLVED_DB}" >> "${GITHUB_OUTPUT}"
+        echo "models_dir=${CACHE_ROOT}/models" >> "${GITHUB_OUTPUT}"
 
     - name: Run 100% offline boresight enrich & emit Markdown/JSON/SARIF
       id: enrich
@@ -164,33 +244,66 @@ runs:
       env:
         BORESIGHT_OFFLINE: "1"
         BORESIGHT_MODELS_DIR: ${{ steps.provision.outputs.models_dir }}
+        DB_PATH: ${{ steps.provision.outputs.db_path }}
+        RUNNER_TEMP_DIR: ${{ runner.temp }}
+        INPUT_FILE: ${{ inputs.input-file }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_FAIL_ON_NEW: ${{ inputs.fail-on-new }}
+        INPUT_EPSS_THRESHOLD: ${{ inputs.epss-threshold }}
+        INPUT_LIMIT: ${{ inputs.limit }}
       run: |
         set -uo pipefail
-        OUT_DIR="${{ runner.temp }}/boresight-out"
-        MD_OUT="$OUT_DIR/boresight-enrich.md"
-        JSON_OUT="$OUT_DIR/boresight-enrich.json"
-        SARIF_OUT="$OUT_DIR/boresight-enrich.sarif"
+        OUT_DIR="${RUNNER_TEMP_DIR}/boresight-out"
+        mkdir -p "${OUT_DIR}"
+        MD_OUT="${OUT_DIR}/boresight-enrich.md"
+        JSON_OUT="${OUT_DIR}/boresight-enrich.json"
+        SARIF_OUT="${OUT_DIR}/boresight-enrich.sarif"
 
-        boresight enrich "${{ inputs.input-file }}" \
-          --db "${{ steps.provision.outputs.db_path }}" \
-          --format "${{ inputs.format }}" \
-          --fail-on "${{ inputs.fail-on }}" \
-          --epss-threshold "${{ inputs.epss-threshold }}" \
-          --limit "${{ inputs.limit }}" \
-          --md-out "$MD_OUT" \
-          --json-out "$JSON_OUT" \
-          --sarif-out "$SARIF_OUT"
+        ENRICH_ARGS=(
+          enrich "${INPUT_FILE}"
+          --db "${DB_PATH}"
+          --format "${INPUT_FORMAT}"
+          --fail-on "${INPUT_FAIL_ON}"
+          --epss-threshold "${INPUT_EPSS_THRESHOLD}"
+          --limit "${INPUT_LIMIT}"
+          --md-out "${MD_OUT}"
+          --json-out "${JSON_OUT}"
+          --sarif-out "${SARIF_OUT}"
+        )
+        if [ -n "${INPUT_BASELINE}" ]; then
+          ENRICH_ARGS+=(--baseline "${INPUT_BASELINE}")
+        fi
+        if [ "${INPUT_FAIL_ON_NEW}" = "true" ]; then
+          ENRICH_ARGS+=(--fail-on-new)
+        fi
+
+        boresight "${ENRICH_ARGS[@]}"
         ENRICH_RC=$?
 
-        echo "md_path=$MD_OUT" >> "$GITHUB_OUTPUT"
-        echo "json_path=$JSON_OUT" >> "$GITHUB_OUTPUT"
-        echo "sarif_path=$SARIF_OUT" >> "$GITHUB_OUTPUT"
-        echo "enrich_rc=$ENRICH_RC" >> "$GITHUB_OUTPUT"
+        if [ -s "${MD_OUT}" ]; then
+          echo "md_path=${MD_OUT}" >> "${GITHUB_OUTPUT}"
+        else
+          echo "md_path=" >> "${GITHUB_OUTPUT}"
+        fi
+        if [ -s "${JSON_OUT}" ]; then
+          echo "json_path=${JSON_OUT}" >> "${GITHUB_OUTPUT}"
+        else
+          echo "json_path=" >> "${GITHUB_OUTPUT}"
+        fi
+        if [ -s "${SARIF_OUT}" ]; then
+          echo "sarif_path=${SARIF_OUT}" >> "${GITHUB_OUTPUT}"
+        else
+          echo "sarif_path=" >> "${GITHUB_OUTPUT}"
+        fi
+        echo "enrich_rc=${ENRICH_RC}" >> "${GITHUB_OUTPUT}"
 
-        if [ -f "$JSON_OUT" ]; then
-          python - "$JSON_OUT" >> "$GITHUB_OUTPUT" << 'PY'
+        if [ -s "${JSON_OUT}" ]; then
+          python - "${JSON_OUT}" >> "${GITHUB_OUTPUT}" << 'PY'
         import json, sys
-        data = json.loads(open(sys.argv[1], encoding="utf-8").read())
+        with open(sys.argv[1], encoding="utf-8") as f:
+            data = json.load(f)
         s = data.get("summary") or {}
         print(f"policy_passed={str(bool(s.get('policy_passed', True))).lower()}")
         print(f"p0_kev_count={int(s.get('p0_kev', 0))}")
@@ -198,25 +311,29 @@ runs:
         PY
         fi
 
-        if [ -f "$MD_OUT" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-          cat "$MD_OUT" >> "$GITHUB_STEP_SUMMARY"
+        if [ -s "${MD_OUT}" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat "${MD_OUT}" >> "${GITHUB_STEP_SUMMARY}"
         fi
 
-        if [ "$ENRICH_RC" -ne 0 ] && [ "$ENRICH_RC" -ne 2 ]; then
-          exit "$ENRICH_RC"
+        if [ "${ENRICH_RC}" -ne 0 ] && [ "${ENRICH_RC}" -ne 2 ]; then
+          exit "${ENRICH_RC}"
         fi
 
     - name: Upload enriched SARIF 2.1.0 to GitHub Code Scanning
       if: inputs.upload-sarif == 'true' && always() && steps.enrich.outputs.sarif_path != ''
-      uses: github/codeql-action/upload-sarif@v3
+      uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
       with:
         sarif_file: ${{ steps.enrich.outputs.sarif_path }}
         category: ${{ inputs.sarif-category }}
 
     - name: Enforce security policy gate exit code
       shell: bash
+      env:
+        ENRICH_RC: ${{ steps.enrich.outputs.enrich_rc }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        P0_KEV_COUNT: ${{ steps.enrich.outputs.p0_kev_count }}
       run: |
-        if [ "${{ steps.enrich.outputs.enrich_rc }}" = "2" ]; then
-          echo "::error::Boresight offline enrichment breached --fail-on=${{ inputs.fail-on }} policy gate (P0 KEV: ${{ steps.enrich.outputs.p0_kev_count }})."
+        if [ "${ENRICH_RC}" = "2" ]; then
+          echo "::error::Boresight offline enrichment breached --fail-on=${INPUT_FAIL_ON} policy gate (P0 KEV: ${P0_KEV_COUNT})."
           exit 2
         fi

@@ -342,7 +342,7 @@ def test_ollama_catalog_show_embed_and_path_traversal_rejection(api_client: Test
     # GET /api/version
     rv = api_client.get("/api/version")
     assert rv.status_code == 200
-    assert rv.json()["version"] == __version__ == "0.4.0"
+    assert rv.json()["version"] == __version__ == "0.5.0"
 
     # GET /api/tags (4 models)
     rt = api_client.get("/api/tags")

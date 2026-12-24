@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import Sheet from "@/components/Sheet";
 import { Sev } from "@/components/Bars";
+import PinToEngagementBtn from "@/components/PinToEngagementBtn";
 import { SkeletonLines } from "@/components/Skeleton";
 import Writeup from "@/components/Writeup";
 import { getReportDetail, getSimilarReports } from "@/lib/api";
@@ -258,6 +259,15 @@ export default function ReportPage() {
           </Link>
 
           <div className={s.sideExportRow}>
+            <PinToEngagementBtn
+              compact
+              kind="report"
+              title={`#${report.id}: ${report.title}`}
+              refId={`report:${report.id}`}
+              contentMd={buildReportMarkdown(report)}
+              payload={{ id: report.id, title: report.title, program: prog, severity: report.severity, bounty: report.bounty }}
+              defaultProgram={prog || undefined}
+            />
             <button type="button" className={s.sideExportBtn} onClick={handleExportMd}>
               {exportedMd ? "Saved .md" : "Download .md"}
             </button>

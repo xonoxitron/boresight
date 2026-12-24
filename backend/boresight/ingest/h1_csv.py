@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import re
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -20,10 +21,26 @@ from ._db import (
     touch_data_at,
     track_fetch_run,
     utc_now_iso,
+    validate_global_host,
 )
 
 H1_CSV_URL = "https://raw.githubusercontent.com/reddelexc/hackerone-reports/master/data.csv"
 BATCH_SIZE = 250
+MAX_CSV_REDIRECTS = 5
+
+
+def _validate_csv_remote_url(url: str) -> str:
+    """Enforce HTTPS-only, no credentials, and global-routable DNS IP on remote CSV URLs (anti-SSRF)."""
+    clean = (url or "").strip()
+    parsed = urllib.parse.urlparse(clean)
+    if parsed.scheme.lower() != "https":
+        raise ValueError(f"Refusing non-HTTPS CSV source URL: {clean!r}")
+    if parsed.username or parsed.password:
+        raise ValueError("CSV source URL must not embed credentials.")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or not validate_global_host(host):
+        raise ValueError(f"Refusing CSV source URL resolving to non-global or invalid host: {host!r}")
+    return clean
 
 
 def _slugify_program(name: str) -> str:
@@ -49,18 +66,28 @@ def _load_csv_text(
     else:
         src_url = H1_CSV_URL
 
-    with httpx.Client(timeout=30.0, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as client:
-        resp, not_modified = resilient_http_get(
-            client,
-            src_url,
-            conn=conn,
-            cache_key="h1_csv",
-            use_cache=use_cache,
-            timeout=30.0,
-        )
-        if not_modified or resp is None:
-            return None, src_url, None, True
-        return resp.text, src_url, resp, False
+    cur_url = _validate_csv_remote_url(src_url)
+    with httpx.Client(timeout=30.0, follow_redirects=False, headers={"User-Agent": USER_AGENT}) as client:
+        for _hop in range(MAX_CSV_REDIRECTS + 1):
+            cur_url = _validate_csv_remote_url(cur_url)
+            resp, not_modified = resilient_http_get(
+                client,
+                cur_url,
+                conn=conn,
+                cache_key="h1_csv",
+                use_cache=use_cache,
+                timeout=30.0,
+            )
+            if not_modified or resp is None:
+                return None, cur_url, None, True
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = resp.headers.get("location")
+                if not loc:
+                    raise ValueError(f"Redirect without Location header from {cur_url!r}")
+                cur_url = urllib.parse.urljoin(cur_url, loc.strip())
+                continue
+            return resp.text, cur_url, resp, False
+    raise ValueError(f"Too many redirects while fetching CSV source: {src_url!r}")
 
 
 def ingest_h1_csv(

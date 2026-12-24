@@ -1,4 +1,4 @@
-# Boresight v0.4.0: Scheduled Corpus Refresh & Offline Pipeline Unit
+# Boresight v0.5.0: Scheduled Corpus Refresh & Offline Pipeline Unit
 # Triggered by deploy/boresight-refresh.timer (explicitly allowed outbound sync only).
 #
 # Installation:
@@ -23,6 +23,7 @@ Environment=PYTHONUNBUFFERED=1
 Environment=BORESIGHT_PYTHON=/opt/boresight/.venv/bin/python
 Environment=BORESIGHT_DATA_DIR=/var/lib/boresight/data
 Environment=BORESIGHT_DB=/var/lib/boresight/data/boresight.db
+Environment=BORESIGHT_MODELS_DIR=/var/lib/boresight/data/models
 ExecStart=/bin/bash /opt/boresight/scripts/sync_corpus.sh --full
 ExecStart=/bin/bash /opt/boresight/scripts/build_knowledge_pack.sh
 

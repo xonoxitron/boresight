@@ -1,6 +1,6 @@
-# Boresight LoRA Fine-Tuning & ASMIE `.asml` Hot-Swap Cookbook (`v0.4.0`)
+# Boresight LoRA Fine-Tuning & ASMIE `.asml` Hot-Swap Cookbook (`v0.5.0`)
 
-This cookbook walks end-to-end from Boresight's **5-track, 61,632-record, zero-drift / zero-leakage ML trainset** to a fine-tuned domain LoRA adapter exported into ASMIE `v0.4.0`'s cryptographic **`.asml`** format and hot-swapped live at **`1.32 us/op`** with zero base-model copies.
+This cookbook walks end-to-end from Boresight's **5-track, 61,572-record, zero-drift / `0.00%`-leakage ML trainset** to a fine-tuned domain LoRA adapter exported into ASMIE `v0.4.0`'s cryptographic **`.asml`** format and hot-swapped live at **`1.32 us/op`** with zero base-model copies.
 
 ---
 
@@ -39,7 +39,7 @@ BORESIGHT_OFFLINE=1 .venv/bin/python examples/08_trainset_and_lora/01_inspect_an
 
 ## 3. Stage 1: Assistant-Only Completion SFT (`TRL SFTTrainer`)
 
-To avoid wasting capacity memorizing system prompts and `<untrusted_report_content>` wrappers, mask loss strictly to **assistant completion tokens** (`DataCollatorForCompletionOnlyLM` on `<|im_start|>assistant\n` or `assistant_only_loss=True` in recent TRL):
+To avoid wasting capacity memorizing system prompts and `<untrusted_data nonce="...">` wrappers, mask loss strictly to **assistant completion tokens** (`DataCollatorForCompletionOnlyLM` on `<|im_start|>assistant\n` or `assistant_only_loss=True` in recent TRL):
 
 ```python
 from datasets import load_dataset

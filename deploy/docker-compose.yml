@@ -1,7 +1,11 @@
-# Boresight v0.4.0: Hardened Offline Docker Compose Stack
+# Boresight v0.5.0: Hardened Offline Docker Compose Stack
 #
 # Quickstart:
 #   docker compose -f deploy/docker-compose.yml up --build
+#
+# Writable state-DB overlay profile (keeps /data:ro while persisting receipts,
+# engagements, sessions & pack verification scratch under named volume /state):
+#   docker compose -f deploy/docker-compose.yml --profile overlay up --build boresight-overlay
 #
 # Security defaults:
 # - Attached to an `internal: true` Docker bridge (`boresight_offline`) enforcing
@@ -20,7 +24,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: runtime
-    image: boresight:0.4.0
+    image: boresight:0.5.0
     container_name: boresight
     restart: unless-stopped
     user: "65532:65532"
@@ -31,7 +35,7 @@ services:
     cap_drop:
       - ALL
     tmpfs:
-      - /tmp:size=64m,noexec,nosuid,nodev
+      - /tmp:size=512m,noexec,nosuid,nodev
     networks:
       - boresight_offline
     ports:
@@ -44,6 +48,7 @@ services:
       BORESIGHT_DB: "/data/boresight.db"
       BORESIGHT_DATA_DIR: "/data"
       BORESIGHT_MODELS_DIR: "/data/models"
+      BORESIGHT_WORK_DIR: "/tmp/boresight"
       # Optional: route operational tables (receipts/sessions/engagements) to a writable overlay DB
       BORESIGHT_STATE_DB: "${BORESIGHT_STATE_DB:-}"
       # Leave unset to use dynamic default: min(6, max(1, (os.cpu_count() or 2) // 2))
@@ -58,13 +63,7 @@ services:
     volumes:
       - "${BORESIGHT_HOST_DATA_DIR:-../data}:/data:ro"
     healthcheck:
-      test:
-        [
-          "CMD",
-          "python3",
-          "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/readyz', timeout=2).read()",
-        ]
+      test: ["CMD", "/usr/local/bin/bs-healthcheck", "/readyz"]
       interval: 20s
       timeout: 3s
       retries: 3
@@ -82,6 +81,72 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+  boresight-overlay:
+    profiles: ["overlay"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: runtime
+    image: boresight:0.5.0
+    container_name: boresight-overlay
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    pids_limit: 128
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:size=512m,noexec,nosuid,nodev
+    networks:
+      - boresight_offline
+    ports:
+      - "127.0.0.1:${BORESIGHT_PORT:-8787}:8787"
+    environment:
+      BORESIGHT_OFFLINE: "1"
+      BORESIGHT_READONLY: "1"
+      BORESIGHT_HOST: "0.0.0.0"
+      BORESIGHT_PORT: "8787"
+      BORESIGHT_DB: "/data/boresight.db"
+      BORESIGHT_DATA_DIR: "/data"
+      BORESIGHT_MODELS_DIR: "/data/models"
+      BORESIGHT_STATE_DB: "/state/boresight-state.db"
+      BORESIGHT_WORK_DIR: "/state/work"
+      BORESIGHT_THREADS: "${BORESIGHT_THREADS:-}"
+      BORESIGHT_KV_DTYPE: "${BORESIGHT_KV_DTYPE:-i8}"
+      BORESIGHT_TURBOQUANT: "${BORESIGHT_TURBOQUANT:-0}"
+      BORESIGHT_API_TOKEN: "${BORESIGHT_API_TOKEN:-}"
+      BORESIGHT_API_TOKENS: "${BORESIGHT_API_TOKENS:-}"
+      BORESIGHT_LORA_PATH: "${BORESIGHT_LORA_PATH:-}"
+      BORESIGHT_LORA_SHA256: "${BORESIGHT_LORA_SHA256:-}"
+      BORESIGHT_LOG_FORMAT: "${BORESIGHT_LOG_FORMAT:-json}"
+    volumes:
+      - "${BORESIGHT_HOST_DATA_DIR:-../data}:/data:ro"
+      - "boresight_state:/state:rw"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/bs-healthcheck", "/readyz"]
+      interval: 20s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "${BORESIGHT_CPU_LIMIT:-6.0}"
+          memory: "${BORESIGHT_MEM_LIMIT:-4G}"
+          pids: 128
+        reservations:
+          memory: "512M"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  boresight_state:
 
 networks:
   boresight_offline:

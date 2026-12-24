@@ -8,12 +8,12 @@ from pathlib import Path
 from typing import Any
 
 from ._db import (
-    DEFAULT_DB_PATH,
-    DEFAULT_LOGOS_DIR,
-    DEFAULT_SCHEMA_PATH,
-    DEFAULT_SUBDOMAINS_DIR,
     collect_db_stats,
     connect_db,
+    default_db_path,
+    default_logos_dir,
+    default_schema_path,
+    default_subdomains_dir,
     get_meta,
     verify_db_integrity,
 )
@@ -50,8 +50,10 @@ def run_phase_a(
 ) -> dict[str, Any]:
     """Phase A: Fast seed (15,316 CSV + all supplementary feeds + top N full H1 details + index + verify)."""
     report: dict[str, Any] = {}
+    logos_dir = default_logos_dir(db_path)
+    subdomains_dir = default_subdomains_dir(db_path)
     print("[phase-a] 1/7 Initializing schema...", flush=True)
-    conn = connect_db(db_path, init_schema=True, schema_path=DEFAULT_SCHEMA_PATH)
+    conn = connect_db(db_path, init_schema=True, schema_path=default_schema_path())
     conn.close()
 
     print("[phase-a] 2/7 Importing HackerOne CSV rows...", flush=True)
@@ -87,15 +89,15 @@ def run_phase_a(
     print(f"  -> {report['cves']}", flush=True)
 
     print("[phase-a] 7/7 Ingesting Chaos subdomains + local program logos...", flush=True)
-    report["chaos"] = ingest_chaos(db_path, subdomains_dir=DEFAULT_SUBDOMAINS_DIR, max_total_mb=chaos_max_mb, force=force)
+    report["chaos"] = ingest_chaos(db_path, subdomains_dir=subdomains_dir, max_total_mb=chaos_max_mb, force=force)
     print(f"  -> chaos: {report['chaos']}", flush=True)
-    report["logos"] = ingest_logos(db_path, logos_dir=DEFAULT_LOGOS_DIR, max_logos=500)
+    report["logos"] = ingest_logos(db_path, logos_dir=logos_dir, max_logos=500)
     print(f"  -> logos: {report['logos']}", flush=True)
 
     conn = connect_db(db_path)
     try:
         report["integrity"] = verify_db_integrity(conn)
-        report["stats"] = collect_db_stats(conn, db_path, DEFAULT_LOGOS_DIR, DEFAULT_SUBDOMAINS_DIR)
+        report["stats"] = collect_db_stats(conn, db_path, logos_dir, subdomains_dir)
     finally:
         conn.close()
     return report
@@ -132,21 +134,24 @@ def run_phase_b(
     print(f"  -> {out['index']}", flush=True)
 
     print("[phase-b] Refreshing Chaos handles + any newly discovered program logos...", flush=True)
-    out["chaos"] = ingest_chaos(db_path, subdomains_dir=DEFAULT_SUBDOMAINS_DIR, max_total_mb=38.0)
-    out["logos"] = ingest_logos(db_path, logos_dir=DEFAULT_LOGOS_DIR, max_logos=500)
+    logos_dir = default_logos_dir(db_path)
+    subdomains_dir = default_subdomains_dir(db_path)
+    out["chaos"] = ingest_chaos(db_path, subdomains_dir=subdomains_dir, max_total_mb=38.0)
+    out["logos"] = ingest_logos(db_path, logos_dir=logos_dir, max_logos=500)
 
     conn = connect_db(db_path)
     try:
         out["integrity"] = verify_db_integrity(conn)
-        out["stats"] = collect_db_stats(conn, db_path, DEFAULT_LOGOS_DIR, DEFAULT_SUBDOMAINS_DIR)
+        out["stats"] = collect_db_stats(conn, db_path, logos_dir, subdomains_dir)
     finally:
         conn.close()
     return out
 
 
 def build_parser() -> argparse.ArgumentParser:
+    eff_default_db = default_db_path()
     p = argparse.ArgumentParser(prog="boresight_ingest", description="Boresight offline corpus ingestion CLI")
-    p.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help=f"SQLite DB path (default: {DEFAULT_DB_PATH})")
+    p.add_argument("--db", type=Path, default=eff_default_db, help=f"SQLite DB path (default: {eff_default_db})")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("init", help="Initialize data/boresight.db from db/schema.sql")
@@ -258,7 +263,7 @@ def main(argv: list[str] | None = None) -> int:
     db_path: Path = args.db
 
     if args.cmd == "init":
-        conn = connect_db(db_path, init_schema=True, schema_path=DEFAULT_SCHEMA_PATH)
+        conn = connect_db(db_path, init_schema=True, schema_path=default_schema_path())
         conn.close()
         _print_json({"status": "initialized", "db": str(db_path)})
         return 0
@@ -346,7 +351,7 @@ def main(argv: list[str] | None = None) -> int:
         _print_json(
             ingest_chaos(
                 db_path,
-                subdomains_dir=DEFAULT_SUBDOMAINS_DIR,
+                subdomains_dir=default_subdomains_dir(db_path),
                 max_programs=args.max_programs,
                 max_total_mb=args.max_total_mb,
                 force=args.force,
@@ -358,7 +363,7 @@ def main(argv: list[str] | None = None) -> int:
         _print_json(
             ingest_logos(
                 db_path,
-                logos_dir=DEFAULT_LOGOS_DIR,
+                logos_dir=default_logos_dir(db_path),
                 max_logos=args.max_logos,
                 seed_dir=args.seed_dir,
             )
@@ -411,7 +416,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "status":
         conn = connect_db(db_path, init_schema=False)
         try:
-            _print_json(collect_db_stats(conn, db_path, DEFAULT_LOGOS_DIR, DEFAULT_SUBDOMAINS_DIR))
+            _print_json(
+                collect_db_stats(
+                    conn,
+                    db_path,
+                    default_logos_dir(db_path),
+                    default_subdomains_dir(db_path),
+                )
+            )
         finally:
             conn.close()
         return 0

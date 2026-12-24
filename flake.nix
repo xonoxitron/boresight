@@ -1,13 +1,17 @@
 {
-  description = "Boresight v0.4.0: 100% local offensive-security intelligence engine powered by ASMIE v0.4.0";
+  description = "Boresight v0.5.0: 100% local offensive-security intelligence engine powered by ASMIE v0.4.0";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-24.11";
+    asmie = {
+      url = "github:xonoxitron/asmie/v0.4.0";
+      flake = false;
+    };
   };
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, nixpkgs, asmie }:
     let
-      version = "0.4.0";
+      version = "0.5.0";
       systems = [
         "x86_64-linux"
         "aarch64-linux"
@@ -27,7 +31,30 @@
             if pkgs.stdenv.isDarwin then
               "-dynamiclib -fPIC" + (if pkgs.stdenv.isAarch64 then " -march=armv8.2-a+dotprod" else "")
             else
-              "-shared -fPIC";
+              "-shared -fPIC -pthread" + (if pkgs.stdenv.isAarch64 then " -march=armv8.2-a+dotprod" else "");
+
+          boresightAsmie = pkgs.stdenv.mkDerivation {
+            pname = "boresight-asmie";
+            inherit version;
+            src = asmie;
+            nativeBuildInputs = [
+              pkgs.cmake
+              pkgs.ninja
+            ];
+            cmakeFlags = [
+              "-DCMAKE_BUILD_TYPE=Release"
+              "-DASMIE_BUILD_SHARED=ON"
+              "-DASMIE_BUILD_EXAMPLES=OFF"
+              "-DASMIE_BUILD_TESTS=OFF"
+              "-DASMIE_BUILD_BENCHES=OFF"
+            ];
+            installPhase = ''
+              mkdir -p $out/lib $out/bin $out/share/boresight/asmie/bindings/python
+              cp -P libasmie.${sharedExt}* $out/lib/
+              if [ -f asmie-cli ]; then cp asmie-cli $out/bin/; fi
+              cp $src/bindings/python/asmie.py $out/share/boresight/asmie/bindings/python/asmie.py
+            '';
+          };
 
           boresightSimd = pkgs.stdenv.mkDerivation {
             pname = "boresight-simd";
@@ -67,15 +94,29 @@
             ];
 
             postInstall = ''
-              mkdir -p $out/share/boresight/db
+              mkdir -p $out/share/boresight/db $out/share/boresight/asmie/bindings/python
               cp db/schema.sql $out/share/boresight/db/schema.sql
+              cp ${boresightAsmie}/share/boresight/asmie/bindings/python/asmie.py \
+                 $out/share/boresight/asmie/bindings/python/asmie.py
               cp ${boresightSimd}/lib/libboresight_simd.${sharedExt} \
                  $out/${python.sitePackages}/boresight/native/libboresight_simd.${sharedExt}
+              if [ -f frontend/dist/index.html ]; then
+                mkdir -p $out/share/boresight/frontend/dist
+                cp -r frontend/dist/. $out/share/boresight/frontend/dist/
+              fi
             '';
 
+            # Keep BORESIGHT_ROOT in read-only /nix/store while defaulting all
+            # writable corpora, models, and state DB paths to XDG_STATE_HOME (no EROFS).
             makeWrapperArgs = [
               "--set-default BORESIGHT_OFFLINE 1"
               "--set-default BORESIGHT_ROOT $out/share/boresight"
+              "--set-default BORESIGHT_ASMIE_LIB ${boresightAsmie}/lib/libasmie.${sharedExt}"
+              "--set-default BORESIGHT_ASMIE_PY_DIR ${boresightAsmie}/share/boresight/asmie/bindings/python"
+              "--set-default BORESIGHT_SIMD_LIB ${boresightSimd}/lib/libboresight_simd.${sharedExt}"
+              ''--run 'export BORESIGHT_DATA_DIR="''${BORESIGHT_DATA_DIR:-''${XDG_STATE_HOME:-$HOME/.local/state}/boresight}"' ''
+              ''--run 'export BORESIGHT_MODELS_DIR="''${BORESIGHT_MODELS_DIR:-$BORESIGHT_DATA_DIR/models}"' ''
+              ''--run 'export BORESIGHT_DB="''${BORESIGHT_DB:-$BORESIGHT_DATA_DIR/boresight.db}"' ''
             ];
 
             doCheck = false;
@@ -92,6 +133,7 @@
         {
           default = boresightPkg;
           boresight = boresightPkg;
+          boresight-asmie = boresightAsmie;
           boresight-simd = boresightSimd;
         });
 

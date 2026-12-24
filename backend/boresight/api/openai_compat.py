@@ -26,7 +26,12 @@ from pydantic import BaseModel, Field
 
 from ..config import EMBEDDER_PRESETS
 from ..engine.agent import prepare_openai_messages
-from ..engine.asmie_runtime import AsmiePoolTimeoutError, AsmieRuntime, GenerationResult
+from ..engine.asmie_runtime import (
+    AsmiePoolTimeoutError,
+    AsmieRuntime,
+    GenerationResult,
+    validate_json_schema,
+)
 from ..engine.embeddings import HybridSearchEngine, OnnxEmbedder
 
 _MAX_EMBED_ITEMS = 256
@@ -161,6 +166,95 @@ def _chunk_str(text: str, step: int = 24) -> List[str]:
     return [text[i : i + step] for i in range(0, len(text), step)]
 
 
+def _record_pool_timeout(request: Request) -> None:
+    metrics = getattr(request.app.state, "metrics", None)
+    inc_fn = getattr(metrics, "inc_asmie_pool_timeout", None)
+    if callable(inc_fn):
+        inc_fn()
+
+
+def _parse_and_validate_schema(raw_text: str, schema: Dict[str, Any]) -> Tuple[bool, List[str], Any]:
+    s = (raw_text or "").strip()
+    parsed: Any = None
+    try:
+        parsed = json.loads(s)
+    except Exception:
+        start = s.find("{")
+        end = s.rfind("}")
+        if start >= 0 and end > start:
+            try:
+                parsed = json.loads(s[start : end + 1])
+            except Exception:
+                return False, ["Output is not valid JSON."], None
+        else:
+            return False, ["Output is not valid JSON."], None
+    ok, errs = validate_json_schema(parsed, schema)
+    return ok, errs, parsed
+
+
+def _generate_schema_validated_sync(
+    llm: AsmieRuntime,
+    msgs: Sequence[Dict[str, str]],
+    schema: Dict[str, Any],
+    *,
+    max_tokens: int,
+    temperature: float,
+    top_p: float,
+    seed: int,
+    stop_sequences: Optional[Sequence[str]],
+    cancel_event: Optional[threading.Event],
+) -> Tuple[bool, List[str], GenerationResult]:
+    """Generate JSON output and enforce `validate_json_schema()` with 1 structured repair retry."""
+    gen_json_fn = getattr(llm, "generate_json_sync", None)
+
+    def _run_once(cur_msgs: Sequence[Dict[str, str]], temp: float) -> Tuple[Any, GenerationResult]:
+        if callable(gen_json_fn):
+            return gen_json_fn(
+                cur_msgs,
+                max_tokens=max_tokens,
+                temperature=temp,
+                top_p=top_p,
+                seed=seed,
+                stop_sequences=stop_sequences,
+                json_schema=schema,
+                cancel_event=cancel_event,
+            )
+        gen = llm.generate_sync(
+            cur_msgs,
+            max_tokens=max_tokens,
+            temperature=temp,
+            top_p=top_p,
+            seed=seed,
+            json_mode=True,
+            stop_sequences=stop_sequences,
+            cancel_event=cancel_event,
+        )
+        return None, gen
+
+    parsed, gen = _run_once(msgs, temperature)
+    if parsed is not None:
+        ok, errs = validate_json_schema(parsed, schema)
+    else:
+        ok, errs, _ = _parse_and_validate_schema(gen.text, schema)
+    if ok or (cancel_event is not None and cancel_event.is_set()):
+        return ok, errs, gen
+
+    repair_note = (
+        "Your previous JSON failed JSON Schema validation with errors: "
+        f"{'; '.join(errs[:5])}. Return ONLY a corrected valid JSON object matching the required schema."
+    )
+    retry_msgs = list(msgs) + [
+        {"role": "assistant", "content": (gen.text or "")[:1024]},
+        {"role": "user", "content": repair_note},
+    ]
+    parsed2, gen2 = _run_once(retry_msgs, 0.0)
+    if parsed2 is not None:
+        ok2, errs2 = validate_json_schema(parsed2, schema)
+    else:
+        ok2, errs2, _ = _parse_and_validate_schema(gen2.text, schema)
+    return ok2, errs2, gen2
+
+
 class ChatMessage(BaseModel):
     role: str
     content: Optional[Union[str, List[Dict[str, Any]]]] = ""
@@ -262,7 +356,7 @@ def build_openai_router() -> APIRouter:
         if sum(len(m["content"]) for m in msgs) > _MAX_PROMPT_CHARS:
             raise HTTPException(status_code=400, detail=f"messages exceed maximum length of {_MAX_PROMPT_CHARS} characters.")
 
-        msgs, json_mode, _json_schema = _apply_response_format(msgs, body.response_format)
+        msgs, json_mode, json_schema = _apply_response_format(msgs, body.response_format)
 
         comp_id = f"chatcmpl-{uuid.uuid4().hex[:20]}"
         created = int(time.time())
@@ -295,9 +389,12 @@ def build_openai_router() -> APIRouter:
                             }
                             try:
                                 tc_sig = inspect.signature(tc_stream_fn).parameters
-                                if "stop_sequences" in tc_sig:
+                                has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in tc_sig.values())
+                                if "stop_sequences" in tc_sig or has_varkw:
                                     kw_stream["stop_sequences"] = stop_seqs
-                                if "parallel_tool_calls" in tc_sig and body.parallel_tool_calls is not None:
+                                if (
+                                    "parallel_tool_calls" in tc_sig or has_varkw
+                                ) and body.parallel_tool_calls is not None:
                                     kw_stream["parallel_tool_calls"] = bool(body.parallel_tool_calls)
                             except Exception:
                                 pass
@@ -430,17 +527,23 @@ def build_openai_router() -> APIRouter:
                                     return
                         else:
                             loop = asyncio.get_running_loop()
+                            tc_sync_kw: Dict[str, Any] = {
+                                "tool_choice": tc_choice,
+                                "max_tokens": max_tok,
+                                "temperature": body.temperature,
+                                "top_p": body.top_p,
+                                "seed": body.seed,
+                                "cancel_event": cancel,
+                            }
+                            if body.parallel_tool_calls is not None:
+                                tc_sync_kw["parallel_tool_calls"] = bool(body.parallel_tool_calls)
                             tc_res = await loop.run_in_executor(
-                                None,
-                                lambda: llm.generate_tool_call_sync(
+                                llm.executor,
+                                functools.partial(
+                                    llm.generate_tool_call_sync,
                                     msgs,
                                     body.tools or [],
-                                    tool_choice=tc_choice,
-                                    max_tokens=max_tok,
-                                    temperature=body.temperature,
-                                    top_p=body.top_p,
-                                    seed=body.seed,
-                                    cancel_event=cancel,
+                                    **tc_sync_kw,
                                 ),
                             )
                             if cancel.is_set():
@@ -500,6 +603,7 @@ def build_openai_router() -> APIRouter:
                                 yield f"data: {json.dumps(usage_chunk, ensure_ascii=False)}\n\n"
                             yield "data: [DONE]\n\n"
                     except AsmiePoolTimeoutError as exc:
+                        _record_pool_timeout(request)
                         yield f"data: {json.dumps({'error': {'message': str(exc), 'type': 'server_error', 'code': 'service_unavailable'}}, ensure_ascii=False)}\n\n"
                     finally:
                         cancel.set()
@@ -510,21 +614,28 @@ def build_openai_router() -> APIRouter:
             cancel = threading.Event()
             watcher = asyncio.create_task(_watch_disconnect(request, cancel))
             loop = asyncio.get_running_loop()
+            tc_sync_kw_ns: Dict[str, Any] = {
+                "tool_choice": tc_choice,
+                "max_tokens": max_tok,
+                "temperature": body.temperature,
+                "top_p": body.top_p,
+                "seed": body.seed,
+                "cancel_event": cancel,
+            }
+            if body.parallel_tool_calls is not None:
+                tc_sync_kw_ns["parallel_tool_calls"] = bool(body.parallel_tool_calls)
             try:
                 tc_res = await loop.run_in_executor(
-                    None,
-                    lambda: llm.generate_tool_call_sync(
+                    llm.executor,
+                    functools.partial(
+                        llm.generate_tool_call_sync,
                         msgs,
                         body.tools or [],
-                        tool_choice=tc_choice,
-                        max_tokens=max_tok,
-                        temperature=body.temperature,
-                        top_p=body.top_p,
-                        seed=body.seed,
-                        cancel_event=cancel,
+                        **tc_sync_kw_ns,
                     ),
                 )
             except AsmiePoolTimeoutError as exc:
+                _record_pool_timeout(request)
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
             finally:
                 cancel.set()
@@ -588,6 +699,58 @@ def build_openai_router() -> APIRouter:
             )
 
         if body.stream:
+            if json_schema is not None:
+                async def _sse_schema() -> AsyncIterator[str]:
+                    cancel = threading.Event()
+                    watcher = asyncio.create_task(_watch_disconnect(request, cancel))
+                    loop = asyncio.get_running_loop()
+                    try:
+                        ok, errs, gen_done = await loop.run_in_executor(
+                            llm.executor,
+                            functools.partial(
+                                _generate_schema_validated_sync,
+                                llm,
+                                msgs,
+                                json_schema,
+                                max_tokens=max_tok,
+                                temperature=body.temperature,
+                                top_p=body.top_p,
+                                seed=body.seed,
+                                stop_sequences=stop_seqs,
+                                cancel_event=cancel,
+                            ),
+                        )
+                        if cancel.is_set():
+                            return
+                        if not ok:
+                            err_msg = f"Model output failed response_format json_schema validation: {'; '.join(errs[:5])}"
+                            yield f"data: {json.dumps({'error': {'message': err_msg, 'type': 'invalid_request_error', 'code': 'schema_validation_failed'}}, ensure_ascii=False)}\n\n"
+                            return
+                        first = {
+                            "id": comp_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": body.model,
+                            "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+                        }
+                        yield f"data: {json.dumps(first, ensure_ascii=False)}\n\n"
+                        for piece in _chunk_str(gen_done.text or ""):
+                            if cancel.is_set():
+                                return
+                            yield f"data: {json.dumps({'id': comp_id, 'object': 'chat.completion.chunk', 'created': created, 'model': body.model, 'choices': [{'index': 0, 'delta': {'content': piece}, 'finish_reason': None}]}, ensure_ascii=False)}\n\n"
+                        yield f"data: {json.dumps({'id': comp_id, 'object': 'chat.completion.chunk', 'created': created, 'model': body.model, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': _openai_finish_reason(gen_done.finish_reason)}]}, ensure_ascii=False)}\n\n"
+                        if include_usage:
+                            yield f"data: {json.dumps({'id': comp_id, 'object': 'chat.completion.chunk', 'created': created, 'model': body.model, 'choices': [], 'usage': {'prompt_tokens': gen_done.prompt_tokens, 'completion_tokens': gen_done.completion_tokens, 'total_tokens': gen_done.prompt_tokens + gen_done.completion_tokens}}, ensure_ascii=False)}\n\n"
+                        yield "data: [DONE]\n\n"
+                    except AsmiePoolTimeoutError as exc:
+                        _record_pool_timeout(request)
+                        yield f"data: {json.dumps({'error': {'message': str(exc), 'type': 'server_error', 'code': 'service_unavailable'}}, ensure_ascii=False)}\n\n"
+                    finally:
+                        cancel.set()
+                        watcher.cancel()
+
+                return StreamingResponse(_sse_schema(), media_type="text/event-stream")
+
             async def _sse() -> AsyncIterator[str]:
                 cancel = threading.Event()
                 watcher = asyncio.create_task(_watch_disconnect(request, cancel))
@@ -652,6 +815,8 @@ def build_openai_router() -> APIRouter:
                                 }
                                 yield f"data: {json.dumps(usage_chunk)}\n\n"
                         elif ev["type"] == "error":
+                            if ev.get("code") == "pool_timeout":
+                                _record_pool_timeout(request)
                             yield f"data: {json.dumps({'error': {'message': ev['error'], 'type': 'server_error'}})}\n\n"
                     if not cancel.is_set():
                         yield "data: [DONE]\n\n"
@@ -664,17 +829,41 @@ def build_openai_router() -> APIRouter:
         cancel = threading.Event()
         watcher = asyncio.create_task(_watch_disconnect(request, cancel))
         try:
-            gen = await llm.generate_async(
-                msgs,
-                max_tokens=max_tok,
-                temperature=body.temperature,
-                top_p=body.top_p,
-                seed=body.seed,
-                json_mode=json_mode,
-                stop_sequences=stop_seqs,
-                cancel_event=cancel,
-            )
+            if json_schema is not None:
+                loop = asyncio.get_running_loop()
+                ok, errs, gen = await loop.run_in_executor(
+                    llm.executor,
+                    functools.partial(
+                        _generate_schema_validated_sync,
+                        llm,
+                        msgs,
+                        json_schema,
+                        max_tokens=max_tok,
+                        temperature=body.temperature,
+                        top_p=body.top_p,
+                        seed=body.seed,
+                        stop_sequences=stop_seqs,
+                        cancel_event=cancel,
+                    ),
+                )
+                if not ok:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Model output failed response_format json_schema validation: {'; '.join(errs[:5])}",
+                    )
+            else:
+                gen = await llm.generate_async(
+                    msgs,
+                    max_tokens=max_tok,
+                    temperature=body.temperature,
+                    top_p=body.top_p,
+                    seed=body.seed,
+                    json_mode=json_mode,
+                    stop_sequences=stop_seqs,
+                    cancel_event=cancel,
+                )
         except AsmiePoolTimeoutError as exc:
+            _record_pool_timeout(request)
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         finally:
             cancel.set()

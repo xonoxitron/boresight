@@ -19,13 +19,14 @@ import asyncio
 import functools
 import json
 import logging
+import os
 import secrets
 import sys
 import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, AsyncIterator, Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 from urllib.parse import unquote, urlparse
 
 from fastapi import APIRouter, Request, Response
@@ -42,6 +43,10 @@ MAX_BODY_BYTES = 65_536
 MAX_BATCH_SIZE = 10
 _SESSION_TTL_S = 3600.0
 _MAX_SESSIONS = 1024
+MAX_SESSIONS_PER_PRINCIPAL = 64
+_PRIVATE_SCOPE_TOOLS: FrozenSet[str] = frozenset({"boresight_search_custom_docs"})
+_PRIVATE_ALLOWED_SCOPES: FrozenSet[str] = frozenset({"write", "private", "admin"})
+_LOOPBACK_HOSTS: FrozenSet[str] = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 
 _AUDIT_LOGGER = logging.getLogger("boresight.audit")
 
@@ -325,8 +330,19 @@ def _fail(req_id: Any, code: int, message: str, *, data: Any = None) -> Dict[str
 
 
 # ---------------------------------------------------------------------------
-# MCP Session Lifecycle & Cancellation Store
+# MCP Session Lifecycle & Cancellation Store (Per-Principal Quotas)
 # ---------------------------------------------------------------------------
+
+
+class McpSessionQuotaError(Exception):
+    """Raised when a principal exceeds its bounded MCP session quota."""
+
+
+def _typed_req_key(req_id: Any) -> Tuple[str, Any]:
+    """Preserve JSON-RPC ID runtime type so integer `1` and string `'1'` never collide."""
+    if isinstance(req_id, (int, str, float, bool)) or req_id is None:
+        return (type(req_id).__name__, req_id)
+    return (type(req_id).__name__, json.dumps(req_id, sort_keys=True, default=str))
 
 
 @dataclass
@@ -335,120 +351,170 @@ class _McpSession:
     protocol_version: str
     created_at: float
     last_seen: float
-    inflight: Dict[str, threading.Event] = field(default_factory=dict)
-    cancelled_ids: Set[str] = field(default_factory=set)
+    principal: str = "local"
+    inflight: Dict[Tuple[str, Any], threading.Event] = field(default_factory=dict)
+    cancelled_ids: "OrderedDict[Tuple[str, Any], float]" = field(default_factory=OrderedDict)
 
 
 class _McpSessionStore:
-    """Thread-safe bounded MCP session & cancellation registry."""
+    """Thread-safe MCP session & cancellation registry with per-principal quotas and zero cross-client hijack."""
 
-    def __init__(self, max_sessions: int = _MAX_SESSIONS, ttl_s: float = _SESSION_TTL_S) -> None:
+    def __init__(
+        self,
+        max_sessions: int = _MAX_SESSIONS,
+        ttl_s: float = _SESSION_TTL_S,
+        max_per_principal: int = MAX_SESSIONS_PER_PRINCIPAL,
+    ) -> None:
         self._lock = threading.Lock()
         self._sessions: "OrderedDict[str, _McpSession]" = OrderedDict()
-        self._max_sessions = max_sessions
-        self._ttl_s = ttl_s
-        # Fallback tracking for stateless requests without Mcp-Session-Id
-        self._anon_inflight: Dict[str, threading.Event] = {}
-        self._anon_cancelled: Set[str] = set()
+        self._by_principal: Dict[str, Set[str]] = {}
+        self._max_sessions = max(1, int(max_sessions))
+        self._ttl_s = max(1.0, float(ttl_s))
+        self._max_per_principal = max(1, int(max_per_principal))
+        self._tool_calls_total: int = 0
+        self._tool_errors_total: int = 0
+        self._quota_rejections_total: int = 0
+
+    def _remove_locked(self, sid: str) -> Optional[_McpSession]:
+        sess = self._sessions.pop(sid, None)
+        if sess is None:
+            return None
+        pset = self._by_principal.get(sess.principal)
+        if pset is not None:
+            pset.discard(sid)
+            if not pset:
+                self._by_principal.pop(sess.principal, None)
+        for ev in sess.inflight.values():
+            ev.set()
+        return sess
 
     def _prune_locked(self, now: float) -> None:
         expired = [sid for sid, sess in self._sessions.items() if (now - sess.last_seen) > self._ttl_s]
         for sid in expired:
-            sess = self._sessions.pop(sid, None)
-            if sess:
-                for ev in sess.inflight.values():
-                    ev.set()
+            self._remove_locked(sid)
 
-    def create(self, protocol_version: str) -> _McpSession:
+    def create(self, protocol_version: str, *, principal: str = "local") -> _McpSession:
         now = time.monotonic()
+        eff_principal = (principal or "local").strip() or "local"
         sid = secrets.token_hex(16)
         sess = _McpSession(
             session_id=sid,
             protocol_version=protocol_version,
             created_at=now,
             last_seen=now,
+            principal=eff_principal,
         )
         with self._lock:
             self._prune_locked(now)
+            pset = self._by_principal.get(eff_principal)
+            if pset is not None and len(pset) >= self._max_per_principal:
+                self._quota_rejections_total += 1
+                raise McpSessionQuotaError(
+                    f"Principal exceeded maximum of {self._max_per_principal} active MCP sessions."
+                )
+            if len(self._sessions) >= self._max_sessions:
+                # Never evict another principal's active sessions; reject with 429 instead.
+                self._quota_rejections_total += 1
+                raise McpSessionQuotaError(
+                    f"Server active MCP session capacity ({self._max_sessions}) reached."
+                )
             self._sessions[sid] = sess
-            while len(self._sessions) > self._max_sessions:
-                _, oldest = self._sessions.popitem(last=False)
-                for ev in oldest.inflight.values():
-                    ev.set()
+            self._by_principal.setdefault(eff_principal, set()).add(sid)
         return sess
 
-    def get(self, session_id: str) -> Optional[_McpSession]:
+    def get(self, session_id: str, *, principal: Optional[str] = None) -> Optional[_McpSession]:
         now = time.monotonic()
         with self._lock:
             self._prune_locked(now)
             sess = self._sessions.get(session_id)
             if sess is None:
                 return None
+            if principal is not None and sess.principal != principal:
+                return None
             sess.last_seen = now
             self._sessions.move_to_end(session_id)
             return sess
 
-    def delete(self, session_id: str) -> bool:
+    def delete(self, session_id: str, *, principal: Optional[str] = None) -> bool:
         with self._lock:
-            sess = self._sessions.pop(session_id, None)
+            sess = self._sessions.get(session_id)
             if sess is None:
                 return False
-            for ev in sess.inflight.values():
-                ev.set()
-            return True
+            if principal is not None and sess.principal != principal:
+                return False
+            return self._remove_locked(session_id) is not None
 
     def register_inflight(self, session_id: Optional[str], req_id: Any) -> threading.Event:
-        key = str(req_id)
+        """Register an in-flight request cancellation event.
+
+        Stateless requests (`session_id is None`) receive a request-local event that is never
+        stored globally, eliminating cross-client stateless cancellation hijacking.
+        """
         ev = threading.Event()
+        if not session_id:
+            return ev
+        key = _typed_req_key(req_id)
         with self._lock:
-            if session_id and session_id in self._sessions:
-                sess = self._sessions[session_id]
+            sess = self._sessions.get(session_id)
+            if sess is not None:
                 if key in sess.cancelled_ids:
                     ev.set()
                 sess.inflight[key] = ev
-            else:
-                if key in self._anon_cancelled:
-                    ev.set()
-                self._anon_inflight[key] = ev
         return ev
 
     def clear_inflight(self, session_id: Optional[str], req_id: Any) -> None:
-        key = str(req_id)
+        if not session_id:
+            return
+        key = _typed_req_key(req_id)
         with self._lock:
-            if session_id and session_id in self._sessions:
-                self._sessions[session_id].inflight.pop(key, None)
-            else:
-                self._anon_inflight.pop(key, None)
+            sess = self._sessions.get(session_id)
+            if sess is not None:
+                sess.inflight.pop(key, None)
 
     def mark_cancelled(self, session_id: Optional[str], req_id: Any) -> None:
-        if req_id is None:
+        if not session_id or req_id is None:
             return
-        key = str(req_id)
+        key = _typed_req_key(req_id)
+        now = time.monotonic()
         with self._lock:
-            if session_id and session_id in self._sessions:
-                sess = self._sessions[session_id]
-                if len(sess.cancelled_ids) > 256:
-                    sess.cancelled_ids.clear()
-                sess.cancelled_ids.add(key)
-                ev = sess.inflight.get(key)
-                if ev is not None:
-                    ev.set()
-            else:
-                if len(self._anon_cancelled) > 256:
-                    self._anon_cancelled.clear()
-                self._anon_cancelled.add(key)
-                ev = self._anon_inflight.get(key)
-                if ev is not None:
-                    ev.set()
+            sess = self._sessions.get(session_id)
+            if sess is None:
+                return
+            sess.cancelled_ids[key] = now
+            sess.cancelled_ids.move_to_end(key)
+            while len(sess.cancelled_ids) > 256:
+                sess.cancelled_ids.popitem(last=False)
+            ev = sess.inflight.get(key)
+            if ev is not None:
+                ev.set()
 
     def is_cancelled(self, session_id: Optional[str], req_id: Any) -> bool:
-        if req_id is None:
+        if not session_id or req_id is None:
             return False
-        key = str(req_id)
+        key = _typed_req_key(req_id)
         with self._lock:
-            if session_id and session_id in self._sessions:
-                return key in self._sessions[session_id].cancelled_ids
-            return key in self._anon_cancelled
+            sess = self._sessions.get(session_id)
+            if sess is None:
+                return False
+            return key in sess.cancelled_ids
+
+    def record_tool_call(self, *, is_error: bool = False) -> None:
+        with self._lock:
+            self._tool_calls_total += 1
+            if is_error:
+                self._tool_errors_total += 1
+
+    def stats(self) -> Dict[str, int]:
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            return {
+                "active_sessions": len(self._sessions),
+                "active_principals": len(self._by_principal),
+                "tool_calls_total": self._tool_calls_total,
+                "tool_errors_total": self._tool_errors_total,
+                "quota_rejections_total": self._quota_rejections_total,
+            }
 
 
 # ---------------------------------------------------------------------------
@@ -659,6 +725,8 @@ def handle_rpc_message(
     caller: str = "mcp_http",
     session_store: Optional[_McpSessionStore] = None,
     session_id: Optional[str] = None,
+    auth_enabled: bool = False,
+    auth_scopes: Optional[FrozenSet[str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Process one JSON-RPC 2.0 MCP message synchronously."""
     if not isinstance(msg, dict):
@@ -734,9 +802,22 @@ def handle_rpc_message(
                 -32602,
                 f'Unknown tool "{raw_name}". Available: {", ".join(t.name for t in TOOLS)}.',
             )
+        if auth_enabled and tool.name in _PRIVATE_SCOPE_TOOLS:
+            eff_scopes = auth_scopes or frozenset()
+            if not (eff_scopes & _PRIVATE_ALLOWED_SCOPES):
+                if session_store is not None:
+                    session_store.record_tool_call(is_error=True)
+                return _fail(
+                    req_id,
+                    -32001,
+                    f"API token lacks required 'write', 'private', or 'admin' scope for {tool.name}.",
+                    data={"required_scope": "private", "http_status": 403},
+                )
         arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
         try:
             out = rt.execute(tool.name, arguments, caller=caller, record_audit=True)
+            if session_store is not None:
+                session_store.record_tool_call(is_error=False)
             structured = out["data"]
             if isinstance(structured, dict) and out.get("receipt"):
                 structured = {
@@ -755,8 +836,12 @@ def handle_rpc_message(
                 },
             )
         except ToolError as exc:
+            if session_store is not None:
+                session_store.record_tool_call(is_error=True)
             return _ok(req_id, {"content": [{"type": "text", "text": str(exc)}], "isError": True})
         except Exception as exc:
+            if session_store is not None:
+                session_store.record_tool_call(is_error=True)
             sys.stderr.write(f"[mcp:{caller}] {tool.name} failed: {exc}\n")
             return _ok(
                 req_id,
@@ -844,11 +929,68 @@ def handle_rpc_message(
     return _fail(req_id, -32601, f'Method "{method}" is not supported.')
 
 
+def _apply_stdio_sandbox_if_requested(rt: ToolRuntime) -> None:
+    """Engage zero-network ASMIE kernel sandbox on Linux when BORESIGHT_ASMIE_SANDBOX=1."""
+    cfg = getattr(rt.db, "settings", None)
+    if cfg is None or not getattr(cfg, "asmie_sandbox", False):
+        return
+    if not sys.platform.startswith("linux"):
+        _AUDIT_LOGGER.warning("BORESIGHT_ASMIE_SANDBOX=1 requested on non-Linux platform; sandbox inactive.")
+        return
+
+    from ..engine.asmie_runtime import apply_asmie_sandbox, decode_sandbox_layers
+
+    # In read-only corpus mode without writable state DB, engage all 4 layers (incl. Landlock).
+    has_writable_state = bool(getattr(rt.db, "has_state_db", False) and not getattr(rt.db, "state_readonly", True))
+    is_fully_ro = bool(rt.db.readonly and not has_writable_state)
+    if is_fully_ro:
+        # Pre-warm native SIMD library and SQLite handle before Landlock restricts filesystem opens
+        try:
+            rt.db.fetchone("SELECT 1")
+            rt.search_engine.stats()
+        except Exception:
+            pass
+        ro_root = cfg.data_dir
+        try:
+            rt.db.db_path.resolve().relative_to(cfg.data_dir.resolve())
+        except ValueError:
+            ro_root = rt.db.db_path.resolve().parent
+        res = apply_asmie_sandbox(cfg, readonly_path=ro_root, allow_net_server=False, strict=False)
+        if not res.get("active"):
+            raise RuntimeError(
+                f"BORESIGHT_ASMIE_SANDBOX=1 requested in mcp-stdio, but ASMIE Linux sandbox failed to activate: {res}"
+            )
+        return
+
+    # Writable DB mode: engage zero-network seccomp + NO_NEW_PRIVS + RLIMIT (skip single-dir Landlock).
+    if not cfg.asmie_lib_path.exists() or not cfg.asmie_py_dir.exists():
+        raise RuntimeError(
+            f"BORESIGHT_ASMIE_SANDBOX=1 requested in mcp-stdio, but ASMIE library not found at {cfg.asmie_lib_path}"
+        )
+    os.environ["ASMIE_LIB_PATH"] = str(cfg.asmie_lib_path)
+    py_dir = str(cfg.asmie_py_dir)
+    if py_dir not in sys.path:
+        sys.path.insert(0, py_dir)
+    import asmie  # type: ignore
+
+    lib = asmie.load_library(cfg.asmie_lib_path)
+    flags = asmie.SANDBOX_ALLOW_STDOUT | asmie.SANDBOX_ALLOW_FS_READ
+    mask = int(asmie.sandbox_lock(flags=flags, readonly_path=None, lib=lib))
+    if mask == 0:
+        raise RuntimeError("BORESIGHT_ASMIE_SANDBOX=1 requested in mcp-stdio, but asmie.sandbox_lock returned mask=0.")
+    _AUDIT_LOGGER.info(
+        "mcp_stdio_sandbox_active",
+        extra={"structured": {"event": "mcp_stdio_sandbox_active", "layers": decode_sandbox_layers(mask)}},
+    )
+
+
 def run_stdio_loop(rt: ToolRuntime) -> int:
     """Run Boresight MCP server over newline-delimited stdin/stdout JSON-RPC 2.0."""
+    _apply_stdio_sandbox_if_requested(rt)
     stdin = sys.stdin
     stdout = sys.stdout
     stdio_sessions = _McpSessionStore(max_sessions=4)
+    stdio_sess = stdio_sessions.create(DEFAULT_PROTOCOL_VERSION, principal="stdio")
     for raw_line in stdin:
         line = raw_line.strip()
         if not line:
@@ -870,7 +1012,14 @@ def run_stdio_loop(rt: ToolRuntime) -> int:
             out = [
                 r
                 for r in (
-                    handle_rpc_message(rt, m, caller="mcp_stdio", session_store=stdio_sessions) for m in payload
+                    handle_rpc_message(
+                        rt,
+                        m,
+                        caller="mcp_stdio",
+                        session_store=stdio_sessions,
+                        session_id=stdio_sess.session_id,
+                    )
+                    for m in payload
                 )
                 if r is not None
             ]
@@ -878,7 +1027,13 @@ def run_stdio_loop(rt: ToolRuntime) -> int:
                 stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
                 stdout.flush()
         else:
-            resp = handle_rpc_message(rt, payload, caller="mcp_stdio", session_store=stdio_sessions)
+            resp = handle_rpc_message(
+                rt,
+                payload,
+                caller="mcp_stdio",
+                session_store=stdio_sessions,
+                session_id=stdio_sess.session_id,
+            )
             if resp is not None:
                 stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
                 stdout.flush()
@@ -907,6 +1062,20 @@ def _normalize_origin(raw: str) -> Optional[str]:
     return f"{scheme}://{host}:{eff_port}"
 
 
+def allow_localhost_dev_origins(settings: Any) -> bool:
+    """Return True only for local loopback dev binds unless explicitly overridden via BORESIGHT_DEV_CORS."""
+    env_raw = os.environ.get("BORESIGHT_DEV_CORS")
+    if env_raw is not None and env_raw.strip():
+        return env_raw.strip().lower() not in ("0", "false", "no", "off")
+    if bool(getattr(settings, "dev_cors", False)):
+        return True
+    pub_url = getattr(settings, "public_url", None)
+    if pub_url and str(pub_url).strip():
+        return False
+    host = str(getattr(settings, "host", "127.0.0.1") or "127.0.0.1").strip().lower()
+    return host in _LOOPBACK_HOSTS
+
+
 def _origin_allowed(request: Request, settings: Any) -> bool:
     """Validate browser Origin strictly against configured scheme+host allowlist (never trusts Host header)."""
     origin = request.headers.get("origin")
@@ -928,27 +1097,28 @@ def _origin_allowed(request: Request, settings: Any) -> bool:
         if n:
             allowed.add(n)
 
-    # Server scheme + kernel-bound socket port (from ASGI scope["server"], NOT client Host header!)
-    server_scheme = str(request.scope.get("scheme") or "http").lower()
-    if server_scheme not in ("http", "https"):
-        server_scheme = "http"
+    if allow_localhost_dev_origins(settings):
+        # Server scheme + kernel-bound socket port (from ASGI scope["server"], NOT client Host header)
+        server_scheme = str(request.scope.get("scheme") or "http").lower()
+        if server_scheme not in ("http", "https"):
+            server_scheme = "http"
 
-    loopback_ports: Set[int] = {5173, 8787}
-    cfg_port = getattr(settings, "port", None)
-    if isinstance(cfg_port, int) and cfg_port > 0:
-        loopback_ports.add(cfg_port)
-    srv_tuple = request.scope.get("server")
-    if isinstance(srv_tuple, (tuple, list)) and len(srv_tuple) >= 2:
-        try:
-            sp = int(srv_tuple[1])
-            if sp > 0:
-                loopback_ports.add(sp)
-        except (TypeError, ValueError):
-            pass
+        loopback_ports: Set[int] = {5173, 8787}
+        cfg_port = getattr(settings, "port", None)
+        if isinstance(cfg_port, int) and cfg_port > 0:
+            loopback_ports.add(cfg_port)
+        srv_tuple = request.scope.get("server")
+        if isinstance(srv_tuple, (tuple, list)) and len(srv_tuple) >= 2:
+            try:
+                sp = int(srv_tuple[1])
+                if sp > 0:
+                    loopback_ports.add(sp)
+            except (TypeError, ValueError):
+                pass
 
-    for host in ("127.0.0.1", "localhost", "[::1]"):
-        for port in loopback_ports:
-            allowed.add(f"{server_scheme}://{host}:{port}")
+        for host in ("127.0.0.1", "localhost", "[::1]"):
+            for port in loopback_ports:
+                allowed.add(f"{server_scheme}://{host}:{port}")
 
     return norm in allowed
 
@@ -963,14 +1133,26 @@ async def _run_read(request: Request, fn: Callable[..., Any], *args: Any, **kwar
     return await loop.run_in_executor(executor, functools.partial(fn, *args, **kwargs))
 
 
+def _request_principal(request: Request) -> str:
+    tok_fp = getattr(request.state, "auth_token_fingerprint", None)
+    if tok_fp:
+        return f"tok:{tok_fp}"
+    client_ip = getattr(request.state, "client_ip", None)
+    if client_ip:
+        return f"ip:{client_ip}"
+    client = request.scope.get("client")
+    return f"ip:{client[0] if client else 'unknown'}"
+
+
 # ---------------------------------------------------------------------------
 # Streamable HTTP Router (`/api/mcp`)
 # ---------------------------------------------------------------------------
 
 
-def build_mcp_router() -> APIRouter:
+def build_mcp_router(session_store: Optional[_McpSessionStore] = None) -> APIRouter:
     router = APIRouter()
-    sessions = _McpSessionStore()
+    sessions = session_store if session_store is not None else _McpSessionStore()
+    setattr(router, "_mcp_sessions", sessions)
 
     def _validate_protocol_header(request: Request) -> Optional[Response]:
         proto_hdr = request.headers.get("mcp-protocol-version")
@@ -989,6 +1171,10 @@ def build_mcp_router() -> APIRouter:
     async def mcp_post(request: Request) -> Response:
         rt: ToolRuntime = request.app.state.tools
         settings = request.app.state.settings
+        auth_enabled = bool(getattr(request.app.state, "auth_enabled", False))
+        auth_scopes: FrozenSet[str] = getattr(request.state, "auth_scopes", frozenset())
+        principal = _request_principal(request)
+        principal_filter = principal if auth_enabled else None
 
         if not _origin_allowed(request, settings):
             _AUDIT_LOGGER.warning(
@@ -1018,11 +1204,11 @@ def build_mcp_router() -> APIRouter:
         except Exception:
             return JSONResponse(_fail(None, -32700, "Invalid JSON body."), status_code=400)
 
-        # Validate existing Mcp-Session-Id if provided
+        # Validate existing Mcp-Session-Id if provided (enforcing principal ownership when auth enabled)
         req_sid = (request.headers.get("mcp-session-id") or "").strip() or None
         active_sess: Optional[_McpSession] = None
         if req_sid is not None:
-            active_sess = sessions.get(req_sid)
+            active_sess = sessions.get(req_sid, principal=principal_filter)
             if active_sess is None:
                 return JSONResponse(
                     _fail(None, -32001, "MCP session not found or expired."),
@@ -1041,7 +1227,13 @@ def build_mcp_router() -> APIRouter:
                 init_ver: Optional[str] = None
                 for m in body:
                     r = handle_rpc_message(
-                        rt, m, caller="mcp_http", session_store=sessions, session_id=req_sid
+                        rt,
+                        m,
+                        caller="mcp_http",
+                        session_store=sessions,
+                        session_id=req_sid,
+                        auth_enabled=auth_enabled,
+                        auth_scopes=auth_scopes,
                     )
                     if r is not None:
                         out_list.append(r)
@@ -1052,7 +1244,14 @@ def build_mcp_router() -> APIRouter:
             results, init_ver = await _run_read(request, _run_batch)
             resp_headers: Dict[str, str] = {}
             if init_ver and req_sid is None:
-                new_sess = sessions.create(init_ver)
+                try:
+                    new_sess = sessions.create(init_ver, principal=principal)
+                except McpSessionQuotaError as exc:
+                    return JSONResponse(
+                        _fail(None, -32029, str(exc)),
+                        status_code=429,
+                        headers={"Retry-After": "60"},
+                    )
                 resp_headers["Mcp-Session-Id"] = new_sess.session_id
                 resp_headers["MCP-Protocol-Version"] = new_sess.protocol_version
             elif active_sess is not None:
@@ -1068,6 +1267,27 @@ def build_mcp_router() -> APIRouter:
             and "id" in body
             and isinstance(body.get("method"), str)
         )
+
+        # Pre-check private tool scope before starting an SSE stream so HTTP 403 is returned cleanly
+        if (
+            auth_enabled
+            and isinstance(body, dict)
+            and body.get("method") == "tools/call"
+            and isinstance(body.get("params"), dict)
+        ):
+            tdef = rt.resolve_tool(str(body["params"].get("name") or ""))
+            if tdef and tdef.name in _PRIVATE_SCOPE_TOOLS and not (auth_scopes & _PRIVATE_ALLOWED_SCOPES):
+                sessions.record_tool_call(is_error=True)
+                return JSONResponse(
+                    _fail(
+                        body.get("id"),
+                        -32001,
+                        f"API token lacks required 'write', 'private', or 'admin' scope for {tdef.name}.",
+                        data={"required_scope": "private"},
+                    ),
+                    status_code=403,
+                    headers={"WWW-Authenticate": 'Bearer realm="boresight", error="insufficient_scope", scope="private"'},
+                )
 
         if wants_sse and body.get("method") == "tools/call":
             req_id = body.get("id")
@@ -1116,6 +1336,8 @@ def build_mcp_router() -> APIRouter:
                             caller="mcp_http",
                             session_store=sessions,
                             session_id=req_sid,
+                            auth_enabled=auth_enabled,
+                            auth_scopes=auth_scopes,
                         ),
                     )
 
@@ -1194,12 +1416,21 @@ def build_mcp_router() -> APIRouter:
             caller="mcp_http",
             session_store=sessions,
             session_id=req_sid,
+            auth_enabled=auth_enabled,
+            auth_scopes=auth_scopes,
         )
 
         resp_headers = {}
         if isinstance(body, dict) and body.get("method") == "initialize" and isinstance(res, dict) and "result" in res:
             ver = str(res["result"].get("protocolVersion") or DEFAULT_PROTOCOL_VERSION)
-            new_sess = sessions.create(ver)
+            try:
+                new_sess = sessions.create(ver, principal=principal)
+            except McpSessionQuotaError as exc:
+                return JSONResponse(
+                    _fail(body.get("id"), -32029, str(exc)),
+                    status_code=429,
+                    headers={"Retry-After": "60"},
+                )
             resp_headers["Mcp-Session-Id"] = new_sess.session_id
             resp_headers["MCP-Protocol-Version"] = new_sess.protocol_version
         elif active_sess is not None:
@@ -1208,6 +1439,18 @@ def build_mcp_router() -> APIRouter:
 
         if res is None:
             return Response(status_code=202, headers=resp_headers)
+
+        if isinstance(res, dict) and isinstance(res.get("error"), dict):
+            err_data = res["error"].get("data")
+            if isinstance(err_data, dict) and err_data.get("http_status") == 403:
+                return JSONResponse(
+                    res,
+                    status_code=403,
+                    headers={
+                        **resp_headers,
+                        "WWW-Authenticate": 'Bearer realm="boresight", error="insufficient_scope", scope="private"',
+                    },
+                )
 
         if wants_sse:
             async def _sse_single() -> AsyncIterator[str]:
@@ -1220,6 +1463,8 @@ def build_mcp_router() -> APIRouter:
     @router.delete("/api/mcp")
     async def mcp_delete(request: Request) -> Response:
         settings = request.app.state.settings
+        auth_enabled = bool(getattr(request.app.state, "auth_enabled", False))
+        principal_filter = _request_principal(request) if auth_enabled else None
         if not _origin_allowed(request, settings):
             _AUDIT_LOGGER.warning(
                 "mcp_origin_rejected",
@@ -1237,7 +1482,7 @@ def build_mcp_router() -> APIRouter:
                 _fail(None, -32600, "Mcp-Session-Id header is required to terminate a session."),
                 status_code=400,
             )
-        if not sessions.delete(sid):
+        if not sessions.delete(sid, principal=principal_filter):
             return JSONResponse(_fail(None, -32001, "MCP session not found or already terminated."), status_code=404)
         return Response(status_code=204)
 

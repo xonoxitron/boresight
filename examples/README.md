@@ -1,6 +1,6 @@
 # Boresight Examples: Interactive Use-Case Matrix (65 Files Across 10 Tracks)
 
-Boresight (`v0.4.0`) ships **65 runnable scripts, IDE MCP configs, polyglot C99/Go/Rust/Node.js consumers, OpenAI/Anthropic/Ollama tool-calling & MCP Resources clients, scanner & `xonoxitron` ecosystem bridges, reusable GitHub Action workflow, ML training recipes, and bare-metal ASMIE `v0.4.0` benchmarks** across 10 directories (`01_` through `10_`), plus a 1-command offline smoke runner ([`run_all_smoke.sh`](run_all_smoke.sh)).
+Boresight (`v0.5.0`) ships **65 runnable scripts, IDE MCP configs, polyglot C99/Go/Rust/Node.js consumers, OpenAI/Anthropic/Ollama tool-calling & MCP Resources clients, scanner & `xonoxitron` ecosystem bridges, reusable GitHub Action workflow, ML training recipes, and bare-metal ASMIE `v0.4.0` benchmarks** across 10 directories (`01_` through `10_`), plus a 1-command offline smoke runner ([`run_all_smoke.sh`](run_all_smoke.sh)).
 
 Every default smoke script runs **100% offline (`BORESIGHT_OFFLINE=1`)** and leaves `data/boresight.db` completely untouched (`readonly=True` or isolated `/tmp` WAL-safe backups).
 
@@ -31,7 +31,7 @@ Or via the root `Makefile`: `make test-examples`.
 | I want to... | Run this command | File | Mode & Typical Time |
 | :--- | :--- | :--- | :--- |
 | **Verify my local Boresight stack in 5 seconds** | `./examples/01_quickstart_bootstrap/bootstrap.sh` | [`01_quickstart_bootstrap/bootstrap.sh`](01_quickstart_bootstrap/bootstrap.sh) | Offline · ~3 s |
-| **Prove 0 CDN URLs, healthy DB & 23/23 pack SHA-256** | `./examples/01_quickstart_bootstrap/verify_offline.sh` | [`01_quickstart_bootstrap/verify_offline.sh`](01_quickstart_bootstrap/verify_offline.sh) | Offline · ~5 s |
+| **Prove 0 CDN URLs, healthy DB & 532/532 pack SHA-256** | `./examples/01_quickstart_bootstrap/verify_offline.sh` | [`01_quickstart_bootstrap/verify_offline.sh`](01_quickstart_bootstrap/verify_offline.sh) | Offline · ~5 s |
 | **Take a 60-second Python SDK tour (+ optional LLM)** | `.venv/bin/python examples/01_quickstart_bootstrap/quickstart.py` | [`01_quickstart_bootstrap/quickstart.py`](01_quickstart_bootstrap/quickstart.py) | Offline · ~3 s (`--with-llm` ~25 s) |
 | **Build a pre-hunt bug bounty recon dossier** | `.venv/bin/python examples/02_python_sdk/01_bug_bounty_recon.py --program Shopify` | [`02_python_sdk/01_bug_bounty_recon.py`](02_python_sdk/01_bug_bounty_recon.py) | Offline · ~2 s |
 | **Tune hybrid RRF (`alpha`, `rrf_k`) & query all 11 feeds** | `.venv/bin/python examples/02_python_sdk/02_hybrid_semantic_search.py` | [`02_python_sdk/02_hybrid_semantic_search.py`](02_python_sdk/02_hybrid_semantic_search.py) | Offline · ~3 s |
@@ -58,9 +58,9 @@ Or via the root `Makefile`: `make test-examples`.
 | **Query `ARAG v1` Int8 vectors in zero-dep Go (`7.98 ms`)** | `go run examples/07_portable_360_embed/go_arag_reader.go` | [`07_portable_360_embed/go_arag_reader.go`](07_portable_360_embed/go_arag_reader.go) | Offline Go · ~2 s |
 | **Query SQLite FTS5 + Int8 vectors in zero-npm Node 25** | `node examples/07_portable_360_embed/node_sqlite_and_vectors.mjs` | [`07_portable_360_embed/node_sqlite_and_vectors.mjs`](07_portable_360_embed/node_sqlite_and_vectors.mjs) | Offline Node 25 · ~2 s |
 | **Prove single-file air-gap DB portability in empty `/tmp`** | `bash examples/07_portable_360_embed/pack_airgap_transfer.sh` | [`07_portable_360_embed/pack_airgap_transfer.sh`](07_portable_360_embed/pack_airgap_transfer.sh) | Offline · ~4 s |
-| **Audit 60,380 trainset records for SHA-256 & 0 leakage** | `.venv/bin/python examples/08_trainset_and_lora/01_inspect_and_audit_trainset.py` | [`08_trainset_and_lora/01_inspect_and_audit_trainset.py`](08_trainset_and_lora/01_inspect_and_audit_trainset.py) | Offline · ~2 s |
+| **Audit 61,632 trainset records for SHA-256 & 0 leakage** | `.venv/bin/python examples/08_trainset_and_lora/01_inspect_and_audit_trainset.py` | [`08_trainset_and_lora/01_inspect_and_audit_trainset.py`](08_trainset_and_lora/01_inspect_and_audit_trainset.py) | Offline · ~2 s |
 | **Generate Axolotl / Unsloth / TRL / HF training configs** | `.venv/bin/python examples/08_trainset_and_lora/02_prepare_training_configs.py` | [`08_trainset_and_lora/02_prepare_training_configs.py`](08_trainset_and_lora/02_prepare_training_configs.py) | Offline · ~2 s |
-| **Validate 11,439 triplets & score baseline embedder** | `.venv/bin/python examples/08_trainset_and_lora/03_finetune_embedder_recipe.py --validate-data` | [`08_trainset_and_lora/03_finetune_embedder_recipe.py`](08_trainset_and_lora/03_finetune_embedder_recipe.py) | Offline · ~4 s |
+| **Validate 11,441 triplets & score baseline embedder** | `.venv/bin/python examples/08_trainset_and_lora/03_finetune_embedder_recipe.py --validate-data` | [`08_trainset_and_lora/03_finetune_embedder_recipe.py`](08_trainset_and_lora/03_finetune_embedder_recipe.py) | Offline · ~4 s |
 | **Benchmark live ASMIE `.asml` LoRA hot-swap (`1.32 us/op`)** | `.venv/bin/python examples/08_trainset_and_lora/04_asmie_lora_hotswap_demo.py` | [`08_trainset_and_lora/04_asmie_lora_hotswap_demo.py`](08_trainset_and_lora/04_asmie_lora_hotswap_demo.py) | Live ASMIE · ~20 s |
 | **Benchmark direct `libasmie.so` + `89.8x` `ASPX` cache** | `.venv/bin/python examples/09_bare_metal_asmie/01_direct_asmie_and_aspx_cache.py` | [`09_bare_metal_asmie/01_direct_asmie_and_aspx_cache.py`](09_bare_metal_asmie/01_direct_asmie_and_aspx_cache.py) | Live ASMIE · ~35 s |
 | **Test RFC 8259 JSON & 18-class ENUM constrained FSMs** | `.venv/bin/python examples/09_bare_metal_asmie/02_constrained_json_and_enum.py` | [`09_bare_metal_asmie/02_constrained_json_and_enum.py`](09_bare_metal_asmie/02_constrained_json_and_enum.py) | Live ASMIE · ~45 s |
@@ -80,7 +80,7 @@ Or via the root `Makefile`: `make test-examples`.
 ### `01_quickstart_bootstrap/` (4 files)
 - [`01_quickstart_bootstrap/README.md`](01_quickstart_bootstrap/README.md) : 5-minute walkthrough and runtime path layout
 - [`01_quickstart_bootstrap/bootstrap.sh`](01_quickstart_bootstrap/bootstrap.sh) : 1-command stack sanity check, `boresight doctor`, hybrid search & optional `--serve`
-- [`01_quickstart_bootstrap/verify_offline.sh`](01_quickstart_bootstrap/verify_offline.sh) : 5-gate air-gap proof (0 CDN URLs, doctor, hybrid + OWASP search, 23/23 pack SHA-256)
+- [`01_quickstart_bootstrap/verify_offline.sh`](01_quickstart_bootstrap/verify_offline.sh) : 5-gate air-gap proof (0 CDN URLs, doctor, hybrid + OWASP search, 532/532 pack SHA-256)
 - [`01_quickstart_bootstrap/quickstart.py`](01_quickstart_bootstrap/quickstart.py) : 60-second 6-pillar SDK tour + optional `--with-llm` ASMIE synthesis
 
 ### `02_python_sdk/` (9 files)
@@ -137,7 +137,7 @@ Or via the root `Makefile`: `make test-examples`.
 - [`07_portable_360_embed/pack_airgap_transfer.sh`](07_portable_360_embed/pack_airgap_transfer.sh) : End-to-end single-file `boresight.db` transfer into isolated `/tmp` dir
 
 ### `08_trainset_and_lora/` (5 files)
-- [`08_trainset_and_lora/README.md`](08_trainset_and_lora/README.md) : 5-track 60,380-record trainset anatomy & PEFT-to-`.asml` deployment guide
+- [`08_trainset_and_lora/README.md`](08_trainset_and_lora/README.md) : 5-track 61,632-record trainset anatomy & PEFT-to-`.asml` deployment guide
 - [`08_trainset_and_lora/01_inspect_and_audit_trainset.py`](08_trainset_and_lora/01_inspect_and_audit_trainset.py) : `18/18` SHA-256 verification, distributions, samples & 6-check zero-leakage audit
 - [`08_trainset_and_lora/02_prepare_training_configs.py`](08_trainset_and_lora/02_prepare_training_configs.py) : Generates & validates Axolotl YAML, Unsloth/TRL SFT+DPO script & offline HF `datasets` loader
 - [`08_trainset_and_lora/03_finetune_embedder_recipe.py`](08_trainset_and_lora/03_finetune_embedder_recipe.py) : Sentence-Transformers `MultipleNegativesRankingLoss` + ONNX INT8 export & `--validate-data`
@@ -160,4 +160,4 @@ Or via the root `Makefile`: `make test-examples`.
 - [`10_broad_compatibility/05_xonoxitron_ecosystem_bridge.py`](10_broad_compatibility/05_xonoxitron_ecosystem_bridge.py) : Offline `kb.hunt_target()` bridge generating schema-validated `metamorph` JSON, `bounty-report-studio` JSON+Markdown & `ebpf-sentinel` YAML (`docs/schemas/*.v1.json`)
 - [`10_broad_compatibility/06_docker_and_ci_quickstart.sh`](10_broad_compatibility/06_docker_and_ci_quickstart.sh) : Audits Dockerfile/Compose/Kubernetes/systemd hardening invariants + runs headless offline CLI & SDK smoke checks
 - [`10_broad_compatibility/07_tool_calling_and_mcp_resources.py`](10_broad_compatibility/07_tool_calling_and_mcp_resources.py) : Verifies `v0.3.0` OpenAI/Anthropic/Ollama tool calling, Anthropic `/v1/messages/count_tokens`, MCP `resources/*`, `/api/v1/hunt`, and `/api/v1/enrich` (5 formats + XXE guard)
-- [`10_broad_compatibility/github_action_enrich_sarif.yml`](10_broad_compatibility/github_action_enrich_sarif.yml) : Reusable GitHub Actions consumer workflow wiring `xonoxitron/boresight@v0.4.0` (`action.yml`) to offline SBOM/scanner enrichment & SARIF Code Scanning upload
+- [`10_broad_compatibility/github_action_enrich_sarif.yml`](10_broad_compatibility/github_action_enrich_sarif.yml) : Reusable GitHub Actions consumer workflow wiring `xonoxitron/boresight@v0.5.0` (`action.yml`) to offline SBOM/scanner enrichment & SARIF Code Scanning upload

@@ -128,7 +128,25 @@ export default function SemanticMapLens({
 
   // Active pointers for 2-finger touch pinch-to-zoom
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
-  const pinchStartRef = useRef<{ dist: number; z: number; midX: number; midY: number } | null>(null);
+  const pinchStartRef = useRef<{
+    dist: number;
+    z: number;
+    midX: number;
+    midY: number;
+    anchorWx: number;
+    anchorWy: number;
+  } | null>(null);
+
+  // Release detached offscreen GPU canvas backing buffer on unmount (~15-30 MB reclaimed)
+  useEffect(() => {
+    return () => {
+      if (baseCanvasRef.current) {
+        baseCanvasRef.current.width = 0;
+        baseCanvasRef.current.height = 0;
+        baseCanvasRef.current = null;
+      }
+    };
+  }, []);
 
   // Observe container resize
   useEffect(() => {
@@ -998,11 +1016,16 @@ export default function SemanticMapLens({
 
     if (pointersRef.current.size === 2) {
       const pts = [...pointersRef.current.values()];
+      const midX = (pts[0].x + pts[1].x) * 0.5;
+      const midY = (pts[0].y + pts[1].y) * 0.5;
+      const [anchorWx, anchorWy] = screenToWorld(midX, midY, camRef.current, size.w, size.h);
       pinchStartRef.current = {
         dist: Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y)),
         z: camRef.current.z,
-        midX: (pts[0].x + pts[1].x) * 0.5,
-        midY: (pts[0].y + pts[1].y) * 0.5,
+        midX,
+        midY,
+        anchorWx,
+        anchorWy,
       };
       dragRef.current.mode = "none";
       lassoRef.current = null;
@@ -1047,14 +1070,27 @@ export default function SemanticMapLens({
       pointersRef.current.set(e.pointerId, { x: sx, y: sy });
     }
 
-    // 2-pointer pinch-to-zoom
+    // 2-pointer pinch-to-zoom anchored around pinch midpoint (midX/midY)
     if (pointersRef.current.size === 2 && pinchStartRef.current) {
       const pts = [...pointersRef.current.values()];
       const dist = Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+      const curMidX = (pts[0].x + pts[1].x) * 0.5;
+      const curMidY = (pts[0].y + pts[1].y) * 0.5;
       const scale = dist / pinchStartRef.current.dist;
       const nextZ = clamp(pinchStartRef.current.z * scale, 0.65, 18);
-      camRef.current.z = nextZ;
-      targetCamRef.current.z = nextZ;
+      const [sx0, sy0] = scaleXY(size.w, size.h);
+      const nextX = clamp(
+        pinchStartRef.current.anchorWx - (curMidX - size.w * 0.5) / (sx0 * nextZ),
+        -1.6,
+        1.6,
+      );
+      const nextY = clamp(
+        pinchStartRef.current.anchorWy + (curMidY - size.h * 0.5) / (sy0 * nextZ),
+        -1.6,
+        1.6,
+      );
+      camRef.current = { x: nextX, y: nextY, z: nextZ };
+      targetCamRef.current = { x: nextX, y: nextY, z: nextZ };
       renderBaseRef.current();
       compositeRef.current();
       onZoomChange(Math.round(nextZ * 100));
@@ -1270,7 +1306,8 @@ export default function SemanticMapLens({
     <div ref={wrapRef} className={s.stage}>
       <canvas
         ref={canvasRef}
-        tabIndex={0}
+        tabIndex={tableView ? -1 : 0}
+        aria-hidden={tableView}
         className={`${s.canvas} ${hover ? s.canvasPointer : ""}`}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}

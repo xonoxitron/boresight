@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
@@ -370,8 +371,11 @@ class ToolRuntime:
         session_id: Optional[str] = None,
         message_id: Optional[int] = None,
         record_audit: bool = True,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         """Run a tool by canonical or alias name and record a cryptographic receipt."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise ToolError("Tool execution cancelled.")
         tool = self.resolve_tool(name)
         if not tool:
             raise ToolError(
@@ -381,6 +385,8 @@ class ToolRuntime:
         t0 = time.perf_counter()
         try:
             out = tool.handler(self, args)
+            if cancel_event is not None and cancel_event.is_set():
+                raise ToolError("Tool execution cancelled.")
             dur_ms = int((time.perf_counter() - t0) * 1000)
             receipt = None
             if record_audit:
@@ -399,7 +405,7 @@ class ToolRuntime:
             return {"tool": tool.name, "text": out["text"], "data": out["data"], "receipt": receipt}
         except ToolError as exc:
             dur_ms = int((time.perf_counter() - t0) * 1000)
-            if record_audit:
+            if record_audit and not (cancel_event is not None and cancel_event.is_set()):
                 record_receipt(
                     self.db,
                     caller=caller,

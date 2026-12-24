@@ -33,22 +33,32 @@ fi
 CLI="$REPO_ROOT/scripts/boresight_ingest.py"
 PIPELINE_CLI="$REPO_ROOT/scripts/boresight_pipeline.py"
 
+DATA_DIR="${BORESIGHT_DATA_DIR:-$REPO_ROOT/data}"
+DB_PATH="${BORESIGHT_DB:-$DATA_DIR/boresight.db}"
+MODELS_DIR="${BORESIGHT_MODELS_DIR:-$DATA_DIR/models}"
+TRAINSET_DIR="${BORESIGHT_TRAINSET_DIR:-$DATA_DIR/trainset}"
+PORTABLE_DIR="${BORESIGHT_PORTABLE_DIR:-$DATA_DIR/portable}"
+
+export BORESIGHT_DATA_DIR="$DATA_DIR"
+export BORESIGHT_DB="$DB_PATH"
+export BORESIGHT_MODELS_DIR="$MODELS_DIR"
+
 MODE="${1:---full}"
 shift || true
 
 get_data_stamp() {
-  "$PYTHON" "$CLI" data-stamp 2>/dev/null || true
+  "$PYTHON" "$CLI" --db "$DB_PATH" data-stamp 2>/dev/null || true
 }
 
 case "$MODE" in
   --phase-a)
-    exec "$PYTHON" "$CLI" phase-a "$@"
+    exec "$PYTHON" "$CLI" --db "$DB_PATH" phase-a "$@"
     ;;
   --phase-b)
-    exec "$PYTHON" "$CLI" phase-b "$@"
+    exec "$PYTHON" "$CLI" --db "$DB_PATH" phase-b "$@"
     ;;
   --lateral)
-    exec "$PYTHON" "$CLI" lateral "$@"
+    exec "$PYTHON" "$CLI" --db "$DB_PATH" lateral "$@"
     ;;
   --full|--refresh)
     LATERAL_PROFILE="${BORESIGHT_LATERAL_PROFILE:-core}"
@@ -74,9 +84,9 @@ case "$MODE" in
     STAMP_BEFORE="$(get_data_stamp)"
     # Pass --skip-index to phase-a so run_full_index executes ONCE (at end of phase-b),
     # eliminating the duplicate full-corpus indexing pass.
-    "$PYTHON" "$CLI" phase-a --skip-index "${PHASE_A_ARGS[@]}"
-    "$PYTHON" "$CLI" lateral --profile "$LATERAL_PROFILE"
-    "$PYTHON" "$CLI" phase-b
+    "$PYTHON" "$CLI" --db "$DB_PATH" phase-a --skip-index "${PHASE_A_ARGS[@]}"
+    "$PYTHON" "$CLI" --db "$DB_PATH" lateral --profile "$LATERAL_PROFILE"
+    "$PYTHON" "$CLI" --db "$DB_PATH" phase-b
     STAMP_AFTER="$(get_data_stamp)"
 
     if [[ "$WITH_PACK" -eq 1 ]]; then
@@ -84,17 +94,20 @@ case "$MODE" in
         echo "[boresight] Corpus unchanged (data_at=$STAMP_AFTER); skipping no-op embed/pack rebuild."
       else
         echo "[boresight] Corpus updated ($STAMP_BEFORE -> $STAMP_AFTER); running incremental embed + portable pack build."
-        "$PYTHON" "$PIPELINE_CLI" all
+        "$PYTHON" "$PIPELINE_CLI" all \
+          --db "$DB_PATH" \
+          --trainset-dir "$TRAINSET_DIR" \
+          --portable-dir "$PORTABLE_DIR"
       fi
     fi
     ;;
   --status)
-    exec "$PYTHON" "$CLI" status "$@"
+    exec "$PYTHON" "$CLI" --db "$DB_PATH" status "$@"
     ;;
   --verify)
-    exec "$PYTHON" "$CLI" verify "$@"
+    exec "$PYTHON" "$CLI" --db "$DB_PATH" verify "$@"
     ;;
   *)
-    exec "$PYTHON" "$CLI" "$MODE" "$@"
+    exec "$PYTHON" "$CLI" --db "$DB_PATH" "$MODE" "$@"
     ;;
 esac

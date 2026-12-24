@@ -35,7 +35,7 @@
     <line x1="270" y1="24" x2="270" y2="40" stroke="#B8B1A0" stroke-width="1"/>
     <text x="286" y="36.5"
           font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif"
-          font-size="13" font-weight="400" fill="#4E493E">100% Local Offensive-Security Intelligence Stack · v0.4.0</text>
+          font-size="13" font-weight="400" fill="#4E493E">100% Local Offensive-Security Intelligence Stack · v0.5.0</text>
 
     <circle cx="886" cy="32" r="3.5" fill="#1B7A4A"/>
     <text x="1244" y="36.5" text-anchor="end"

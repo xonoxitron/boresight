@@ -29,7 +29,10 @@ function hitHref(h: SemanticHit): string {
   if (h.kind === "technique" && h.topic) {
     return `/payloads/${encodeURIComponent(h.topic)}${h.source ? `?source=${encodeURIComponent(h.source)}` : ""}`;
   }
-  if (h.kind === "custom_doc") return `/browse?tab=notes`;
+  if (h.kind === "custom_doc") {
+    const slug = h.slug || String(h.id);
+    return `/browse?tab=notes&note=${encodeURIComponent(slug)}`;
+  }
   return `/report/${h.report_id ?? h.id}`;
 }
 
@@ -174,7 +177,7 @@ export default function FindModal({
     };
   }, [q, mode, ready]);
 
-  const rows = ready && hits?.q === q ? hits.rows : [];
+  const rows = ready && hits?.q === q && hits?.mode === mode ? hits.rows : [];
   const cveRows = ready && cves?.q === q ? cves.rows.slice(0, 6) : [];
   const totalItems = places.length + rows.length + cveRows.length;
   const active = Math.min(at, Math.max(0, totalItems - 1));
@@ -200,14 +203,14 @@ export default function FindModal({
   };
 
   const onKey = (e: React.KeyboardEvent) => {
+    const targetTag = (e.target as HTMLElement | null)?.tagName;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      if (!totalItems) return;
       e.preventDefault();
-      const next = totalItems
-        ? (active + (e.key === "ArrowDown" ? 1 : totalItems - 1)) % totalItems
-        : 0;
+      const next = (active + (e.key === "ArrowDown" ? 1 : totalItems - 1)) % totalItems;
       setAt(next);
       listRef.current?.querySelector(`[data-i="${next}"]`)?.scrollIntoView({ block: "nearest" });
-    } else if (e.key === "Enter" && totalItems) {
+    } else if (e.key === "Enter" && totalItems && targetTag !== "BUTTON") {
       e.preventDefault();
       openIndex(active);
     } else if (e.key === "Escape") {
@@ -225,7 +228,7 @@ export default function FindModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className={s.box} ref={boxRef} tabIndex={-1}>
+      <div className={s.box} ref={boxRef} tabIndex={-1} onKeyDown={onKey}>
         <div className={s.bar}>
           <svg
             width="18"
@@ -243,7 +246,7 @@ export default function FindModal({
             data-autofocus=""
             role="combobox"
             aria-expanded={ready && totalItems > 0}
-            aria-controls="find-modal-listbox"
+            aria-controls={ready && totalItems > 0 ? "find-modal-listbox" : undefined}
             aria-autocomplete="list"
             aria-activedescendant={activeOptionId}
             value={query}
@@ -251,7 +254,6 @@ export default function FindModal({
               setQuery(e.target.value);
               setAt(0);
             }}
-            onKeyDown={onKey}
             placeholder="Hybrid vector + FTS5 search across reports, ATT&CK, CWE, OWASP, HackTricks, SigmaHQ, CVEs, notes..."
             aria-label="Search Boresight knowledge base"
           />
@@ -261,24 +263,21 @@ export default function FindModal({
                 key={m}
                 type="button"
                 aria-pressed={mode === m}
-                onClick={() => setMode(m)}
+                onClick={() => {
+                  setMode(m);
+                  setAt(0);
+                }}
               >
                 {m[0].toUpperCase() + m.slice(1)}
               </button>
             ))}
           </div>
-          <button type="button" className={s.esc} onClick={onClose} aria-label="Close search">
+          <button type="button" className={s.esc} onClick={onClose} aria-label="Esc: Close search">
             Esc
           </button>
         </div>
 
-        <div
-          id="find-modal-listbox"
-          role="listbox"
-          aria-label="Search results"
-          className={s.list}
-          ref={listRef}
-        >
+        <div className={s.list} ref={listRef}>
           {!ready && (
             <div className={s.hint}>
               <p>
@@ -297,136 +296,144 @@ export default function FindModal({
             </div>
           )}
 
-          {places.length > 0 && <h3 role="presentation">On the Command Deck</h3>}
-          {places.map((p, i) => (
-            <button
-              key={p.kind + p.title}
-              id={`find-opt-${i}`}
-              type="button"
-              role="option"
-              aria-selected={i === active}
-              data-i={i}
-              className={`${s.item} ${i === active ? s.on : ""}`}
-              onMouseMove={() => {
-                if (i !== active) setAt(i);
-              }}
-              onClick={() => openIndex(i)}
-            >
-              <span>
-                <i>{p.kind}</i>
-                {p.title}
-              </span>
-              <small>{p.meta}</small>
-            </button>
-          ))}
+          {ready && totalItems > 0 && (
+            <div id="find-modal-listbox" role="listbox" aria-label="Search results">
+              {places.length > 0 && <h3 role="presentation">On the Command Deck</h3>}
+              {places.map((p, i) => (
+                <button
+                  key={p.kind + p.title}
+                  id={`find-opt-${i}`}
+                  type="button"
+                  role="option"
+                  aria-selected={i === active}
+                  data-i={i}
+                  className={`${s.item} ${i === active ? s.on : ""}`}
+                  onMouseMove={() => {
+                    if (i !== active) setAt(i);
+                  }}
+                  onClick={() => openIndex(i)}
+                >
+                  <span>
+                    <i>{p.kind}</i>
+                    {p.title}
+                  </span>
+                  <small>{p.meta}</small>
+                </button>
+              ))}
 
-          {ready && (
-            <h3 role="presentation">
-              <span aria-live="polite">
-                {loading
-                  ? `Searching (${mode})...`
-                  : hits?.q === q
-                    ? `${plural(hits.total, "match")} · ${hits.effectiveMode || mode}`
-                    : "Corpus"}
-              </span>
-            </h3>
-          )}
-          {rows.map((h, n) => {
-            const idx = places.length + n;
-            const kindLabel =
-              h.kind === "custom_doc"
-                ? "Note"
-                : h.kind === "technique"
-                  ? h.source || "Payload"
-                  : h.kind === "section"
-                    ? "Passage"
-                    : h.kind === "cve"
-                      ? "CVE"
-                      : "Report";
-            return (
-              <button
-                key={`${h.kind}-${h.id}-${n}`}
-                id={`find-opt-${idx}`}
-                type="button"
-                role="option"
-                aria-selected={idx === active}
-                data-i={idx}
-                className={`${s.item} ${idx === active ? s.on : ""}`}
-                onMouseMove={() => {
-                  if (idx !== active) setAt(idx);
-                }}
-                onClick={() => openIndex(idx)}
-              >
-                <span>
-                  <i
-                    data-kind={
-                      h.kind === "custom_doc" || h.kind === "technique"
-                        ? "local"
+              <h3 role="presentation">
+                <span aria-live="polite">
+                  {loading
+                    ? `Searching (${mode})...`
+                    : hits?.q === q && hits?.mode === mode
+                      ? `${plural(hits.total, "match")} · ${hits.effectiveMode || mode}`
+                      : "Corpus"}
+                </span>
+              </h3>
+              {rows.map((h, n) => {
+                const idx = places.length + n;
+                const kindLabel =
+                  h.kind === "custom_doc"
+                    ? "Note"
+                    : h.kind === "technique"
+                      ? h.source || "Payload"
+                      : h.kind === "section"
+                        ? "Passage"
                         : h.kind === "cve"
-                          ? "kev"
-                          : undefined
-                    }
+                          ? "CVE"
+                          : "Report";
+                return (
+                  <button
+                    key={`${h.kind}-${h.id}-${n}`}
+                    id={`find-opt-${idx}`}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === active}
+                    data-i={idx}
+                    className={`${s.item} ${idx === active ? s.on : ""}`}
+                    onMouseMove={() => {
+                      if (idx !== active) setAt(idx);
+                    }}
+                    onClick={() => openIndex(idx)}
                   >
-                    {kindLabel}
-                  </i>
-                  {h.title}
-                </span>
-                {h.snippet && <span className={s.snippet}>{h.snippet}</span>}
-                <small>
-                  {[
-                    h.report_id ? `#${h.report_id}` : h.kind === "report" ? `#${h.id}` : null,
-                    h.kind === "technique" ? h.topic : null,
-                    h.program,
-                    h.weakness,
-                    h.severity && h.severity !== "none" ? h.severity : null,
-                    money(h.bounty),
-                    typeof h.semantic_score === "number"
-                      ? `cos ${h.semantic_score.toFixed(3)}`
-                      : typeof h.rrf_score === "number"
-                        ? `rrf ${h.rrf_score.toFixed(4)}`
-                        : null,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </small>
-              </button>
-            );
-          })}
+                    <span>
+                      <i
+                        data-kind={
+                          h.kind === "custom_doc" || h.kind === "technique"
+                            ? "local"
+                            : h.kind === "cve"
+                              ? "kev"
+                              : undefined
+                        }
+                      >
+                        {kindLabel}
+                      </i>
+                      {h.title}
+                    </span>
+                    {h.snippet && <span className={s.snippet}>{h.snippet}</span>}
+                    <small>
+                      {[
+                        h.report_id ? `#${h.report_id}` : h.kind === "report" ? `#${h.id}` : null,
+                        h.kind === "technique" ? h.topic : null,
+                        h.program,
+                        h.weakness,
+                        h.severity && h.severity !== "none" ? h.severity : null,
+                        money(h.bounty),
+                        typeof h.semantic_score === "number"
+                          ? `cos ${h.semantic_score.toFixed(3)}`
+                          : typeof h.rrf_score === "number"
+                            ? `rrf ${h.rrf_score.toFixed(4)}`
+                            : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </small>
+                  </button>
+                );
+              })}
 
-          {cveRows.length > 0 && <h3 role="presentation">CVEs</h3>}
-          {cveRows.map((c, n) => {
-            const idx = places.length + rows.length + n;
-            return (
-              <button
-                key={c.id}
-                id={`find-opt-${idx}`}
-                type="button"
-                role="option"
-                aria-selected={idx === active}
-                data-i={idx}
-                className={`${s.item} ${idx === active ? s.on : ""}`}
-                onMouseMove={() => {
-                  if (idx !== active) setAt(idx);
-                }}
-                onClick={() => openIndex(idx)}
-              >
-                <span>
-                  <i data-kind={c.kev ? "kev" : undefined}>{c.kev ? "KEV" : "CVE"}</i>
-                  {c.title || c.id}
-                </span>
-                <small>
-                  {[
-                    c.title ? c.id : null,
-                    c.kev ? "exploited in the wild" : null,
-                    c.cvss != null ? `CVSS ${c.cvss}` : null,
-                    c.product,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </small>
-              </button>
-            );
-          })}
+              {cveRows.length > 0 && <h3 role="presentation">CVEs</h3>}
+              {cveRows.map((c, n) => {
+                const idx = places.length + rows.length + n;
+                return (
+                  <button
+                    key={c.id}
+                    id={`find-opt-${idx}`}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === active}
+                    data-i={idx}
+                    className={`${s.item} ${idx === active ? s.on : ""}`}
+                    onMouseMove={() => {
+                      if (idx !== active) setAt(idx);
+                    }}
+                    onClick={() => openIndex(idx)}
+                  >
+                    <span>
+                      <i data-kind={c.kev ? "kev" : undefined}>{c.kev ? "KEV" : "CVE"}</i>
+                      {c.title || c.id}
+                    </span>
+                    <small>
+                      {[
+                        c.title ? c.id : null,
+                        c.kev ? "exploited in the wild" : null,
+                        c.cvss != null ? `CVSS ${c.cvss}` : null,
+                        c.product,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </small>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {ready && loading && totalItems === 0 && (
+            <p className={s.none} role="status" aria-live="polite">
+              Searching ({mode})...
+            </p>
+          )}
 
           {ready && !loading && totalItems === 0 && (
             <p className={s.none} role="status">

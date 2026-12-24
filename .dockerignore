@@ -1,0 +1,38 @@
+# Boresight v0.4.0: Strict Docker Build Context Exclusions
+# Keeps container build contexts tiny (~15 MiB instead of ~3.0 GiB) and prevents
+# leaking host secrets (.receipt_key), local corpora, or cross-OS binaries.
+
+# Runtime corpora, models, portable packs, trainsets, and signing keys
+data/
+.receipt_key*
+*.db
+*.db-wal
+*.db-shm
+*.gguf
+*.onnx
+*.asml
+*.aspx
+*.jsonl
+
+# Version control, local virtualenvs, and Python caches
+.git/
+.venv/
+venv/
+env/
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Host-compiled native libs & frontend deps (rebuilt cleanly in builder stages)
+frontend/node_modules/
+frontend/dist/
+asmie/build/
+backend/boresight/native/*.so
+backend/boresight/native/*.dylib
+backend/boresight/native/*.dll
+build/
+dist/
+*.egg-info/

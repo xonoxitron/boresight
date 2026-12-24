@@ -25,7 +25,7 @@ export default function BoresightMark({ size = 24 }: { size?: number }) {
         stroke="currentColor"
         strokeWidth="1.25"
       />
-      <circle cx="16" cy="16" r="2" fill="#ff622e" />
+      <circle cx="16" cy="16" r="2" fill="var(--signal)" />
     </svg>
   );
 }

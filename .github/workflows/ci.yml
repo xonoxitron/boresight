@@ -16,12 +16,12 @@ concurrency:
 
 jobs:
   repo-hygiene:
-    name: Repo Hygiene, Version Parity, Personal-Path, Links & Shell Checks
+    name: Repo Hygiene, 24-Point Version Parity, SHA Pins, Links & Shell Checks
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -31,7 +31,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends shellcheck
           python3 -m pip install --upgrade pip pyyaml
 
-      - name: Run repository quality, zero-em-dash, personal-path, version-parity, asset, JSON, link & secret gate
+      - name: Run repository quality, zero-em-dash, personal-path, 24-point parity, .dockerignore, SHA pin & secret gate
         run: python3 scripts/check_repo.py --strict-security
 
       - name: Validate YAML across workflows, deploy manifests, issue templates & action.yml
@@ -66,6 +66,7 @@ jobs:
   asmie-native-matrix:
     name: ASMIE v0.4.0 & Native SIMD Matrix (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -83,11 +84,11 @@ jobs:
             python: "3.12"
             toolchain: msvc
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python }}
 
@@ -124,11 +125,12 @@ jobs:
           ctest --test-dir asmie/build -C Release --output-on-failure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build native C99 Int8 SIMD kernel (boresight_simd)
-        if: matrix.toolchain == 'unix'
-        run: python backend/boresight/native/build_native.py
+      - name: Build native C99 Int8 SIMD kernel (boresight_simd) across Linux, macOS & Windows
+        run: |
+          python -m pip install --upgrade pip numpy
+          python backend/boresight/native/build_native.py
 
-      - name: Verify Python ctypes loads ASMIE v0.4.0 across OS/arch
+      - name: Verify Python ctypes loads ASMIE v0.4.0 & native SIMD across OS/arch
         shell: bash
         run: |
           python - << 'EOF'
@@ -138,7 +140,11 @@ jobs:
           sys.path.insert(0, "backend")
           sys.path.insert(0, "asmie/bindings/python")
           from boresight.config import _resolve_asmie_lib
+          from boresight.native import simd_available, simd_isa
           import asmie
+
+          assert simd_available(), "Native boresight_simd failed to load"
+          print("SIMD loaded:", simd_isa())
 
           lib_path = _resolve_asmie_lib(Path.cwd())
           assert lib_path.exists(), f"ASMIE shared lib not found at {lib_path}"
@@ -154,6 +160,7 @@ jobs:
   backend-offline-matrix:
     name: Backend Offline Matrix (${{ matrix.os }} / py${{ matrix.python }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -169,11 +176,11 @@ jobs:
           - os: windows-latest
             python: "3.12"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python }}
 
@@ -183,14 +190,73 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc cmake ninja-build
 
-      - name: Build native C99 SIMD kernel (Unix)
-        if: runner.os != 'Windows'
-        run: python backend/boresight/native/build_native.py
-
-      - name: Install Boresight editable package + dev dependencies
+      - name: Install Boresight editable package + dev/build dependencies
         run: |
-          python -m pip install --upgrade pip
+          python -m pip install --upgrade pip build
           python -m pip install -e ".[dev]"
+
+      - name: Build & verify native C99 SIMD kernel on Linux, macOS & Windows
+        run: |
+          python backend/boresight/native/build_native.py
+          python -c "from boresight.native import simd_available, simd_isa; assert simd_available(), 'native SIMD unavailable'; print('SIMD OK:', simd_isa())"
+
+      - name: Out-of-tree self-contained wheel build & install smoke (venv + --target)
+        env:
+          BORESIGHT_OFFLINE: "1"
+        shell: bash
+        run: |
+          python - << 'EOF'
+          import importlib.resources as ir
+          import subprocess, sys, tempfile, venv
+          from pathlib import Path
+
+          with tempfile.TemporaryDirectory(prefix="bs-ci-wheel-") as td:
+              tmp = Path(td)
+              dist_dir = tmp / "dist"
+              subprocess.run([sys.executable, "-m", "build", "--no-isolation", "--wheel", "--outdir", str(dist_dir)], check=True)
+              whl = next(dist_dir.glob("*.whl"))
+
+              # 1. Verify --target install from out-of-tree CWD
+              target_dir = tmp / "target"
+              subprocess.run([sys.executable, "-m", "pip", "install", "--no-deps", "--target", str(target_dir), str(whl)], check=True)
+              subprocess.run(
+                  [
+                      sys.executable, "-I", "-c",
+                      f"import sys; sys.path.insert(0, {str(target_dir)!r}); "
+                      "import importlib.resources as ir; "
+                      "root = ir.files('boresight'); "
+                      "assert (root / 'py.typed').is_file(); "
+                      "assert (root / '_data' / 'db' / 'schema.sql').is_file(); "
+                      "assert (root / '_data' / 'asmie' / 'bindings' / 'python' / 'asmie.py').is_file(); "
+                      "from boresight.config import BoresightSettings; "
+                      "cfg = BoresightSettings.from_env(); "
+                      "assert cfg.schema_path.is_file(), f'schema_path missing: {cfg.schema_path}'; "
+                      "assert (cfg.asmie_py_dir / 'asmie.py').is_file(), f'asmie_py_dir missing: {cfg.asmie_py_dir}'; "
+                      "print('OUT-OF-TREE TARGET WHEEL OK:', cfg.schema_path)",
+                  ],
+                  cwd=str(tmp),
+                  check=True,
+              )
+
+              # 2. Verify clean venv install from out-of-tree CWD
+              vdir = tmp / "venv"
+              venv.create(vdir, with_pip=True)
+              vpy = vdir / ("Scripts/python.exe" if sys.platform.startswith("win") else "bin/python")
+              subprocess.run([str(vpy), "-m", "pip", "install", "--no-deps", str(whl)], check=True)
+              subprocess.run(
+                  [
+                      str(vpy), "-c",
+                      "import importlib.resources as ir; "
+                      "root = ir.files('boresight'); "
+                      "assert (root / 'py.typed').is_file(); "
+                      "assert (root / '_data' / 'db' / 'schema.sql').is_file(); "
+                      "assert (root / '_data' / 'asmie' / 'bindings' / 'python' / 'asmie.py').is_file(); "
+                      "print('CLEAN VENV WHEEL OK')",
+                  ],
+                  cwd=str(tmp),
+                  check=True,
+              )
+          EOF
 
       - name: Compile-check backend & scripts Python modules
         run: python -m compileall -q backend scripts
@@ -382,7 +448,7 @@ jobs:
               app = create_app(settings=settings)
               with TestClient(app, base_url="http://127.0.0.1:8787") as client:
                   r = client.get("/api/v1/system/health")
-                  assert r.status_code == 200 and r.json()["version"] == "0.4.0"
+                  assert r.status_code == 200 and r.json()["version"] == "0.5.0"
                   csp = r.headers.get("content-security-policy", "")
                   assert "default-src 'self'" in csp and "script-src 'self'" in csp
 
@@ -437,22 +503,22 @@ jobs:
           EOF
 
   frontend-unit-and-playwright:
-    name: Frontend Typecheck, Vitest Unit Tests & Offline Playwright CSP/XSS Smoke
+    name: Frontend Typecheck, Vitest Unit Tests & Real Synthetic Playwright E2E + axe-core WCAG
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: "npm"
           cache-dependency-path: frontend/package-lock.json
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
-      - name: Install frontend dependencies, typecheck, run unit tests & build
+      - name: Install frontend dependencies (incl. dev vendored axe-core), typecheck, run Vitest & build
         working-directory: frontend
         run: |
           npm ci
@@ -463,100 +529,24 @@ jobs:
       - name: Enforce zero remote fonts / CDN references in built frontend/dist
         run: python3 scripts/check_repo.py --check-frontend-dist
 
-      - name: Install Boresight + Playwright Chromium for offline SPA smoke
+      - name: Install Boresight + Playwright Chromium for offline SPA E2E & WCAG suite
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev,ui-test]"
           python -m playwright install --with-deps chromium
 
-      - name: Run headless Playwright offline zero-egress, CSP & XSS check against synthetic fixture
+      - name: Run full @pytest.mark.synthetic offline Playwright E2E, CSP, XSS & axe-core WCAG suite
         env:
           BORESIGHT_OFFLINE: "1"
-        run: |
-          python - << 'EOF'
-          import os, socket, sqlite3, subprocess, sys, tempfile, time, urllib.request
-          from pathlib import Path
-          import numpy as np
-          from playwright.sync_api import sync_playwright
-
-          def _free_port():
-              with socket.socket() as s:
-                  s.bind(("127.0.0.1", 0))
-                  return s.getsockname()[1]
-
-          def _qvec(seed: int):
-              rng = np.random.default_rng(seed)
-              v = rng.standard_normal(384).astype(np.float32)
-              v /= max(float(np.linalg.norm(v)), 1e-12)
-              sc = max(float(np.max(np.abs(v))) / 127.0, 1e-12)
-              q = np.clip(np.rint(v / sc), -127, 127).astype("<i1")
-              return q.tobytes(), float(sc), float(np.linalg.norm(q.astype(np.float32)))
-
-          root = Path.cwd()
-          with tempfile.TemporaryDirectory(prefix="boresight-pw-") as td:
-              db_path = Path(td) / "boresight.db"
-              conn = sqlite3.connect(str(db_path))
-              conn.executescript((root / "db" / "schema.sql").read_text(encoding="utf-8"))
-              conn.execute(
-                  "INSERT INTO reports(id, title, program, program_name, severity, substate, bounty, votes, weakness, cwe_id, body, summary, disclosed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                  (999001, "XSS Neutralization Probe", "acmecorp", "AcmeCorp", "high", "resolved", 1000.0, 10, "Cross-Site Scripting", "CWE-79", "<script>window.__xss=1</script>![beacon](https://evil.example/px.gif)", "Safe summary", "2026-01-15T00:00:00Z"),
-              )
-              conn.execute("INSERT INTO embedding_meta(model_id, backend, dim, dtype, pooling, normalize, is_default) VALUES ('all-MiniLM-L6-v2-int8','onnxruntime',384,'int8','mean',1,1)")
-              b, s, n = _qvec(42)
-              conn.execute("INSERT INTO report_embeddings(report_id, model_id, dim, dtype, vector, scale, norm, content_hash) VALUES (999001,'all-MiniLM-L6-v2-int8',384,'int8',?,?,?,'h1')", (b, s, n))
-              conn.commit()
-              conn.close()
-
-              port = _free_port()
-              env = {**os.environ, "BORESIGHT_OFFLINE": "1", "BORESIGHT_DB": str(db_path), "BORESIGHT_DATA_DIR": td}
-              proc = subprocess.Popen(
-                  [sys.executable, "-m", "boresight.cli", "serve", "--host", "127.0.0.1", "--port", str(port), "--db", str(db_path), "--readonly"],
-                  env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-              )
-              try:
-                  base = f"http://127.0.0.1:{port}"
-                  for _ in range(60):
-                      try:
-                          urllib.request.urlopen(f"{base}/api/v1/system/health", timeout=1).read()
-                          break
-                      except Exception:
-                          time.sleep(0.25)
-                  else:
-                      raise RuntimeError("Boresight server did not start in time")
-
-                  external_reqs = []
-                  page_errors = []
-                  with sync_playwright() as pw:
-                      browser = pw.chromium.launch()
-                      page = browser.new_page(viewport={"width": 1440, "height": 900})
-                      page.on("request", lambda req: external_reqs.append(req.url) if not req.url.startswith((base, "data:", "blob:")) else None)
-                      page.on("pageerror", lambda err: page_errors.append(str(err)))
-
-                      resp = page.goto(f"{base}/", wait_until="networkidle")
-                      assert resp and resp.status == 200
-                      csp = resp.headers.get("content-security-policy", "")
-                      assert "script-src 'self'" in csp
-
-                      page.goto(f"{base}/report/999001", wait_until="networkidle")
-                      assert page.evaluate("Boolean(window.__xss)") is False
-                      page.goto(f"{base}/enrich", wait_until="networkidle")
-                      browser.close()
-
-                  assert not external_reqs, f"External browser requests detected: {external_reqs}"
-                  assert not page_errors, f"Unhandled page errors: {page_errors}"
-                  print("Playwright offline zero-egress, strict CSP & XSS check PASSED!")
-              finally:
-                  proc.terminate()
-                  proc.wait(timeout=10)
-          EOF
+        run: python -m pytest -v -m synthetic tests/test_offline_ui.py
 
   golden-retrieval-eval:
     name: Golden Retrieval & SQL SLA Eval Gate
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -600,7 +590,6 @@ jobs:
               conn.close()
 
               with BoresightKB(db_path, readonly=True) as kb:
-                  # 1. Exact-ID Hit@1 across CVE, CWE, ATT&CK, and #report_id
                   checks = [
                       ("CVE-2024-3400", "cves", "CVE-2024-3400"),
                       ("#341876", "reports", "341876"),
@@ -616,11 +605,9 @@ jobs:
                       assert top["scope"] == exp_scope and needle.lower() in blob.lower(), f"Hit@1 miss for {q}: {top}"
                       hits += 1
 
-                  # 2. Acronym expansion (IMDS -> metadata / 169.254)
                   imds = kb.hybrid_search("IMDS", scope="all", mode="lexical", limit=5)["results"]
                   assert imds, "Acronym query IMDS returned zero hits"
 
-                  # 3. data_version() O(1) warm latency SLA (< 2.0 ms)
                   kb.db.data_version()
                   t0 = time.perf_counter()
                   for _ in range(50):
@@ -643,7 +630,7 @@ jobs:
         run: python scripts/eval_retrieval.py --fixture tests/fixtures/golden_retrieval.json --strict
 
       - name: Upload golden retrieval benchmark report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: golden-retrieval-eval-report
           path: golden_eval_report.json
@@ -652,7 +639,7 @@ jobs:
     name: Hardened Docker Build & --network=none --read-only Runtime Smoke
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
 
@@ -676,25 +663,24 @@ jobs:
           EOF
           chmod -R a+rX /tmp/boresight-docker-data
 
-      - name: Verify zero-egress container doctor & /readyz probe under --network=none --read-only
+      - name: Verify zero-egress container doctor & static C bs-healthcheck under --network=none --read-only
         run: |
           docker run --rm --network=none --read-only --cap-drop=ALL --pids-limit=128 \
-            --tmpfs /tmp:size=64m,noexec,nosuid,nodev \
+            --tmpfs /tmp:size=512m,noexec,nosuid,nodev \
             -v /tmp/boresight-docker-data:/data:ro \
             boresight:ci --version
 
-          # Boot server inside --network=none --read-only container and verify loopback /healthz & /readyz
           CID=$(docker run -d --network=none --read-only --cap-drop=ALL --pids-limit=128 \
-            --tmpfs /tmp:size=64m,noexec,nosuid,nodev \
+            --tmpfs /tmp:size=512m,noexec,nosuid,nodev \
             -e BORESIGHT_READONLY=1 \
             -v /tmp/boresight-docker-data:/data:ro \
             boresight:ci serve --host 127.0.0.1 --port 8787 --readonly)
           trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
 
           for i in $(seq 1 30); do
-            if docker exec "$CID" python3 -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8787/readyz', timeout=2).read().decode())" 2>/dev/null; then
-              docker exec "$CID" python3 -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8787/healthz', timeout=2).read().decode())"
-              echo "Docker --network=none --read-only /healthz + /readyz smoke PASSED!"
+            if docker exec "$CID" /usr/local/bin/bs-healthcheck /readyz 2>/dev/null; then
+              docker exec "$CID" /usr/local/bin/bs-healthcheck /healthz
+              echo "Docker --network=none --read-only static C bs-healthcheck /readyz + /healthz smoke PASSED!"
               exit 0
             fi
             sleep 1

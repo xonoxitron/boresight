@@ -51,6 +51,9 @@ __pycache__/
 .eggs/
 build/
 dist/
+backend/boresight/_data/db/
+backend/boresight/_data/frontend/
+backend/boresight/_data/asmie/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/

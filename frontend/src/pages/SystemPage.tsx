@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import Sheet from "@/components/Sheet";
 import Bars, { Meter } from "@/components/Bars";
@@ -10,6 +10,7 @@ import {
   getSystemDoctor,
   getSystemHealth,
   getSystemModels,
+  rotateReceiptKey,
   verifyPortablePack,
   verifyReceiptsChain,
 } from "@/lib/api";
@@ -18,6 +19,7 @@ import { useSystemHealth } from "@/lib/SystemContext";
 import type {
   IngestStatus,
   ReceiptRecord,
+  ReceiptRotateResponse,
   ReceiptVerifyResponse,
   SystemDoctorResponse,
   SystemHealth,
@@ -28,7 +30,7 @@ import p from "@/styles/plain.module.css";
 import s from "./SystemPage.module.css";
 
 export default function SystemPage() {
-  const { refresh: refreshGlobal } = useSystemHealth();
+  const { syncHealth, authVersion } = useSystemHealth();
   const [health, setHealth] = useState<SystemHealth | null>(null);
   const [ingest, setIngest] = useState<IngestStatus | null>(null);
   const [receipts, setReceipts] = useState<ReceiptRecord[]>([]);
@@ -44,8 +46,12 @@ export default function SystemPage() {
   const [packBusy, setPackBusy] = useState(false);
   const [modelsRes, setModelsRes] = useState<SystemModelsResponse | null>(null);
   const [modelsBusy, setModelsBusy] = useState(false);
+  const [modelsVerifying, setModelsVerifying] = useState(false);
   const [verifyRcptRes, setVerifyRcptRes] = useState<ReceiptVerifyResponse | null>(null);
   const [verifyRcptBusy, setVerifyRcptBusy] = useState(false);
+  const [rotateConfirm, setRotateConfirm] = useState(false);
+  const [rotateBusy, setRotateBusy] = useState(false);
+  const [rotateRes, setRotateRes] = useState<ReceiptRotateResponse | null>(null);
   const [opError, setOpError] = useState<string | null>(null);
 
   const loadAll = useCallback(
@@ -62,7 +68,8 @@ export default function SystemPage() {
         setReceipts(rc.receipts);
         setChainValid(rc.chain_valid);
         setError(null);
-        refreshGlobal();
+        // Deduplicate health fetch: push fetched health directly into SystemContext
+        syncHealth(h);
       } catch (err) {
         if ((err as Error)?.name === "AbortError") return;
         setError(err instanceof Error ? err.message : "Failed to query system telemetry");
@@ -70,7 +77,7 @@ export default function SystemPage() {
         if (!signal?.aborted) setLoading(false);
       }
     },
-    [refreshGlobal],
+    [syncHealth],
   );
 
   useEffect(() => {
@@ -79,10 +86,31 @@ export default function SystemPage() {
     return () => ctrl.abort();
   }, [loadAll]);
 
+  // Non-destructive retry after TokenModal unlock
+  const prevAuthVerRef = useRef(authVersion);
+  useEffect(() => {
+    if (authVersion === prevAuthVerRef.current) return;
+    prevAuthVerRef.current = authVersion;
+    loadAll();
+  }, [authVersion, loadAll]);
+
+  // Poll every 5s ONLY when tab is visible; refresh once immediately upon tab returning to foreground
   useEffect(() => {
     if (!autoRefresh) return;
-    const t = setInterval(() => loadAll(), 5000);
-    return () => clearInterval(t);
+    const t = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      loadAll();
+    }, 5000);
+    const onVis = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        loadAll();
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.clearInterval(t);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, [autoRefresh, loadAll]);
 
   const handleRunDoctor = async () => {
@@ -109,15 +137,17 @@ export default function SystemPage() {
     }
   };
 
-  const handleInspectModels = async () => {
-    setModelsBusy(true);
+  const handleInspectModels = async (verifySha256 = false) => {
+    if (verifySha256) setModelsVerifying(true);
+    else setModelsBusy(true);
     setOpError(null);
     try {
-      setModelsRes(await getSystemModels({ verify: false, fast: true }));
+      setModelsRes(await getSystemModels({ verify: verifySha256, fast: !verifySha256 }));
     } catch (err) {
       setOpError(err instanceof Error ? err.message : "Model inspection failed");
     } finally {
       setModelsBusy(false);
+      setModelsVerifying(false);
     }
   };
 
@@ -132,6 +162,21 @@ export default function SystemPage() {
       setOpError(err instanceof Error ? err.message : "Receipt chain check failed");
     } finally {
       setVerifyRcptBusy(false);
+    }
+  };
+
+  const handleRotateReceiptKey = async () => {
+    if (readonly || rotateBusy) return;
+    setRotateBusy(true);
+    setOpError(null);
+    try {
+      const r = await rotateReceiptKey();
+      setRotateRes(r);
+      setRotateConfirm(false);
+    } catch (err) {
+      setOpError(err instanceof Error ? err.message : "Receipt key rotation failed");
+    } finally {
+      setRotateBusy(false);
     }
   };
 
@@ -311,13 +356,23 @@ export default function SystemPage() {
                   <span className={p.badge} data-tone={doctorRes.ok ? "local" : "kev"}>
                     {doctorRes.ok ? "ALL CHECKS PASSED" : "ISSUES DETECTED"} ({doctorRes.checks.length})
                   </span>
-                  <ul className={s.checkList}>
+                  <ul className={s.checkList} tabIndex={0} aria-label="System doctor check results">
                     {doctorRes.checks.map((c) => (
                       <li key={c.name}>
-                        <strong style={{ color: c.ok ? "var(--local)" : c.severity === "warn" ? "var(--amber)" : "var(--kev)" }}>
+                        <strong
+                          style={{
+                            color: c.ok ? "var(--local)" : c.severity === "warn" ? "var(--amber)" : "var(--kev)",
+                          }}
+                        >
                           {c.ok ? "PASS" : c.severity === "warn" ? "WARN" : "FAIL"}
                         </strong>{" "}
-                        <code>{c.name}</code>: {c.detail}
+                        <code>{c.name}</code>: {c.detail || "ok"}
+                        {c.rawDetail !== undefined && (
+                          <details className={s.jsonFold}>
+                            <summary>JSON</summary>
+                            <pre>{JSON.stringify(c.rawDetail, null, 2)}</pre>
+                          </details>
+                        )}
                       </li>
                     ))}
                   </ul>
@@ -344,7 +399,7 @@ export default function SystemPage() {
                     <p className={s.opHint}>Files verified: {num(packRes.files_checked)}</p>
                   )}
                   {packRes.errors.length > 0 && (
-                    <ul className={s.checkList}>
+                    <ul className={s.checkList} tabIndex={0} aria-label="Portable pack verification errors">
                       {packRes.errors.map((e, idx) => (
                         <li key={idx} style={{ color: "var(--kev)" }}>{e}</li>
                       ))}
@@ -359,20 +414,58 @@ export default function SystemPage() {
             <div className={s.panelCard}>
               <div className={s.opHead}>
                 <h3>Installed Models &amp; Sandbox</h3>
-                <button type="button" className={s.opBtn} disabled={modelsBusy} onClick={handleInspectModels}>
-                  {modelsBusy ? "Inspecting..." : "Inspect Models"}
-                </button>
+                <div className={s.opBtnRow}>
+                  <button
+                    type="button"
+                    className={s.opBtn}
+                    disabled={modelsBusy || modelsVerifying}
+                    onClick={() => handleInspectModels(false)}
+                  >
+                    {modelsBusy ? "Inspecting..." : "Inspect Models"}
+                  </button>
+                  <button
+                    type="button"
+                    className={s.opBtnGhost}
+                    disabled={modelsBusy || modelsVerifying}
+                    onClick={() => handleInspectModels(true)}
+                  >
+                    {modelsVerifying ? "Hashing..." : "Verify SHA-256"}
+                  </button>
+                </div>
               </div>
               {modelsRes ? (
                 <div className={s.opBody}>
-                  <ul className={s.checkList}>
+                  {modelsRes.verification && (
+                    <span className={p.badge} data-tone={modelsRes.verification.ok ? "local" : "kev"}>
+                      {modelsRes.verification.ok
+                        ? `SHA-256 VERIFIED (${num(modelsRes.verification.checked)} checked)`
+                        : `SHA-256 MISMATCH (${num(modelsRes.verification.failed)} failed)`}
+                    </span>
+                  )}
+                  <ul className={s.checkList} tabIndex={0} aria-label="Installed model status">
                     {modelsRes.models.map((m) => (
                       <li key={m.id}>
-                        <strong style={{ color: m.exists ? "var(--local)" : "var(--dim)" }}>
-                          {m.exists ? "OK" : "ABSENT"}
+                        <strong
+                          style={{
+                            color:
+                              m.sha256_match === false
+                                ? "var(--kev)"
+                                : m.exists
+                                  ? "var(--local)"
+                                  : "var(--dim)",
+                          }}
+                        >
+                          {m.sha256_match === true
+                            ? "SHA256 OK"
+                            : m.sha256_match === false
+                              ? "MISMATCH"
+                              : m.exists
+                                ? "OK"
+                                : "ABSENT"}
                         </strong>{" "}
                         <code>{m.id}</code> ({m.kind}
-                        {m.size_mb != null ? ` · ${m.size_mb.toFixed(1)} MiB` : ""})
+                        {m.size_mb != null ? ` · ${m.size_mb.toFixed(1)} MiB` : ""}
+                        {m.sha256_prefix ? ` · ${m.sha256_prefix}` : ""})
                       </li>
                     ))}
                   </ul>
@@ -385,10 +478,48 @@ export default function SystemPage() {
             <div className={s.panelCard}>
               <div className={s.opHead}>
                 <h3>HMAC Receipt Chain</h3>
-                <button type="button" className={s.opBtn} disabled={verifyRcptBusy} onClick={handleVerifyReceipts}>
-                  {verifyRcptBusy ? "Verifying..." : "Verify Chain"}
-                </button>
+                <div className={s.opBtnRow}>
+                  <button type="button" className={s.opBtn} disabled={verifyRcptBusy} onClick={handleVerifyReceipts}>
+                    {verifyRcptBusy ? "Verifying..." : "Verify Chain"}
+                  </button>
+                  {!rotateConfirm ? (
+                    <button
+                      type="button"
+                      className={s.opBtnGhost}
+                      disabled={readonly || rotateBusy}
+                      title={readonly ? "Disabled in --readonly mode" : "Rotate local HMAC-SHA256 receipt signing key"}
+                      onClick={() => setRotateConfirm(true)}
+                    >
+                      Rotate Key
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className={s.opBtnDanger}
+                        disabled={rotateBusy}
+                        onClick={handleRotateReceiptKey}
+                      >
+                        {rotateBusy ? "Rotating..." : "Confirm Rotate"}
+                      </button>
+                      <button
+                        type="button"
+                        className={s.opBtnGhost}
+                        onClick={() => setRotateConfirm(false)}
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
+              {rotateRes && (
+                <div className={s.opBody} style={{ marginBottom: 6 }}>
+                  <span className={p.badge} data-tone="local">
+                    KEY ROTATED{rotateRes.key_id ? ` -> ${rotateRes.key_id}` : ""}
+                  </span>
+                </div>
+              )}
               {verifyRcptRes ? (
                 <div className={s.opBody}>
                   <span className={p.badge} data-tone={verifyRcptRes.ok ? "local" : "kev"}>

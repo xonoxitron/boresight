@@ -1017,7 +1017,7 @@ def test_v03_mcp_http_and_stdio_resources_all_5_uris_and_errors(
         assert tmpls == {"boresight://report/{id}", "boresight://cve/{id}", "boresight://program/{name}"}
 
         stats = json.loads(replies[10]["result"]["contents"][0]["text"])
-        assert stats["version"] == "0.4.0" and stats["tools_count"] == 16
+        assert stats["version"] == "0.5.0" and stats["tools_count"] == 16
 
         classes = json.loads(replies[11]["result"]["contents"][0]["text"])
         assert classes["total_reports"] == 15316

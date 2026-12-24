@@ -5,6 +5,7 @@ import {
   getChains,
   getCveMatrix,
   getGraph,
+  getProgramDetail,
   getProgramMatrix,
   getSemanticMap,
   getSemanticNeighbors,
@@ -25,24 +26,24 @@ import type {
 } from "@/lib/types";
 import BoresightMark from "@/components/BoresightMark";
 import ErrorBoundary from "@/components/ErrorBoundary";
-import FindModal from "@/components/FindModal";
 import type { FindPickTarget } from "@/components/FindModal";
-import AnalystDrawer from "@/components/AnalystDrawer";
 import type { AtlasContextSummary } from "@/components/AnalystDrawer";
-import ShortcutsModal from "@/components/ShortcutsModal";
 import SemanticMapLens from "@/components/deck/SemanticMapLens";
 import type { SemanticColorMode, ZoomHandle } from "@/components/deck/SemanticMapLens";
 import type { PolarColor, PolarMetric } from "@/components/deck/OpticalPolarLens";
 import type { ProgramColorMode, ProgramMetric } from "@/components/deck/ProgramsLens";
-import IntelligenceRail from "@/components/deck/IntelligenceRail";
 import { compactMoney } from "@/components/deck/palette";
 import s from "./AtlasPage.module.css";
 
-// Lazy-load Lenses 2-5 so Lens 1 (Semantic Map) parses and paints fast!
+// Lazy-load Lenses 2-5 and closed overlays (cuts initial `/` JS transfer ~160 KB, drops eager react-markdown!)
 const OpticalPolarLens = lazy(() => import("@/components/deck/OpticalPolarLens"));
 const AttackChainsLens = lazy(() => import("@/components/deck/AttackChainsLens"));
 const ProgramsLens = lazy(() => import("@/components/deck/ProgramsLens"));
 const CveRiskLens = lazy(() => import("@/components/deck/CveRiskLens"));
+const AnalystDrawer = lazy(() => import("@/components/AnalystDrawer"));
+const FindModal = lazy(() => import("@/components/FindModal"));
+const ShortcutsModal = lazy(() => import("@/components/ShortcutsModal"));
+const IntelligenceRail = lazy(() => import("@/components/deck/IntelligenceRail"));
 
 type FetchState = "idle" | "loading" | "ready" | "error";
 
@@ -57,6 +58,7 @@ const LENSES: { id: DeckLens; key: string; full: string; short: string }[] = [
 function parseParams(q: URLSearchParams) {
   const view = (q.get("lens") || q.get("view") || "").toLowerCase();
   const classId = q.get("class")?.toUpperCase() || null;
+  const filterClass = q.get("filterClass")?.toUpperCase() || null;
   const weakness = q.get("weakness") || null;
   const program = q.get("program") || null;
   const rawReport = q.get("report");
@@ -75,7 +77,7 @@ function parseParams(q: URLSearchParams) {
   else if (view === "programs") lens = "programs";
   else if (view === "cves") lens = "cves";
   else if (view === "semantic") lens = "semantic";
-  else if (reportId || latTitle) lens = "semantic";
+  else if (reportId || latTitle || filterClass) lens = "semantic";
   else if (cveId) lens = "cves";
   else if (chainSrc && chainTgt) lens = "chains";
   else if (weakness) lens = "polar";
@@ -87,6 +89,13 @@ function parseParams(q: URLSearchParams) {
   const minSev = Math.max(0, Math.min(4, Number.parseInt(q.get("minSev") || "0", 10) || 0));
   const paidOnly = q.get("paid") === "1";
   const density = q.get("density") === "1";
+  const showLateral = q.get("lateralLayer") !== "0";
+  const showKev = q.get("kevLayer") !== "0";
+  const showLabels = q.get("labels") !== "0";
+  const chainsCooc = q.get("cooc") !== "0";
+  const chainsBypass = q.get("bypass") !== "0";
+  const chainsMinWeight = Math.max(0, Number.parseInt(q.get("minW") || "0", 10) || 0);
+  const tableView = q.get("table") === "1";
   const kevOnly = q.get("kev") === "1";
   const nucleiOnly = q.get("nuclei") === "1";
   const highEpss = q.get("epss") === "1";
@@ -105,6 +114,7 @@ function parseParams(q: URLSearchParams) {
     lens,
     selection,
     classId,
+    filterClass,
     weakness,
     program,
     reportId,
@@ -114,6 +124,13 @@ function parseParams(q: URLSearchParams) {
     minSev,
     paidOnly,
     density,
+    showLateral,
+    showKev,
+    showLabels,
+    chainsCooc,
+    chainsBypass,
+    chainsMinWeight,
+    tableView,
     kevOnly,
     nucleiOnly,
     highEpss,
@@ -143,8 +160,14 @@ type DeckUrlState = {
   semMinSev: number;
   semPaidOnly: boolean;
   semShowDensity: boolean;
+  semShowLateral: boolean;
+  semShowKev: boolean;
+  semShowLabels: boolean;
   polarMetric: PolarMetric;
   polarColor: PolarColor;
+  chainsCooc: boolean;
+  chainsBypass: boolean;
+  chainsMinWeight: number;
   progMetric: ProgramMetric;
   progColor: ProgramColorMode;
   progQuery: string;
@@ -152,20 +175,27 @@ type DeckUrlState = {
   cveNucleiOnly: boolean;
   cveHighEpss: boolean;
   cveQuery: string;
+  tableView: boolean;
 };
 
-function buildDeckSearchParams(st: DeckUrlState): URLSearchParams {
+export function buildDeckSearchParams(st: DeckUrlState): URLSearchParams {
   const q = new URLSearchParams();
   const hasFilter =
+    st.tableView ||
     (st.lens === "semantic" &&
       (st.semColorMode !== "class" ||
         st.semMinSev > 0 ||
         st.semPaidOnly ||
         st.semShowDensity ||
+        !st.semShowLateral ||
+        !st.semShowKev ||
+        !st.semShowLabels ||
         Boolean(st.semClassFilter) ||
         Boolean(st.semProgramFilter))) ||
     (st.lens === "polar" &&
       (st.polarMetric !== "reports" || st.polarColor !== "class" || Boolean(st.polarFocusClass))) ||
+    (st.lens === "chains" &&
+      (!st.chainsCooc || !st.chainsBypass || st.chainsMinWeight > 0)) ||
     (st.lens === "programs" &&
       (st.progMetric !== "reports" || st.progColor !== "severity" || Boolean(st.progQuery.trim()))) ||
     (st.lens === "cves" &&
@@ -178,7 +208,7 @@ function buildDeckSearchParams(st: DeckUrlState): URLSearchParams {
   if (st.selection?.kind === "report") q.set("report", String(st.selection.id));
   if (st.selection?.kind === "class") q.set("class", st.selection.id);
   else if (st.polarFocusClass && st.lens === "polar") q.set("class", st.polarFocusClass);
-  else if (st.semClassFilter && st.lens === "semantic") q.set("class", st.semClassFilter);
+  if (st.semClassFilter && st.lens === "semantic") q.set("filterClass", st.semClassFilter);
   if (st.selection?.kind === "weakness") {
     q.set("class", st.selection.classId);
     q.set("weakness", st.selection.name);
@@ -202,9 +232,16 @@ function buildDeckSearchParams(st: DeckUrlState): URLSearchParams {
     if (st.semMinSev > 0) q.set("minSev", String(st.semMinSev));
     if (st.semPaidOnly) q.set("paid", "1");
     if (st.semShowDensity) q.set("density", "1");
+    if (!st.semShowLateral) q.set("lateralLayer", "0");
+    if (!st.semShowKev) q.set("kevLayer", "0");
+    if (!st.semShowLabels) q.set("labels", "0");
   } else if (st.lens === "polar") {
     if (st.polarMetric !== "reports") q.set("metric", st.polarMetric);
     if (st.polarColor !== "class") q.set("color", st.polarColor);
+  } else if (st.lens === "chains") {
+    if (!st.chainsCooc) q.set("cooc", "0");
+    if (!st.chainsBypass) q.set("bypass", "0");
+    if (st.chainsMinWeight > 0) q.set("minW", String(st.chainsMinWeight));
   } else if (st.lens === "programs") {
     if (st.progMetric !== "reports") q.set("metric", st.progMetric);
     if (st.progColor !== "severity") q.set("color", st.progColor);
@@ -215,6 +252,7 @@ function buildDeckSearchParams(st: DeckUrlState): URLSearchParams {
     if (st.cveHighEpss) q.set("epss", "1");
     if (st.cveQuery.trim()) q.set("q", st.cveQuery.trim());
   }
+  if (st.tableView) q.set("table", "1");
   return q;
 }
 
@@ -230,7 +268,12 @@ export default function AtlasPage() {
   const [finding, setFinding] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerMounted, setDrawerMounted] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  useEffect(() => {
+    if (drawerOpen && !drawerMounted) setDrawerMounted(true);
+  }, [drawerOpen, drawerMounted]);
   const [customAnalystCtx, setCustomAnalystCtx] = useState<AtlasContextSummary | null>(null);
   const [liveStatus, setLiveStatus] = useState("");
 
@@ -269,14 +312,14 @@ export default function AtlasPage() {
       ? init.colorParam
       : "class") as SemanticColorMode,
   );
-  const [semShowLateral, setSemShowLateral] = useState(true);
-  const [semShowKev, setSemShowKev] = useState(true);
-  const [semShowLabels, setSemShowLabels] = useState(true);
+  const [semShowLateral, setSemShowLateral] = useState(init.showLateral);
+  const [semShowKev, setSemShowKev] = useState(init.showKev);
+  const [semShowLabels, setSemShowLabels] = useState(init.showLabels);
   const [semShowDensity, setSemShowDensity] = useState(init.density);
   const [semMinSev, setSemMinSev] = useState(init.minSev);
   const [semPaidOnly, setSemPaidOnly] = useState(init.paidOnly);
   const [semClassFilter, setSemClassFilter] = useState<string | null>(
-    init.lens === "semantic" ? init.classId : null,
+    init.lens === "semantic" ? init.filterClass : null,
   );
   const [semProgramFilter, setSemProgramFilter] = useState<string | null>(
     init.lens === "semantic" ? init.program : null,
@@ -294,9 +337,9 @@ export default function AtlasPage() {
   );
 
   // Lens 3 (Attack Chains) controls
-  const [chainsCooc, setChainsCooc] = useState(true);
-  const [chainsBypass, setChainsBypass] = useState(true);
-  const [chainsMinWeight, setChainsMinWeight] = useState(0);
+  const [chainsCooc, setChainsCooc] = useState(init.chainsCooc);
+  const [chainsBypass, setChainsBypass] = useState(init.chainsBypass);
+  const [chainsMinWeight, setChainsMinWeight] = useState(init.chainsMinWeight);
 
   // Lens 4 (Programs Treemap) controls
   const [progMetric, setProgMetric] = useState<ProgramMetric>(
@@ -321,8 +364,8 @@ export default function AtlasPage() {
   const [cveHighEpss, setCveHighEpss] = useState(init.highEpss);
   const [cveQuery, setCveQuery] = useState(init.lens === "cves" ? init.filterQ : "");
 
-  // Accessible Table View toggle for canvas lenses (Semantic / Chains / CVE Risk)
-  const [tableView, setTableView] = useState(false);
+  // Accessible Table View toggle across all 5 lenses
+  const [tableView, setTableView] = useState(init.tableView);
 
   // Shared zoom & telemetry HUD
   const zoomRef = useRef<ZoomHandle | null>(null);
@@ -347,7 +390,7 @@ export default function AtlasPage() {
       lens: init.lens,
       selection: init.selection,
       polarFocusClass: init.lens === "polar" ? init.classId : null,
-      semClassFilter: init.lens === "semantic" ? init.classId : null,
+      semClassFilter: init.lens === "semantic" ? init.filterClass : null,
       semProgramFilter: init.lens === "semantic" ? init.program : null,
       semColorMode: (["class", "severity", "bounty", "corpus"].includes(init.colorParam)
         ? init.colorParam
@@ -355,8 +398,14 @@ export default function AtlasPage() {
       semMinSev: init.minSev,
       semPaidOnly: init.paidOnly,
       semShowDensity: init.density,
+      semShowLateral: init.showLateral,
+      semShowKev: init.showKev,
+      semShowLabels: init.showLabels,
       polarMetric: init.metricParam === "bounty" ? "bounty" : "reports",
       polarColor: init.colorParam === "severity" ? "severity" : "class",
+      chainsCooc: init.chainsCooc,
+      chainsBypass: init.chainsBypass,
+      chainsMinWeight: init.chainsMinWeight,
       progMetric:
         init.metricParam === "bounty"
           ? "bounty"
@@ -374,6 +423,7 @@ export default function AtlasPage() {
       cveNucleiOnly: init.nucleiOnly,
       cveHighEpss: init.highEpss,
       cveQuery: init.lens === "cves" ? init.filterQ : "",
+      tableView: init.tableView,
     }).toString(),
   );
   const prevNavSigRef = useRef<string>(navSigOf(init.lens, init.selection));
@@ -402,7 +452,7 @@ export default function AtlasPage() {
           ? "class"
           : "severity";
     const nextPolarFocus = parsed.lens === "polar" ? parsed.classId : null;
-    const nextSemClass = parsed.lens === "semantic" ? parsed.classId : null;
+    const nextSemClass = parsed.lens === "semantic" ? parsed.filterClass : null;
     const nextSemProgram = parsed.lens === "semantic" ? parsed.program : null;
     const nextProgQuery = parsed.lens === "programs" ? parsed.filterQ : "";
     const nextCveQuery = parsed.lens === "cves" ? parsed.filterQ : "";
@@ -430,6 +480,14 @@ export default function AtlasPage() {
       if (match) {
         hydratedSelection = { kind: "cve", id: match.id, point: match };
       }
+    } else if (hydratedSelection?.kind === "program" && programRows.length > 0) {
+      const targetProg = hydratedSelection.name.toLowerCase();
+      const match = programRows.find(
+        (r) => r.name.toLowerCase() === targetProg || r.handle.toLowerCase() === targetProg,
+      );
+      if (match) {
+        hydratedSelection = { kind: "program", name: match.name, row: match };
+      }
     }
 
     // Record the canonical post-popstate QS & nav signature BEFORE applying state so Effect 2 is a no-op
@@ -443,8 +501,14 @@ export default function AtlasPage() {
       semMinSev: parsed.minSev,
       semPaidOnly: parsed.paidOnly,
       semShowDensity: parsed.density,
+      semShowLateral: parsed.showLateral,
+      semShowKev: parsed.showKev,
+      semShowLabels: parsed.showLabels,
       polarMetric: nextPolarMetric,
       polarColor: nextPolarColor,
+      chainsCooc: parsed.chainsCooc,
+      chainsBypass: parsed.chainsBypass,
+      chainsMinWeight: parsed.chainsMinWeight,
       progMetric: nextProgMetric,
       progColor: nextProgColor,
       progQuery: nextProgQuery,
@@ -452,6 +516,7 @@ export default function AtlasPage() {
       cveNucleiOnly: parsed.nucleiOnly,
       cveHighEpss: parsed.highEpss,
       cveQuery: nextCveQuery,
+      tableView: parsed.tableView,
     }).toString();
     prevNavSigRef.current = navSigOf(parsed.lens, hydratedSelection);
 
@@ -461,11 +526,17 @@ export default function AtlasPage() {
     setSemMinSev(parsed.minSev);
     setSemPaidOnly(parsed.paidOnly);
     setSemShowDensity(parsed.density);
+    setSemShowLateral(parsed.showLateral);
+    setSemShowKev(parsed.showKev);
+    setSemShowLabels(parsed.showLabels);
     setSemClassFilter(nextSemClass);
     setSemProgramFilter(nextSemProgram);
     setPolarMetric(nextPolarMetric);
     setPolarColor(nextPolarColor);
     setPolarFocusClass(nextPolarFocus);
+    setChainsCooc(parsed.chainsCooc);
+    setChainsBypass(parsed.chainsBypass);
+    setChainsMinWeight(parsed.chainsMinWeight);
     setProgMetric(nextProgMetric);
     setProgColor(nextProgColor);
     setProgQuery(nextProgQuery);
@@ -473,6 +544,7 @@ export default function AtlasPage() {
     setCveNucleiOnly(parsed.nucleiOnly);
     setCveHighEpss(parsed.highEpss);
     setCveQuery(nextCveQuery);
+    setTableView(parsed.tableView);
   }, [searchParams]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Re-trigger any errored lens fetches automatically if a local API token is unlocked in-place
@@ -645,16 +717,64 @@ export default function AtlasPage() {
     return () => ctrl.abort();
   }, [lens, cveRetry]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // 4. Load Live Optical Starburst Neighbors whenever a report is selected
+  // 2b. Hydrate program deep-links (`/?lens=programs&program=Shopify`) from `programRows` or `getProgramDetail()` fallback
+  const unhydratedProgramName =
+    selection?.kind === "program" && !selection.row ? selection.name : null;
+
   useEffect(() => {
-    if (!selection || selection.kind !== "report") {
+    if (!unhydratedProgramName) return;
+    const needle = unhydratedProgramName.toLowerCase();
+    const matrixHit = programRows.find(
+      (r) => r.name.toLowerCase() === needle || r.handle.toLowerCase() === needle,
+    );
+    if (matrixHit) {
+      setSelection((prev) =>
+        prev?.kind === "program" && prev.name.toLowerCase() === needle
+          ? { kind: "program", name: matrixHit.name, row: matrixHit }
+          : prev,
+      );
+      return;
+    }
+    const ctrl = new AbortController();
+    getProgramDetail(unhydratedProgramName, ctrl.signal)
+      .then((det) => {
+        if (ctrl.signal.aborted || !det) return;
+        const syntheticRow: ProgramMatrixRow = {
+          name: det.name,
+          handle: det.handle,
+          reports: det.count,
+          full_writeups: det.count,
+          total_bounty: det.bounty,
+          median_bounty: det.median_bounty ?? 0,
+          max_bounty: det.max_bounty ?? 0,
+          valid_rate: det.valid_rate ?? 0,
+          top_class: det.classes[0]?.[0] || "OTHER",
+          classes: det.classes,
+          sev_counts: [0, 0, 0, 0, 0],
+          subdomains: det.surface?.total ?? 0,
+          logo_file: det.logo,
+        };
+        setSelection((prev) =>
+          prev?.kind === "program" && prev.name.toLowerCase() === needle
+            ? { kind: "program", name: det.name, row: syntheticRow }
+            : prev,
+        );
+      })
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, [unhydratedProgramName, programRows]);
+
+  // 4. Load Live Optical Starburst Neighbors whenever a report is selected (keyed on primitive ID, zero double fetch!)
+  const selectedReportId = selection?.kind === "report" ? selection.id : null;
+  useEffect(() => {
+    if (selectedReportId === null) {
       setNeighborsData(null);
       setNeighborsLoading(false);
       return;
     }
     const ctrl = new AbortController();
     setNeighborsLoading(true);
-    getSemanticNeighbors(selection.id, 10, ctrl.signal)
+    getSemanticNeighbors(selectedReportId, 10, ctrl.signal)
       .then((res) => {
         if (!ctrl.signal.aborted) setNeighborsData(res);
       })
@@ -666,7 +786,7 @@ export default function AtlasPage() {
         if (!ctrl.signal.aborted) setNeighborsLoading(false);
       });
     return () => ctrl.abort();
-  }, [selection]);
+  }, [selectedReportId]);
 
   // Bidirectional URL deep-link writer via React Router useSearchParams (setSearchParams kept in ref)
   useEffect(() => {
@@ -680,8 +800,14 @@ export default function AtlasPage() {
       semMinSev,
       semPaidOnly,
       semShowDensity,
+      semShowLateral,
+      semShowKev,
+      semShowLabels,
       polarMetric,
       polarColor,
+      chainsCooc,
+      chainsBypass,
+      chainsMinWeight,
       progMetric,
       progColor,
       progQuery,
@@ -689,6 +815,7 @@ export default function AtlasPage() {
       cveNucleiOnly,
       cveHighEpss,
       cveQuery,
+      tableView,
     });
     const nextQs = q.toString();
     if (nextQs === lastWrittenQsRef.current) return;
@@ -708,8 +835,14 @@ export default function AtlasPage() {
     semMinSev,
     semPaidOnly,
     semShowDensity,
+    semShowLateral,
+    semShowKev,
+    semShowLabels,
     polarMetric,
     polarColor,
+    chainsCooc,
+    chainsBypass,
+    chainsMinWeight,
     progMetric,
     progColor,
     progQuery,
@@ -717,6 +850,7 @@ export default function AtlasPage() {
     cveNucleiOnly,
     cveHighEpss,
     cveQuery,
+    tableView,
   ]);
 
   const switchLens = useCallback((next: DeckLens) => {
@@ -775,11 +909,11 @@ export default function AtlasPage() {
       } else if (e.key === "t" || e.key === "T") {
         e.preventDefault();
         toggleTheme();
-      } else if (e.key === "+" || e.key === "=") {
+      } else if (!tableView && (e.key === "+" || e.key === "=")) {
         zoomRef.current?.zoomIn();
-      } else if (e.key === "-") {
+      } else if (!tableView && e.key === "-") {
         zoomRef.current?.zoomOut();
-      } else if (e.key === "0") {
+      } else if (!tableView && e.key === "0") {
         zoomRef.current?.reset();
       }
     };
@@ -792,6 +926,7 @@ export default function AtlasPage() {
     drawerOpen,
     selection,
     lens,
+    tableView,
     polarFocusClass,
     semClassFilter,
     semProgramFilter,
@@ -866,7 +1001,7 @@ export default function AtlasPage() {
     (semanticData?.clusters.reduce((acc, c) => acc + c.bounty, 0) ?? 0);
   const totalProgramsStat = graph.programs || programRows.length;
   const asmieVer = health?.asmie?.version || "v0.4.0";
-  const version = health?.version || "0.4.0";
+  const version = health?.version || "0.5.0";
   const embedderOnly = Boolean(health && health.asmie && !health.asmie.available);
   const isaLabel = health?.asmie?.isa?.replace(/^x86_64-/, "").toUpperCase() || "AVX2-FMA";
   const hasZoom = lens === "semantic" || lens === "chains" || lens === "cves";
@@ -1374,34 +1509,30 @@ export default function AtlasPage() {
             )}
           </span>
 
-          {hasZoom && (
-            <>
-              <button
-                type="button"
-                className={s.toggle}
-                aria-pressed={tableView}
-                onClick={() => setTableView((v) => !v)}
-                title="Toggle accessible keyboard data-table view"
-              >
-                Table
+          <button
+            type="button"
+            className={s.toggle}
+            aria-pressed={tableView}
+            onClick={() => setTableView((v) => !v)}
+            title="Toggle accessible keyboard data-table view"
+          >
+            Table
+          </button>
+          {hasZoom && !tableView && (
+            <div className={s.zoomHud} role="group" aria-label="Viewport zoom controls">
+              <button type="button" onClick={() => zoomRef.current?.zoomOut()} title="Zoom out (-)">
+                -
               </button>
-              {!tableView && (
-                <div className={s.zoomHud} role="group" aria-label="Viewport zoom controls">
-                  <button type="button" onClick={() => zoomRef.current?.zoomOut()} title="Zoom out (-)">
-                    -
-                  </button>
-                  <button type="button" onClick={() => zoomRef.current?.reset()} title="Reset zoom (0)">
-                    {zoomPct}%
-                  </button>
-                  <button type="button" onClick={() => zoomRef.current?.zoomIn()} title="Zoom in (+)">
-                    +
-                  </button>
-                  <button type="button" onClick={() => zoomRef.current?.reset()} title="Fit viewport">
-                    Fit
-                  </button>
-                </div>
-              )}
-            </>
+              <button type="button" onClick={() => zoomRef.current?.reset()} title="Reset zoom (0)">
+                {zoomPct}%
+              </button>
+              <button type="button" onClick={() => zoomRef.current?.zoomIn()} title="Zoom in (+)">
+                +
+              </button>
+              <button type="button" onClick={() => zoomRef.current?.reset()} title="Fit viewport">
+                Fit
+              </button>
+            </div>
           )}
         </div>
       </div>
@@ -1460,6 +1591,7 @@ export default function AtlasPage() {
                     metric={polarMetric}
                     colorMode={polarColor}
                     focusedClassId={polarFocusClass}
+                    tableView={tableView}
                     selection={selection}
                     onFocusClass={setPolarFocusClass}
                     onSelect={setSelection}
@@ -1502,6 +1634,7 @@ export default function AtlasPage() {
                     metric={progMetric}
                     colorMode={progColor}
                     searchQuery={progQuery}
+                    tableView={tableView}
                     selection={selection}
                     onVisibleCount={handleVisibleCount}
                     onSelect={setSelection}
@@ -1534,19 +1667,23 @@ export default function AtlasPage() {
               </ErrorBoundary>
             )}
 
-            <ErrorBoundary name="Live Intelligence Rail" compact resetKeys={[selection]}>
-              <IntelligenceRail
-                selection={selection}
-                graph={graph}
-                clusters={semanticData?.clusters ?? []}
-                chains={chains}
-                neighborsData={neighborsData}
-                neighborsLoading={neighborsLoading}
-                onClose={() => setSelection(null)}
-                onSelect={setSelection}
-                onAnalyze={handleAnalyze}
-              />
-            </ErrorBoundary>
+            {selection && (
+              <ErrorBoundary name="Live Intelligence Rail" compact resetKeys={[selection]}>
+                <Suspense fallback={null}>
+                  <IntelligenceRail
+                    selection={selection}
+                    graph={graph}
+                    clusters={semanticData?.clusters ?? []}
+                    chains={chains}
+                    neighborsData={neighborsData}
+                    neighborsLoading={neighborsLoading}
+                    onClose={() => setSelection(null)}
+                    onSelect={setSelection}
+                    onAnalyze={handleAnalyze}
+                  />
+                </Suspense>
+              </ErrorBoundary>
+            )}
           </>
         )}
       </main>
@@ -1585,21 +1722,38 @@ export default function AtlasPage() {
         </nav>
       </footer>
 
-      <AnalystDrawer
-        open={drawerOpen}
-        context={analystContext}
-        onClose={() => setDrawerOpen(false)}
-      />
-
-      {finding && (
-        <FindModal
-          graph={graph}
-          onPick={handleFindPick}
-          onClose={() => setFinding(false)}
+      {drawerMounted ? (
+        <Suspense fallback={null}>
+          <AnalystDrawer
+            open={drawerOpen}
+            context={analystContext}
+            onClose={() => setDrawerOpen(false)}
+          />
+        </Suspense>
+      ) : (
+        <aside
+          aria-label="Local ASMIE Analyst Drawer"
+          aria-hidden="true"
+          inert
+          style={{ display: "none" }}
         />
       )}
 
-      {shortcutsOpen && <ShortcutsModal onClose={() => setShortcutsOpen(false)} />}
+      {finding && (
+        <Suspense fallback={null}>
+          <FindModal
+            graph={graph}
+            onPick={handleFindPick}
+            onClose={() => setFinding(false)}
+          />
+        </Suspense>
+      )}
+
+      {shortcutsOpen && (
+        <Suspense fallback={null}>
+          <ShortcutsModal onClose={() => setShortcutsOpen(false)} />
+        </Suspense>
+      )}
     </div>
   );
 }

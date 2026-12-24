@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
 import json
 import threading
 import time
@@ -28,7 +29,12 @@ from pydantic import BaseModel
 from .. import __version__
 from ..config import EMBEDDER_PRESETS, KNOWN_MODEL_SHA256
 from ..engine.agent import prepare_openai_messages, prepare_prompt_messages
-from ..engine.asmie_runtime import AsmiePoolTimeoutError, AsmieRuntime, GenerationResult
+from ..engine.asmie_runtime import (
+    AsmiePoolTimeoutError,
+    AsmieRuntime,
+    GenerationResult,
+    validate_json_schema,
+)
 from ..engine.embeddings import HybridSearchEngine, OnnxEmbedder
 
 _MAX_PROMPT_CHARS = 32_768
@@ -100,9 +106,9 @@ def _validate_tools_bound(tools: Optional[List[Dict[str, Any]]]) -> None:
 def _apply_format_schema(
     msgs: List[Dict[str, str]],
     fmt: Optional[Union[str, Dict[str, Any]]],
-) -> Tuple[List[Dict[str, str]], bool]:
+) -> Tuple[List[Dict[str, str]], bool, Optional[Dict[str, Any]]]:
     if fmt == "json":
-        return msgs, True
+        return msgs, True, None
     if isinstance(fmt, dict):
         schema_str = json.dumps(fmt, ensure_ascii=False)[:4096]
         note = f"Output ONLY a valid JSON object matching this JSON Schema (no markdown fences):\n{schema_str}"
@@ -111,8 +117,103 @@ def _apply_format_schema(
             patched[0] = {"role": "system", "content": f"{patched[0]['content']}\n\n{note}"}
         else:
             patched.insert(0, {"role": "system", "content": note})
-        return patched, True
-    return msgs, False
+        return patched, True, fmt
+    return msgs, False, None
+
+
+def _record_pool_timeout(request: Request) -> None:
+    metrics = getattr(request.app.state, "metrics", None)
+    inc_fn = getattr(metrics, "inc_asmie_pool_timeout", None)
+    if callable(inc_fn):
+        inc_fn()
+
+
+def _parse_and_validate_schema(raw_text: str, schema: Dict[str, Any]) -> Tuple[bool, List[str], Any]:
+    s = (raw_text or "").strip()
+    parsed: Any = None
+    try:
+        parsed = json.loads(s)
+    except Exception:
+        start = s.find("{")
+        end = s.rfind("}")
+        if start >= 0 and end > start:
+            try:
+                parsed = json.loads(s[start : end + 1])
+            except Exception:
+                return False, ["Output is not valid JSON."], None
+        else:
+            return False, ["Output is not valid JSON."], None
+    ok, errs = validate_json_schema(parsed, schema)
+    return ok, errs, parsed
+
+
+def _generate_schema_validated_sync(
+    llm: AsmieRuntime,
+    msgs: Sequence[Dict[str, str]],
+    schema: Dict[str, Any],
+    *,
+    max_tokens: int,
+    temperature: float,
+    top_p: float,
+    top_k: int,
+    repeat_penalty: float,
+    seed: int,
+    stop_sequences: Optional[Sequence[str]],
+    cancel_event: Optional[threading.Event],
+) -> Tuple[bool, List[str], GenerationResult]:
+    """Generate JSON output and enforce `validate_json_schema()` with 1 structured repair retry."""
+    gen_json_fn = getattr(llm, "generate_json_sync", None)
+
+    def _run_once(cur_msgs: Sequence[Dict[str, str]], temp: float) -> Tuple[Any, GenerationResult]:
+        if callable(gen_json_fn):
+            return gen_json_fn(
+                cur_msgs,
+                max_tokens=max_tokens,
+                temperature=temp,
+                top_p=top_p,
+                top_k=top_k,
+                repeat_penalty=repeat_penalty,
+                seed=seed,
+                stop_sequences=stop_sequences,
+                json_schema=schema,
+                cancel_event=cancel_event,
+            )
+        gen = llm.generate_sync(
+            cur_msgs,
+            max_tokens=max_tokens,
+            temperature=temp,
+            top_p=top_p,
+            top_k=top_k,
+            repeat_penalty=repeat_penalty,
+            seed=seed,
+            json_mode=True,
+            stop_sequences=stop_sequences,
+            cancel_event=cancel_event,
+        )
+        return None, gen
+
+    parsed, gen = _run_once(msgs, temperature)
+    if parsed is not None:
+        ok, errs = validate_json_schema(parsed, schema)
+    else:
+        ok, errs, _ = _parse_and_validate_schema(gen.text, schema)
+    if ok or (cancel_event is not None and cancel_event.is_set()):
+        return ok, errs, gen
+
+    repair_note = (
+        "Your previous JSON failed JSON Schema validation with errors: "
+        f"{'; '.join(errs[:5])}. Return ONLY a corrected valid JSON object matching the required schema."
+    )
+    retry_msgs = list(msgs) + [
+        {"role": "assistant", "content": (gen.text or "")[:1024]},
+        {"role": "user", "content": repair_note},
+    ]
+    parsed2, gen2 = _run_once(retry_msgs, 0.0)
+    if parsed2 is not None:
+        ok2, errs2 = validate_json_schema(parsed2, schema)
+    else:
+        ok2, errs2, _ = _parse_and_validate_schema(gen2.text, schema)
+    return ok2, errs2, gen2
 
 
 def _encode_ollama_embeddings(
@@ -592,11 +693,75 @@ def build_ollama_router() -> APIRouter:
             raise HTTPException(status_code=400, detail=f"prompt exceeds maximum length of {_MAX_PROMPT_CHARS} characters.")
 
         msgs = await _run_read(request, prepare_prompt_messages, rt, body.model, prompt_text, system=body.system)
-        msgs, json_mode = _apply_format_schema(msgs, body.format)
+        msgs, json_mode, json_schema = _apply_format_schema(msgs, body.format)
         max_tokens, temperature, top_p, top_k, seed, repeat_penalty, stop_seqs = _extract_options(body.options)
         was_loaded = llm.loaded
 
         if body.stream:
+            if json_schema is not None:
+                async def _ndjson_gen_schema() -> AsyncIterator[str]:
+                    cancel = threading.Event()
+                    watcher = asyncio.create_task(_watch_disconnect(request, cancel))
+                    t0 = time.perf_counter_ns()
+                    loop = asyncio.get_running_loop()
+                    try:
+                        ok, errs, gen = await loop.run_in_executor(
+                            llm.executor,
+                            functools.partial(
+                                _generate_schema_validated_sync,
+                                llm,
+                                msgs,
+                                json_schema,
+                                max_tokens=max_tokens,
+                                temperature=temperature,
+                                top_p=top_p,
+                                top_k=top_k,
+                                repeat_penalty=repeat_penalty,
+                                seed=seed,
+                                stop_sequences=stop_seqs,
+                                cancel_event=cancel,
+                            ),
+                        )
+                        if cancel.is_set():
+                            return
+                        if not ok:
+                            yield json.dumps(
+                                {"error": f"Model output failed JSON schema validation: {'; '.join(errs[:5])}"},
+                                ensure_ascii=False,
+                            ) + "\n"
+                            return
+                        yield json.dumps(
+                            {"model": body.model, "created_at": _now_iso(), "response": gen.text, "done": False},
+                            ensure_ascii=False,
+                        ) + "\n"
+                        total_ns = max(1, time.perf_counter_ns() - t0)
+                        load_ns = int(getattr(llm, "_load_time_s", 0.0) * 1e9) if not was_loaded else 0
+                        yield json.dumps(
+                            {
+                                "model": body.model,
+                                "created_at": _now_iso(),
+                                "response": "",
+                                "done": True,
+                                "done_reason": _done_reason(gen.finish_reason),
+                                "context": [],
+                                "total_duration": total_ns,
+                                "load_duration": load_ns,
+                                "prompt_eval_count": gen.prompt_tokens,
+                                "prompt_eval_duration": int(gen.prompt_tokens / max(gen.prefill_tok_per_sec, 0.1) * 1e9) if gen.prefill_tok_per_sec > 0 else 0,
+                                "eval_count": gen.completion_tokens,
+                                "eval_duration": int(gen.completion_tokens / max(gen.decode_tok_per_sec, 0.1) * 1e9) if gen.decode_tok_per_sec > 0 else total_ns,
+                            },
+                            ensure_ascii=False,
+                        ) + "\n"
+                    except AsmiePoolTimeoutError as exc:
+                        _record_pool_timeout(request)
+                        yield json.dumps({"error": str(exc)}, ensure_ascii=False) + "\n"
+                    finally:
+                        cancel.set()
+                        watcher.cancel()
+
+                return StreamingResponse(_ndjson_gen_schema(), media_type="application/x-ndjson")
+
             async def _ndjson() -> AsyncIterator[str]:
                 cancel = threading.Event()
                 watcher = asyncio.create_task(_watch_disconnect(request, cancel))
@@ -644,6 +809,8 @@ def build_ollama_router() -> APIRouter:
                             }
                             yield json.dumps(end, ensure_ascii=False) + "\n"
                         elif ev["type"] == "error":
+                            if ev.get("code") == "pool_timeout":
+                                _record_pool_timeout(request)
                             yield json.dumps({"error": ev["error"]}, ensure_ascii=False) + "\n"
                 finally:
                     cancel.set()
@@ -655,19 +822,45 @@ def build_ollama_router() -> APIRouter:
         watcher = asyncio.create_task(_watch_disconnect(request, cancel))
         t0 = time.perf_counter_ns()
         try:
-            gen = await llm.generate_async(
-                msgs,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                top_k=top_k,
-                repeat_penalty=repeat_penalty,
-                seed=seed,
-                json_mode=json_mode,
-                stop_sequences=stop_seqs,
-                cancel_event=cancel,
-            )
+            if json_schema is not None:
+                loop = asyncio.get_running_loop()
+                ok, errs, gen = await loop.run_in_executor(
+                    llm.executor,
+                    functools.partial(
+                        _generate_schema_validated_sync,
+                        llm,
+                        msgs,
+                        json_schema,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        top_p=top_p,
+                        top_k=top_k,
+                        repeat_penalty=repeat_penalty,
+                        seed=seed,
+                        stop_sequences=stop_seqs,
+                        cancel_event=cancel,
+                    ),
+                )
+                if not ok:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Model output failed JSON schema validation: {'; '.join(errs[:5])}",
+                    )
+            else:
+                gen = await llm.generate_async(
+                    msgs,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    repeat_penalty=repeat_penalty,
+                    seed=seed,
+                    json_mode=json_mode,
+                    stop_sequences=stop_seqs,
+                    cancel_event=cancel,
+                )
         except AsmiePoolTimeoutError as exc:
+            _record_pool_timeout(request)
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         finally:
             cancel.set()
@@ -711,11 +904,12 @@ def build_ollama_router() -> APIRouter:
         if sum(len(m["content"]) for m in msgs) > _MAX_PROMPT_CHARS:
             raise HTTPException(status_code=400, detail=f"messages exceed maximum length of {_MAX_PROMPT_CHARS} characters.")
 
-        msgs, json_mode = _apply_format_schema(msgs, body.format)
+        msgs, json_mode, json_schema = _apply_format_schema(msgs, body.format)
         max_tokens, temperature, top_p, top_k, seed, repeat_penalty, stop_seqs = _extract_options(body.options)
         was_loaded = llm.loaded
 
         if body.tools:
+            tc_stream_fn = getattr(llm, "generate_tool_call_stream", None)
             if body.stream:
                 async def _ndjson_tc() -> AsyncIterator[str]:
                     cancel = threading.Event()
@@ -723,9 +917,152 @@ def build_ollama_router() -> APIRouter:
                     t0 = time.perf_counter_ns()
                     loop = asyncio.get_running_loop()
                     try:
+                        if callable(tc_stream_fn):
+                            tool_names: Dict[int, str] = {}
+                            tool_arg_bufs: Dict[int, List[str]] = {}
+                            emitted_tool_indices: set[int] = set()
+                            emitted_text = False
+                            kw_stream: Dict[str, Any] = {
+                                "tool_choice": "auto",
+                                "max_tokens": max_tokens,
+                                "temperature": temperature,
+                                "top_p": top_p,
+                                "top_k": top_k,
+                                "repeat_penalty": repeat_penalty,
+                                "seed": seed,
+                                "cancel_event": cancel,
+                            }
+                            try:
+                                if "stop_sequences" in inspect.signature(tc_stream_fn).parameters:
+                                    kw_stream["stop_sequences"] = stop_seqs
+                            except Exception:
+                                pass
+
+                            async for ev in tc_stream_fn(msgs, body.tools or [], **kw_stream):
+                                if cancel.is_set():
+                                    return
+                                etype = ev.get("type")
+                                if etype == "tool_call_start":
+                                    idx = int(ev.get("index", len(tool_names)))
+                                    tool_names[idx] = str(ev.get("name") or "")
+                                    tool_arg_bufs.setdefault(idx, [])
+                                elif etype in ("tool_call_args_delta", "tool_call_delta", "arguments_delta"):
+                                    idx = int(ev.get("index", 0))
+                                    piece = str(ev.get("delta") or ev.get("arguments") or ev.get("partial_json") or "")
+                                    if piece:
+                                        tool_arg_bufs.setdefault(idx, []).append(piece)
+                                elif etype == "tool_call_end":
+                                    idx = int(ev.get("index", 0))
+                                    name = str(ev.get("name") or tool_names.get(idx) or "")
+                                    args_obj = ev.get("arguments")
+                                    if not isinstance(args_obj, dict):
+                                        raw_a = "".join(tool_arg_bufs.get(idx, [])).strip()
+                                        try:
+                                            parsed_a = json.loads(raw_a) if raw_a else {}
+                                            args_obj = parsed_a if isinstance(parsed_a, dict) else {}
+                                        except Exception:
+                                            args_obj = {}
+                                    if name:
+                                        emitted_tool_indices.add(idx)
+                                        yield json.dumps(
+                                            {
+                                                "model": body.model,
+                                                "created_at": _now_iso(),
+                                                "message": {
+                                                    "role": "assistant",
+                                                    "content": "",
+                                                    "tool_calls": [{"function": {"name": name, "arguments": args_obj}}],
+                                                },
+                                                "done": False,
+                                            },
+                                            ensure_ascii=False,
+                                        ) + "\n"
+                                elif etype in ("text_delta", "token"):
+                                    txt = str(ev.get("text") or "")
+                                    if txt:
+                                        emitted_text = True
+                                        yield json.dumps(
+                                            {
+                                                "model": body.model,
+                                                "created_at": _now_iso(),
+                                                "message": {"role": "assistant", "content": txt},
+                                                "done": False,
+                                            },
+                                            ensure_ascii=False,
+                                        ) + "\n"
+                                elif etype == "done":
+                                    res_obj = ev.get("result")
+                                    gen_tc: Optional[GenerationResult] = None
+                                    if isinstance(res_obj, dict) and "gen" in res_obj:
+                                        gen_tc = res_obj["gen"]
+                                        if res_obj.get("kind") == "tool_calls" and res_obj.get("tool_calls"):
+                                            remaining = [
+                                                {"function": {"name": tc["name"], "arguments": tc.get("arguments") or {}}}
+                                                for idx, tc in enumerate(res_obj["tool_calls"])
+                                                if idx not in emitted_tool_indices
+                                            ]
+                                            if remaining:
+                                                yield json.dumps(
+                                                    {
+                                                        "model": body.model,
+                                                        "created_at": _now_iso(),
+                                                        "message": {
+                                                            "role": "assistant",
+                                                            "content": "",
+                                                            "tool_calls": remaining,
+                                                        },
+                                                        "done": False,
+                                                    },
+                                                    ensure_ascii=False,
+                                                ) + "\n"
+                                        elif not emitted_text and not emitted_tool_indices:
+                                            txt = str(res_obj.get("content") or (gen_tc.text if gen_tc else "") or "")
+                                            yield json.dumps(
+                                                {
+                                                    "model": body.model,
+                                                    "created_at": _now_iso(),
+                                                    "message": {"role": "assistant", "content": txt},
+                                                    "done": False,
+                                                },
+                                                ensure_ascii=False,
+                                            ) + "\n"
+                                    elif isinstance(res_obj, GenerationResult):
+                                        gen_tc = res_obj
+
+                                    total_ns = max(1, time.perf_counter_ns() - t0)
+                                    load_ns = int(getattr(llm, "_load_time_s", 0.0) * 1e9) if not was_loaded else 0
+                                    p_toks = gen_tc.prompt_tokens if gen_tc else 0
+                                    c_toks = gen_tc.completion_tokens if gen_tc else 0
+                                    prefill_tps = gen_tc.prefill_tok_per_sec if gen_tc else 0.0
+                                    decode_tps = gen_tc.decode_tok_per_sec if gen_tc else 0.0
+                                    fr = gen_tc.finish_reason if gen_tc else "stop"
+                                    yield json.dumps(
+                                        {
+                                            "model": body.model,
+                                            "created_at": _now_iso(),
+                                            "message": {"role": "assistant", "content": ""},
+                                            "done": True,
+                                            "done_reason": _done_reason(fr),
+                                            "total_duration": total_ns,
+                                            "load_duration": load_ns,
+                                            "prompt_eval_count": p_toks,
+                                            "prompt_eval_duration": int(p_toks / max(prefill_tps, 0.1) * 1e9) if prefill_tps > 0 else 0,
+                                            "eval_count": c_toks,
+                                            "eval_duration": int(c_toks / max(decode_tps, 0.1) * 1e9) if decode_tps > 0 else total_ns,
+                                        },
+                                        ensure_ascii=False,
+                                    ) + "\n"
+                                elif etype == "error":
+                                    if ev.get("code") == "pool_timeout":
+                                        _record_pool_timeout(request)
+                                    yield json.dumps({"error": str(ev.get("error") or "Inference error")}, ensure_ascii=False) + "\n"
+                                    return
+                            return
+
                         tc_res = await loop.run_in_executor(
-                            None,
-                            lambda: llm.generate_tool_call_sync(
+                            llm.executor,
+                            functools.partial(
+                                llm.generate_tool_call_sync,
                                 msgs,
                                 body.tools or [],
                                 tool_choice="auto",
@@ -741,7 +1078,7 @@ def build_ollama_router() -> APIRouter:
                         )
                         if cancel.is_set():
                             return
-                        gen_tc: GenerationResult = tc_res["gen"]
+                        gen_tc_s: GenerationResult = tc_res["gen"]
                         total_ns = max(1, time.perf_counter_ns() - t0)
                         load_ns = int(getattr(llm, "_load_time_s", 0.0) * 1e9) if not was_loaded else 0
 
@@ -755,9 +1092,8 @@ def build_ollama_router() -> APIRouter:
                                 ],
                             }
                         else:
-                            msg_obj = {"role": "assistant", "content": tc_res.get("content") or gen_tc.text}
+                            msg_obj = {"role": "assistant", "content": tc_res.get("content") or gen_tc_s.text}
 
-                        # Spec-compliant two-frame Ollama streaming: done:False with tool_calls/content, then done:True telemetry
                         frame1 = {
                             "model": body.model,
                             "created_at": _now_iso(),
@@ -771,16 +1107,17 @@ def build_ollama_router() -> APIRouter:
                             "created_at": _now_iso(),
                             "message": {"role": "assistant", "content": ""},
                             "done": True,
-                            "done_reason": _done_reason(gen_tc.finish_reason),
+                            "done_reason": _done_reason(gen_tc_s.finish_reason),
                             "total_duration": total_ns,
                             "load_duration": load_ns,
-                            "prompt_eval_count": gen_tc.prompt_tokens,
-                            "prompt_eval_duration": int(gen_tc.prompt_tokens / max(gen_tc.prefill_tok_per_sec, 0.1) * 1e9) if gen_tc.prefill_tok_per_sec > 0 else 0,
-                            "eval_count": gen_tc.completion_tokens,
-                            "eval_duration": int(gen_tc.completion_tokens / max(gen_tc.decode_tok_per_sec, 0.1) * 1e9) if gen_tc.decode_tok_per_sec > 0 else total_ns,
+                            "prompt_eval_count": gen_tc_s.prompt_tokens,
+                            "prompt_eval_duration": int(gen_tc_s.prompt_tokens / max(gen_tc_s.prefill_tok_per_sec, 0.1) * 1e9) if gen_tc_s.prefill_tok_per_sec > 0 else 0,
+                            "eval_count": gen_tc_s.completion_tokens,
+                            "eval_duration": int(gen_tc_s.completion_tokens / max(gen_tc_s.decode_tok_per_sec, 0.1) * 1e9) if gen_tc_s.decode_tok_per_sec > 0 else total_ns,
                         }
                         yield json.dumps(frame2, ensure_ascii=False) + "\n"
                     except AsmiePoolTimeoutError as exc:
+                        _record_pool_timeout(request)
                         yield json.dumps({"error": str(exc)}, ensure_ascii=False) + "\n"
                     finally:
                         cancel.set()
@@ -794,8 +1131,9 @@ def build_ollama_router() -> APIRouter:
             loop = asyncio.get_running_loop()
             try:
                 tc_res = await loop.run_in_executor(
-                    None,
-                    lambda: llm.generate_tool_call_sync(
+                    llm.executor,
+                    functools.partial(
+                        llm.generate_tool_call_sync,
                         msgs,
                         body.tools or [],
                         tool_choice="auto",
@@ -810,6 +1148,7 @@ def build_ollama_router() -> APIRouter:
                     ),
                 )
             except AsmiePoolTimeoutError as exc:
+                _record_pool_timeout(request)
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
             finally:
                 cancel.set()
@@ -847,6 +1186,74 @@ def build_ollama_router() -> APIRouter:
             )
 
         if body.stream:
+            if json_schema is not None:
+                async def _ndjson_chat_schema() -> AsyncIterator[str]:
+                    cancel = threading.Event()
+                    watcher = asyncio.create_task(_watch_disconnect(request, cancel))
+                    t0 = time.perf_counter_ns()
+                    loop = asyncio.get_running_loop()
+                    try:
+                        ok, errs, gen = await loop.run_in_executor(
+                            llm.executor,
+                            functools.partial(
+                                _generate_schema_validated_sync,
+                                llm,
+                                msgs,
+                                json_schema,
+                                max_tokens=max_tokens,
+                                temperature=temperature,
+                                top_p=top_p,
+                                top_k=top_k,
+                                repeat_penalty=repeat_penalty,
+                                seed=seed,
+                                stop_sequences=stop_seqs,
+                                cancel_event=cancel,
+                            ),
+                        )
+                        if cancel.is_set():
+                            return
+                        if not ok:
+                            yield json.dumps(
+                                {"error": f"Model output failed JSON schema validation: {'; '.join(errs[:5])}"},
+                                ensure_ascii=False,
+                            ) + "\n"
+                            return
+                        yield json.dumps(
+                            {
+                                "model": body.model,
+                                "created_at": _now_iso(),
+                                "message": {"role": "assistant", "content": gen.text},
+                                "done": False,
+                            },
+                            ensure_ascii=False,
+                        ) + "\n"
+                        total_ns = max(1, time.perf_counter_ns() - t0)
+                        load_ns = int(getattr(llm, "_load_time_s", 0.0) * 1e9) if not was_loaded else 0
+                        yield json.dumps(
+                            {
+                                "model": body.model,
+                                "created_at": _now_iso(),
+                                "message": {"role": "assistant", "content": ""},
+                                "done": True,
+                                "done_reason": _done_reason(gen.finish_reason),
+                                "total_duration": total_ns,
+                                "load_duration": load_ns,
+                                "prompt_eval_count": gen.prompt_tokens,
+                                "prompt_eval_duration": int(gen.prompt_tokens / max(gen.prefill_tok_per_sec, 0.1) * 1e9) if gen.prefill_tok_per_sec > 0 else 0,
+                                "eval_count": gen.completion_tokens,
+                                "eval_duration": int(gen.completion_tokens / max(gen.decode_tok_per_sec, 0.1) * 1e9) if gen.decode_tok_per_sec > 0 else total_ns,
+                            },
+                            ensure_ascii=False,
+                        ) + "\n"
+                    except AsmiePoolTimeoutError as exc:
+                        _record_pool_timeout(request)
+                        yield json.dumps({"error": str(exc)}, ensure_ascii=False) + "\n"
+                    finally:
+                        cancel.set()
+                        watcher.cancel()
+
+                return StreamingResponse(_ndjson_chat_schema(), media_type="application/x-ndjson")
+
             async def _ndjson() -> AsyncIterator[str]:
                 cancel = threading.Event()
                 watcher = asyncio.create_task(_watch_disconnect(request, cancel))
@@ -893,6 +1300,8 @@ def build_ollama_router() -> APIRouter:
                             }
                             yield json.dumps(end, ensure_ascii=False) + "\n"
                         elif ev["type"] == "error":
+                            if ev.get("code") == "pool_timeout":
+                                _record_pool_timeout(request)
                             yield json.dumps({"error": ev["error"]}, ensure_ascii=False) + "\n"
                 finally:
                     cancel.set()
@@ -904,19 +1313,45 @@ def build_ollama_router() -> APIRouter:
         watcher = asyncio.create_task(_watch_disconnect(request, cancel))
         t0 = time.perf_counter_ns()
         try:
-            gen = await llm.generate_async(
-                msgs,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                top_k=top_k,
-                repeat_penalty=repeat_penalty,
-                seed=seed,
-                json_mode=json_mode,
-                stop_sequences=stop_seqs,
-                cancel_event=cancel,
-            )
+            if json_schema is not None:
+                loop = asyncio.get_running_loop()
+                ok, errs, gen = await loop.run_in_executor(
+                    llm.executor,
+                    functools.partial(
+                        _generate_schema_validated_sync,
+                        llm,
+                        msgs,
+                        json_schema,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        top_p=top_p,
+                        top_k=top_k,
+                        repeat_penalty=repeat_penalty,
+                        seed=seed,
+                        stop_sequences=stop_seqs,
+                        cancel_event=cancel,
+                    ),
+                )
+                if not ok:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Model output failed JSON schema validation: {'; '.join(errs[:5])}",
+                    )
+            else:
+                gen = await llm.generate_async(
+                    msgs,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    repeat_penalty=repeat_penalty,
+                    seed=seed,
+                    json_mode=json_mode,
+                    stop_sequences=stop_seqs,
+                    cancel_event=cancel,
+                )
         except AsmiePoolTimeoutError as exc:
+            _record_pool_timeout(request)
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         finally:
             cancel.set()

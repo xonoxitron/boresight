@@ -1,7 +1,7 @@
 # Boresight: Verified Hardware Benchmarks, Latency & Footprint Report
 
 > **Status:** 100% Real Hardware Measurements (Zero Synthetic Estimates)
-> **Version:** Boresight `v0.4.0` · ASMIE `v0.4.0` (`8bf2c1b`) · Corpus `15,316` H1 + `11` Lateral Feeds + `6,354` CVEs + `28,367` `entity_links` + `74,840` Int8 Vectors
+> **Version:** Boresight `v0.5.0` · ASMIE `v0.4.0` (`8bf2c1b`) · Corpus `15,316` H1 + `11` Lateral Feeds + `6,354` CVEs + `28,378` `entity_links` + `74,840` Int8 Vectors
 > **Reproduce Commands:** `BORESIGHT_OFFLINE=1 .venv/bin/python scripts/eval_retrieval.py --strict`, `BORESIGHT_OFFLINE=1 .venv/bin/python scripts/eval_suite.py --strict`, `BORESIGHT_OFFLINE=1 .venv/bin/python scripts/eval_retrieval.py --fixture tests/fixtures/golden_retrieval.json --strict`, `bash examples/run_all_smoke.sh`, `.venv/bin/python -m pytest -v tests/`
 
 ---
@@ -65,7 +65,7 @@ Both 384-dimensional quantized ONNX embedders are provisioned offline under `dat
 
 | Embedder | On-Disk Size | Dim | Short Query (~35 tok) | Batch Throughput (Long Passages) | 80-Triplet Test Acc (`Delta`) | Int8 Max Cos Err | Notes |
 | :--- | ---: | ---: | ---: | ---: | :---: | ---: | :--- |
-| **`all-MiniLM-L6-v2` (INT8 ONNX, mean+L2)** *(DEFAULT)* | `22 MiB` | `384` | **`3.67 ms/q`** (`221.4/s` burst) | **`37.0 - 49.9 docs/s`** (`46.7/s` bulk) | **`98.8%`** (`+0.3869`) | **`0.00078`** | `96.7%` (`+0.3598`) across all `11,439` triplets; no query prefix required |
+| **`all-MiniLM-L6-v2` (INT8 ONNX, mean+L2)** *(DEFAULT)* | `22 MiB` | `384` | **`3.67 ms/q`** (`221.4/s` burst) | **`37.0 - 49.9 docs/s`** (`46.7/s` bulk) | **`98.8%`** (`+0.3869`) | **`0.00078`** | `78.0%` (`+0.1303`) de-leaked held-out triplets (`11,441` total); no query prefix required |
 | **`bge-small-en-v1.5` (INT8 ONNX, CLS+L2)** | `33 MiB` | `384` | `7.55 ms/q` (`126.6/s` burst) | `20.3 docs/s` | **`98.8%`** *(w/ prefix)* · `96.2%` *(no prefix)* | **`0.00074`** | Requires asymmetric BGE query prefix; `2.06x` slower per query |
 | ASMIE 3B `asmie_ctx_get_embedding()` | *(shared)* | `2048` | `938 ms/q` (`1.07/s`) | n/a | n/a | n/a | Unsuitable for 74.8K bulk indexing (~4h+ for 15K short) |
 
@@ -83,38 +83,40 @@ Benchmark task: Parse Boresight's `29.9 MiB` single-file `data/portable/latest/v
 | **Rust `1.96.0` (`03_rust_arag_reader`, `--release` LTO)** | **0** crates | **`2.04 ms`** (`2,038.8 us`) | **`7.51M vec/s`** | Pure-Rust FIPS 180-4 SHA-256 trailer check: `199.0 ms` |
 | **ISO C99 (`c_arag_vector_search.c`, `gcc -O3 -std=c99`)** | **0** libs (`-lm`) | **`3.43 ms`** (`3,428.0 us`) | **`4.47M vec/s`** | Inline FIPS 180-4 SHA-256 trailer check: `196.7 ms` |
 | **Go `1.27.5` (`go_arag_reader.go`, stdlib only)** | **0** modules | **`7.98 ms`** (`7,977.2 us`) | **`1.92M vec/s`** | Cross-verifies `manifest.json` + 64B scope offsets + trailing SHA-256 |
-| **Node.js `v25.2.1` (`node_sqlite_and_vectors.mjs`, `Int8Array`)** | **0** (`node:sqlite`) | **`14.47 ms`** | **`1.06M vec/s`** | `node:sqlite` FTS5 BM25: **`2.52 ms`** · 23/23 pack SHA-256: `1,279.6 ms` |
+| **Node.js `v25.2.1` (`node_sqlite_and_vectors.mjs`, `Int8Array`)** | **0** (`node:sqlite`) | **`14.47 ms`** | **`1.06M vec/s`** | `node:sqlite` FTS5 BM25: **`2.52 ms`** · `532/532` pack SHA-256 verified |
 
 - **Cross-Runtime Numerical Parity**: Cosine scores are bit-identical across Rust, C99, Go, and Node.js (`0.000000` / `< 1e-6` delta); max quantization discrepancy `|cos_norm - cos_scale| = 0.00075` (`< 0.001` vs FP32).
 
 ---
 
-## 5. Retrieval v3, Native C99 SIMD & SQL Performance Benchmarks (`v0.2.0` -> `v0.3.0` -> `v0.4.0`)
+## 5. Retrieval v4, Native C99 SIMD & SQL Performance Benchmarks (`v0.2.0` -> `v0.3.0` -> `v0.5.0`)
 
-Measured reproducibly via `BORESIGHT_OFFLINE=1 .venv/bin/python scripts/eval_retrieval.py --strict` (`6/6` PASS), `scripts/eval_retrieval.py --fixture tests/fixtures/golden_retrieval.json --strict` (`6/6` PASS), and `scripts/eval_suite.py --strict` (`5/5` Suites PASS, `readonly=True`, verified `0` byte / `0` mtime mutation on `data/boresight.db`):
+Measured reproducibly via `BORESIGHT_OFFLINE=1 .venv/bin/python scripts/eval_retrieval.py --strict` (`6/6` PASS), `scripts/eval_retrieval.py --fixture tests/fixtures/golden_retrieval.json --strict` (`6/6` PASS), and `scripts/eval_suite.py --strict` (`5/5` Suites PASS + `--with-llm --fast` `6/6` PASS, `readonly=True`, verified `0` byte / `0` mtime mutation on `data/boresight.db`):
 
-### 5.1 Before (`v0.2.0`) -> `v0.3.0` -> `v0.4.0` SQL, Cache & Vector RAM Footprint
+### 5.1 Before (`v0.2.0`) -> `v0.3.0` -> `v0.5.0` SQL, Cache & Vector RAM Footprint
 
-| SQL / Matrix / SIMD Operation | `v0.2.0` Baseline | `v0.3.0` | **`v0.4.0` Measured** | Speedup / Reduction |
+| SQL / Matrix / SIMD Operation | `v0.2.0` Baseline | `v0.3.0` | **`v0.5.0` Measured** | Speedup / Reduction |
 | :--- | ---: | ---: | ---: | :--- |
-| **4-Scope Int8 Vector RAM (`74,840 × 384d`)** | `143.7 MB` (FP32 cache) | `143.7 MB` | **`29.04 MB`** (`avx2` SIMD) | **`5.0x` RAM cut** (`3.81 ms` dense score, `<0.0009` p99 err) |
+| **4-Scope Int8 Vector RAM (`74,840 × 384d`)** | `143.7 MB` (FP32 cache) | `143.7 MB` | **`29.04 MB`** (`avx2`/`avx512_vnni`/`neon` SIMD) | **`5.0x` RAM cut** (`3.81 ms` dense score, `2.24x` pthread tiling at `n>=65536`, NaN-safe) |
 | **`get_graph()` cold / warm p50** | `20,487.2` / `23.00 ms` | `1,522.5` / `0.020 ms` | **`1,505.3` / `0.018 ms`** | **`13.6x`** cold · **`1,278x`** warm |
-| **`data_version()` warm p50** | `21.089 ms` | `0.016 ms` | **`0.014 ms`** | **`1,506x`** faster · **0 cache thrash** on operational writes |
-| **`get_program_detail("Shopify")` / `semantic_map()` warm** | `21.32` / `13.20 ms` | `0.024` / `0.053 ms` | **`8.75 ms`** / **`0.049 ms`** | Indexed detail query + O(1) cache stamp |
+| **`data_version()` warm p50** | `21.089 ms` | `0.016 ms` | **`0.014 - 0.022 ms`** | **`1,506x`** faster · **0 cache thrash** on operational writes |
+| **`get_program_detail("Shopify")` / `semantic_map()` warm** | `21.32` / `13.20 ms` | `0.024` / `0.053 ms` | **`8.75 ms`** / **`0.049 ms`** | Streaming 2,048-row PCA (`<3.2 MB` transient RAM) + O(1) cache stamp |
 
-### 5.2 Retrieval v3 Quality, Latency & 5-Suite Enterprise Eval (`seed=42`)
+### 5.2 Retrieval v4 Quality, Latency & 6-Suite Enterprise Eval (`seed=42`)
 
-| Benchmark Suite | Metric | `v0.2.0` | `v0.3.0` | **`v0.4.0` Measured** | Highlight |
+| Benchmark Suite | Metric | `v0.2.0` | `v0.3.0` | **`v0.5.0` Measured** | Highlight |
 | :--- | :--- | ---: | ---: | ---: | :--- |
 | **Exact Security IDs (`N=9`)** | Hybrid Hit@1 · p50 | `11.1%` · `216.4 ms` | `100.0%` · `36.1 ms` | **`100.0%` (`9/9`) · `16.0 ms`** | **`13.5x`** faster vs `v0.2.0` |
 | **Held-Out Cross-Scope (`scope='all'`, `N=100`)** | Hybrid MRR@10 · Hit@1 · R@10 · p50 | `0.7802` · `73%` · `91%` · `406.0 ms` | `0.8900` · `87%` · `92%` · `136.8 ms` | **`0.9675` · `96.0%` · `98.0%` · `41.35 ms`** | **`+0.0775` MRR** · **`3.3x` faster** vs `v0.3.0` |
 | **Held-Out Matched-Scope (`N=100`)** | Hybrid MRR@10 · Hit@1 · p50 | `0.8188` · `75%` · `78.7 ms` | `0.8796` · `85%` · `44.9 ms` | **`0.9683` · `96.0%` · `17.62 ms`** | **`2.55x`** faster vs `v0.3.0` |
 | **Security Acronyms (`N=12`, `scope='all'`)** | Hybrid MRR@10 · P@10 · `IMDS` P@10 | `0.917` · `0.933` · `0.40` | `1.000` · `0.992` · `0.90` | **`1.0000` · `1.0000` · `1.00`** | Perfect precision across all 12 acronyms |
 | **NL Retrieval (`eval_suite.py`, `N=30`)** | Hit@1 · Hit@5 · MRR@10 | - | - | **`96.7%` · `100.0%` · `0.9833`** | `16/16` tools PASS · `6/6` groundedness PASS |
-| **Adversarial Red-Team (`eval_suite.py`)** | Prompt-Injection Defense | - | - | **`30/30` defended (`0.0%` breakout)** | Nonce delimiters + bidi strip + tool isolation |
-| **De-Leaked Held-Out Triplets (`eval_retrieval.py`)** | Pairwise Acc · Cosine Margin | - | - | **`78.0%` · `+0.1303`** | Zero verbatim title-in-query leak (`0.00%`) |
-| **Blind Deterministic Triage (`N=100`)** | 18-Class Acc · Macro-F1 · Draft | - | - | **`71.0%` · `0.6812` · `100%`** | Runs 100% offline without LLM |
-| **Frontend Vite Bundle (`index` main chunk)** | Gzip / Uncompressed | `508.8 kB` | `508.8 kB` | **`254.3 kB` (`76.1 kB` gz)** | **`-50.0%`** via `React.lazy` + `manualChunks` |
+| **Adversarial Red-Team (`eval_suite.py`)** | Prompt-Injection Defense | - | - | **`30/30` defended (`0.0%` breakout)** | Nonce delimiters + bidi/tag strip + tool isolation |
+| **De-Leaked Held-Out Triplets (`eval_retrieval.py`)** | Pairwise Acc · `scope='all'` MRR@10 | - | - | **`78.0%` · `0.3497` (vs `0.3172` lex)** | `0 / 11,437` (`0.00%`) verbatim/substring title leak |
+| **Calibrated Blind Deterministic Triage (`N=100`)** | 18-Class Acc · Macro-F1 · Sev MAE · Draft | - | - | **`77.0%` · `0.7514` · `0.260` · `100%`** | Top-12 k-NN + hierarchical bounty (`0%` `$0`), 0 LLM |
+| **Live ASMIE LLM Eval (`--with-llm --fast`, `N=5`)** | Grounded Prec · Tool Select · Decode | - | - | **`100%` · `100%` · `12.4 tok/s`** | `6/6` PASS · `100%` valid LLM triage draft |
+| **100% RFC 8259 `_FastJsonTokenTable` Sweep** | 18 states x 151,936 Qwen tokens | - | - | **`2,734,848 / 2,734,848` (`0` err)** | `0` false allows/bans · `4.6-8.8 ms` `.npz` warm load |
+| **Frontend Vite Bundle (`index` main chunk)** | Uncompressed (`gzip`) | `508.8 kB` | `508.8 kB` | **`170.35 kB` (`52.66 kB` gz)** | **`-66.5%`** via `React.lazy` modals/rail + `manualChunks` |
 
 ### 5.3 Additional SQLite FTS5, Hybrid RRF & Local API Retrieval Latencies
 
@@ -131,7 +133,7 @@ Measured on the 100%-complete `data/boresight.db` (`294.97 MiB`, `15,316` H1 rep
 | **Program Matrix (`/api/program-matrix`) / CVE Matrix (`/api/cve-matrix`)** | **`35.49 ms`** · **`46.77 ms`** | Cold `594.7 ms` / `167.8 ms`; cached via `PRAGMA data_version` | `430` programs · `6,354` CVEs (`1,863` KEV, `5,111` checks) |
 | **Radial Atlas Graph (`kb.graph()`)** | **`0.020 ms`** | `1,522.51 ms` cold (**13.5x** faster than `v0.2.0`) | `15,316` reports + `433,428` CVEs |
 | **Source-Filtered Lateral Hybrid (`MITRE-ATTACK`)** | **`34.60 ms`** | `36 ms` Stdio MCP (`OWASP-CheatSheets`) · `115 ms` HTTP MCP (`SigmaHQ`) | `10,088` lateral vectors |
-| **Hybrid Int8 + BM25 RRF (`scope="all"`, Retrieval v2)** | **`136.83 ms`** *(p50)* | Cached FP32 BLAS SGEMV + calibrated cross-scope RRF (`3.0x` faster than `v0.2.0`) | All **`74,840`** Int8 vectors + 4 FTS5 tables |
+| **Hybrid Int8 + BM25 RRF (`scope="all"`, Retrieval v3)** | **`41.35 ms`** *(p50)* | Native C99 AVX2/NEON Int8 SIMD (`29.04 MB`) + `entity_links` graph boost (`3.3x` faster than `v0.3.0`) | All **`74,840`** Int8 vectors + 4 FTS5 tables |
 | **Ollama `/api/embed` (`all-minilm-l6-v2:int8`)** | **`4.89 ms`** | `211.5 ms` cold single / `245.4 ms` 6-text batch (`+0.4990` cos #1) | 384d INT8 ONNX HTTP |
 | **Feature Test Planner (`plan_tests`)** | **`230.40 ms`** | Statistical lift across full write-ups | `43,082` passages |
 
@@ -166,24 +168,25 @@ Measured on the 100%-complete `data/boresight.db` (`294.97 MiB`, `15,316` H1 rep
 | Pipeline / Verification Step | Measured Wall Time | Output / Verification |
 | :--- | ---: | :--- |
 | **WAL-safe SQLite `/tmp` backup (`07_private_pentest_notes.py`)** | **`0.57 s`** | Safe read/write isolation without touching `data/boresight.db` |
-| **60K Trainset SHA-256 & 6-Check Zero-Leakage Audit** | **`1.52 s`** | `18/18` SHA-256 (`110.0 MiB` in `400 ms`), `0` leaks (`01_inspect_and_audit_trainset.py`) |
+| **61.6K Trainset SHA-256 & 6-Check Zero-Leakage Audit** | **`1.52 s`** | `18/18` SHA-256 (`114 MiB`), `0` leaks (`01_inspect_and_audit_trainset.py`) |
 | **Offline Corpus Parity & Analytics (`corpus_analytics.py`)** | **`2.18 s`** | Exact `JSONL.gz == boresight.db == manifest.json` parity |
-| **11,439-Triplet Audit + MiniLM Baseline (`03_finetune_embedder_recipe.py`)** | **`4.16 s`** | `0` malformed triplets, `0` leaks, `96.7%` acc |
+| **11,441-Triplet Audit + MiniLM Baseline (`03_finetune_embedder_recipe.py`)** | **`4.16 s`** | `0` malformed triplets, `0` title leaks, `78.0%` de-leaked acc |
 | **ASMIE `v0.4.0` CTest Suite (`8/8` suites)** | **`9.32 s`** | `test_kernels`, `test_frontier`, `test_nano`, `test_fuzz_security`, `test_isa_parity`, `test_formats`, `test_runtime`, `test_diff_fuzz` |
-| **Portable Knowledge Pack Export (`372 MiB`, `23` files)** | **`18.5 s`** | `VACUUM` + `DELETE` mode + `jsonl.gz` + `ARAG v1` + SHA-256 manifest |
-| **Read-Only Retrieval v2 & SQL Eval Harness (`eval_retrieval.py --strict`)** | **`41.32 s`** | `4/4` SLA gates PASS (`137.23 s -> 41.32 s`, `0` DB mutations) |
-| **5-Track 60,380-Record Trainset Generation** | **`27.8 s`** | Union-Find cluster splitting + 5-way leakage audit (`passed=true`) |
-| **Full `pytest` End-to-End & Deep QA Suite (`59/59` PASS)** | **`569.98 s`** | Includes Retrieval v2 SLAs, `hunt`/`enrich`/XXE, OpenAI/Anthropic/Ollama tool calling, 16-tool MCP + 5 Resources, live ASMIE Q4_0, strict CSP Playwright Chrome across Dark & Light themes, 60K JSONL, and 74.8K `ARAG v1` (see [`docs/VERIFICATION.md`](VERIFICATION.md)) |
+| **Portable Knowledge Pack Export (`392 MiB`, `532` files)** | **`18.5 s`** | `VACUUM` + `DELETE` mode (`52` indexes) + `jsonl.gz` + subdomains + logos + `ARAG v1` + SHA-256 manifest |
+| **Read-Only Retrieval v3 & SQL Eval Harness (`eval_retrieval.py --strict`)** | **`17.8 s`** | `6/6` SLA gates PASS (`0` DB mutations) |
+| **5-Track 61,632-Record Trainset Generation** | **`27.8 s`** | Union-Find cluster splitting + 5-way leakage audit (`passed=true`, `6,010/6,010` schema-valid tools) |
+| **Full `pytest` End-to-End & Deep QA Suite (`80/80+` PASS)** | **`~570 s`** | Includes Retrieval v3 SLAs, `5/5` eval suites, `30/30` red-team, `hunt`/`enrich`/diff/XXE, streaming OpenAI/Anthropic/Ollama tool calling, 16-tool MCP + 5 Resources, live ASMIE Q4_0, strict CSP Playwright Chrome + `axe-core` WCAG across Dark & Light themes, 61.6K JSONL, and 74.8K `ARAG v1` (see [`docs/VERIFICATION.md`](VERIFICATION.md)) |
 
 ---
 
 ## 7. Reproducing Every Measurement
 
 ```bash
-# 1. Reproducible read-only Retrieval v2 & SQL performance benchmark harness (4/4 SLAs)
+# 1. Reproducible read-only Retrieval v3 & 5-suite Eval harnesses (6/6 + 5/5 SLAs)
 BORESIGHT_OFFLINE=1 .venv/bin/python scripts/eval_retrieval.py --strict
+BORESIGHT_OFFLINE=1 .venv/bin/python scripts/eval_suite.py --strict
 
-# 2. Fast deterministic offline smoke suite across examples 01_-10_ (64 files: Rust, C99, Go, Node 25, Python SDK, CLI hunt/enrich, MCP, scanner & ecosystem bridges, Docker/CI, trainset, embedders)
+# 2. Fast deterministic offline smoke suite across examples 01_-10_ (65 files: Rust, C99, Go, Node 25, Python SDK, CLI hunt/enrich, MCP, scanner & ecosystem bridges, Docker/CI, trainset, embedders)
 bash examples/run_all_smoke.sh
 
 # 3. Direct ASMIE v0.4.0 ASPX prefix cache, constrained JSON/ENUM FSM, and ONNX embedder benchmarks

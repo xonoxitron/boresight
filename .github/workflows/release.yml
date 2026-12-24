@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.4.0) for dry-run verification"
+        description: "Release tag (e.g. v0.5.0) for dry-run verification"
         required: false
         default: ""
 
@@ -30,22 +30,24 @@ jobs:
       version: ${{ steps.ver.outputs.version }}
       tag: ${{ steps.ver.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
-      - name: Run strict repo hygiene & version parity gate
+      - name: Run strict repo hygiene & 24-point version parity gate
         run: python3 scripts/check_repo.py --strict-security
 
       - name: Verify release tag matches pyproject.toml version
         id: ver
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
           PY_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
           TAG="${GITHUB_REF_NAME}"
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
+            TAG="${INPUT_TAG}"
             [ -n "$TAG" ] || TAG="v${PY_VER}"
           fi
           if [ "$TAG" != "v${PY_VER}" ]; then
@@ -64,15 +66,17 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: "npm"
           cache-dependency-path: frontend/package-lock.json
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -92,26 +96,78 @@ jobs:
           python -m build
           twine check dist/*
 
+      - name: Post-build clean-venv & --target out-of-tree wheel smoke test from /tmp
+        env:
+          BORESIGHT_OFFLINE: "1"
+        run: |
+          python - << 'EOF'
+          import subprocess, sys, tempfile, venv
+          from pathlib import Path
+
+          whl = next(Path("dist").glob("*.whl")).resolve()
+          with tempfile.TemporaryDirectory(prefix="bs-rel-smoke-") as td:
+              tmp = Path(td)
+
+              # Clean venv install from /tmp
+              vdir = tmp / "venv"
+              venv.create(vdir, with_pip=True)
+              vpy = vdir / "bin" / "python"
+              vcli = vdir / "bin" / "boresight"
+              subprocess.run([str(vpy), "-m", "pip", "install", "--no-cache-dir", str(whl)], check=True)
+              ver = subprocess.check_output([str(vcli), "--version"], cwd="/tmp", text=True).strip()
+              print("Clean venv CLI version:", ver)
+              assert "0.5.0" in ver
+              subprocess.run(
+                  [
+                      str(vpy), "-c",
+                      "import importlib.resources as ir; "
+                      "root = ir.files('boresight'); "
+                      "assert (root / 'py.typed').is_file(); "
+                      "assert (root / '_data' / 'db' / 'schema.sql').is_file(); "
+                      "assert (root / '_data' / 'asmie' / 'bindings' / 'python' / 'asmie.py').is_file(); "
+                      "assert (root / '_data' / 'frontend' / 'dist' / 'index.html').is_file(); "
+                      "from boresight.config import BoresightSettings; "
+                      "cfg = BoresightSettings.from_env(); "
+                      "assert cfg.schema_path.is_file(); "
+                      "assert (cfg.frontend_dist_dir / 'index.html').is_file(); "
+                      "assert (cfg.asmie_py_dir / 'asmie.py').is_file(); "
+                      "print('RELEASE WHEEL SMOKE OK:', cfg.schema_path, cfg.frontend_dist_dir)",
+                  ],
+                  cwd="/tmp",
+                  check=True,
+              )
+
+              # --target install smoke from /tmp
+              tdir = tmp / "target"
+              subprocess.run([sys.executable, "-m", "pip", "install", "--no-deps", "--target", str(tdir), str(whl)], check=True)
+              assert (tdir / "boresight" / "py.typed").is_file()
+              assert (tdir / "boresight" / "_data" / "db" / "schema.sql").is_file()
+              assert (tdir / "boresight" / "_data" / "asmie" / "bindings" / "python" / "asmie.py").is_file()
+              assert (tdir / "boresight" / "_data" / "frontend" / "dist" / "index.html").is_file()
+              print("RELEASE --target SMOKE OK")
+          EOF
+
       - name: Attest Python distribution build provenance (SLSA)
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: "dist/*"
 
       - name: Upload Python dist artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: python-dist
           path: dist/*
 
       - name: Publish to PyPI via OIDC Trusted Publishing
         if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true'
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
 
   build-native-tarballs:
-    name: Build Pre-Built libasmie + boresight_simd (${{ matrix.target }})
+    name: Build Pre-Built libasmie + boresight_simd + asmie.py (${{ matrix.target }})
     needs: verify-release-gate
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -129,11 +185,11 @@ jobs:
             os: windows-latest
             ext: zip
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -145,6 +201,9 @@ jobs:
 
       - name: Build ASMIE v0.4.0 & boresight_simd (Unix)
         if: runner.os != 'Windows'
+        env:
+          RELEASE_TAG: ${{ needs.verify-release-gate.outputs.tag }}
+          TARGET_NAME: ${{ matrix.target }}
         run: |
           CMAKE_GEN=""
           if command -v ninja >/dev/null 2>&1; then CMAKE_GEN="-G Ninja"; fi
@@ -156,17 +215,21 @@ jobs:
           ctest --test-dir asmie/build -C Release --output-on-failure
           python backend/boresight/native/build_native.py
 
-          STAGE="release-native/boresight-native-${{ needs.verify-release-gate.outputs.tag }}-${{ matrix.target }}"
-          mkdir -p "$STAGE/lib" "$STAGE/bin"
+          STAGE="release-native/boresight-native-${RELEASE_TAG}-${TARGET_NAME}"
+          mkdir -p "$STAGE/lib" "$STAGE/bin" "$STAGE/python"
           cp -P asmie/build/libasmie.* "$STAGE/lib/"
           cp backend/boresight/native/libboresight_simd.* "$STAGE/lib/"
+          cp asmie/bindings/python/asmie.py "$STAGE/python/asmie.py"
           if [ -f asmie/build/asmie-cli ]; then cp asmie/build/asmie-cli "$STAGE/bin/"; fi
           cp LICENSE "$STAGE/"
-          tar -C release-native -czf "boresight-native-${{ needs.verify-release-gate.outputs.tag }}-${{ matrix.target }}.tar.gz" "$(basename "$STAGE")"
+          tar -C release-native -czf "boresight-native-${RELEASE_TAG}-${TARGET_NAME}.tar.gz" "$(basename "$STAGE")"
 
-      - name: Build ASMIE v0.4.0 (Windows MSVC)
+      - name: Build ASMIE v0.4.0 & boresight_simd.dll (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.verify-release-gate.outputs.tag }}
+          TARGET_NAME: ${{ matrix.target }}
         run: |
           $ErrorActionPreference = "Stop"
           cmake -S asmie -B asmie/build -DASMIE_USE_ASM=OFF -DASMIE_BUILD_SHARED=ON -DASMIE_BUILD_EXAMPLES=OFF
@@ -176,17 +239,24 @@ jobs:
           ctest --test-dir asmie/build -C Release --output-on-failure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $stage = "release-native/boresight-native-${{ needs.verify-release-gate.outputs.tag }}-${{ matrix.target }}"
-          New-Item -ItemType Directory -Force -Path "$stage/lib", "$stage/bin" | Out-Null
+          python backend/boresight/native/build_native.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $stage = "release-native/boresight-native-$env:RELEASE_TAG-$env:TARGET_NAME"
+          New-Item -ItemType Directory -Force -Path "$stage/lib", "$stage/bin", "$stage/python" | Out-Null
           $dlls = Get-ChildItem -Path asmie/build -Recurse -Filter "*asmie*.dll" | Select-Object -ExpandProperty FullName -Unique
           if (-not $dlls) { throw "No *asmie*.dll found under asmie/build" }
           foreach ($d in $dlls) { Copy-Item -Path $d -Destination "$stage/lib/" -Force }
+          $simdDll = "backend/boresight/native/boresight_simd.dll"
+          if (-not (Test-Path $simdDll)) { throw "boresight_simd.dll not built at $simdDll" }
+          Copy-Item -Path $simdDll -Destination "$stage/lib/" -Force
+          Copy-Item -Path "asmie/bindings/python/asmie.py" -Destination "$stage/python/asmie.py" -Force
           Get-ChildItem -Path asmie/build -Recurse -Filter "asmie-cli.exe" -ErrorAction SilentlyContinue | Select-Object -First 1 | Copy-Item -Destination "$stage/bin/" -Force
           Copy-Item LICENSE "$stage/"
-          Compress-Archive -Path $stage -DestinationPath "boresight-native-${{ needs.verify-release-gate.outputs.tag }}-${{ matrix.target }}.zip"
+          Compress-Archive -Path $stage -DestinationPath "boresight-native-$env:RELEASE_TAG-$env:TARGET_NAME.zip"
 
       - name: Upload native tarball/zip
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: native-${{ matrix.target }}
           path: boresight-native-*
@@ -201,19 +271,19 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Log in to GitHub Container Registry
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -221,7 +291,7 @@ jobs:
 
       - name: Build and push multi-arch OCI image with embedded SBOM & provenance
         id: push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: deploy/Dockerfile
@@ -236,7 +306,7 @@ jobs:
 
       - name: Attest OCI image build provenance (SLSA)
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           subject-digest: ${{ steps.push.outputs.digest }}
@@ -251,23 +321,23 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Download release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-bundle
           merge-multiple: true
 
       - name: Generate CycloneDX SBOM
-        uses: anchore/sbom-action@v0
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
         with:
           path: .
           format: cyclonedx-json
           output-file: release-bundle/boresight-${{ needs.verify-release-gate.outputs.tag }}.cdx.json
 
       - name: Generate SPDX SBOM
-        uses: anchore/sbom-action@v0
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
         with:
           path: .
           format: spdx-json
@@ -281,13 +351,13 @@ jobs:
 
       - name: Attest release archive & SBOM provenance (SLSA)
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: "release-bundle/*"
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
           files: release-bundle/*

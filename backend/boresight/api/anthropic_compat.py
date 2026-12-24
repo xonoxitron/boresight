@@ -88,6 +88,13 @@ def _chunk_str(text: str, step: int = 24) -> List[str]:
     return [text[i : i + step] for i in range(0, len(text), step)]
 
 
+def _record_pool_timeout(request: Request) -> None:
+    metrics = getattr(request.app.state, "metrics", None)
+    inc_fn = getattr(metrics, "inc_asmie_pool_timeout", None)
+    if callable(inc_fn):
+        inc_fn()
+
+
 async def _watch_disconnect(request: Request, cancel: threading.Event) -> None:
     try:
         while not cancel.is_set():
@@ -125,6 +132,7 @@ def _build_anthropic_prompt(
     system: Optional[Union[str, List[Dict[str, Any]]]],
     tools: Optional[Sequence[Dict[str, Any]]] = None,
     tool_choice: Optional[Dict[str, Any]] = None,
+    parallel_tool_calls: Optional[bool] = None,
     collect_evidence: bool = False,
 ) -> Tuple[List[Dict[str, str]], List[Dict[str, Any]], List[Dict[str, str]], bool]:
     """Shared prompt builder used by both `/v1/messages` and `/v1/messages/count_tokens`.
@@ -155,7 +163,10 @@ def _build_anthropic_prompt(
         builder_fn = getattr(llm, "build_tool_call_messages", None)
         if callable(builder_fn):
             try:
-                built = builder_fn(msgs, tools, tool_choice=tool_choice if tool_choice is not None else "auto")
+                bkw: Dict[str, Any] = {"tool_choice": tool_choice if tool_choice is not None else "auto"}
+                if parallel_tool_calls is not None and "parallel_tool_calls" in inspect.signature(builder_fn).parameters:
+                    bkw["parallel_tool_calls"] = bool(parallel_tool_calls)
+                built = builder_fn(msgs, tools, **bkw)
                 if isinstance(built, tuple) and built and isinstance(built[0], list):
                     count_msgs = built[0]
                 elif isinstance(built, list) and built:
@@ -223,23 +234,30 @@ def _usage_with_aspx(
     llm: AsmieRuntime,
 ) -> Dict[str, int]:
     """Map ASMIE ASPX prefix cache hit/miss telemetry onto Anthropic usage fields."""
-    prefix_tokens = getattr(gen, "prefix_tokens", None)
-    if prefix_tokens is None:
-        if msgs and msgs[0].get("role") == "system" and len(msgs[0].get("content", "")) >= 120:
-            prefix_tokens = llm.count_tokens(format_chatml_system_prefix(msgs[0]["content"]))
-        else:
-            prefix_tokens = 0
-    prefix_tokens = max(0, min(int(prefix_tokens), int(gen.prompt_tokens)))
+    cached_tok = int(getattr(gen, "prefix_cache_tokens", 0) or 0)
+    created_tok = int(getattr(gen, "prefix_cache_created_tokens", 0) or 0)
 
-    if gen.prefix_cache_hit and prefix_tokens > 0:
-        cache_read = prefix_tokens
-        cache_create = 0
-    elif prefix_tokens > 0:
-        cache_read = 0
-        cache_create = prefix_tokens
+    if cached_tok > 0 or created_tok > 0:
+        cache_read = max(0, min(cached_tok, int(gen.prompt_tokens))) if gen.prefix_cache_hit else 0
+        cache_create = max(0, min(created_tok, int(gen.prompt_tokens)))
     else:
-        cache_read = 0
-        cache_create = 0
+        prefix_tokens = getattr(gen, "prefix_tokens", None)
+        if prefix_tokens is None:
+            if msgs and msgs[0].get("role") == "system" and len(msgs[0].get("content", "")) >= 120:
+                prefix_tokens = llm.count_tokens(format_chatml_system_prefix(msgs[0]["content"]))
+            else:
+                prefix_tokens = 0
+        prefix_tokens = max(0, min(int(prefix_tokens), int(gen.prompt_tokens)))
+
+        if gen.prefix_cache_hit and prefix_tokens > 0:
+            cache_read = prefix_tokens
+            cache_create = 0
+        elif prefix_tokens > 0:
+            cache_read = 0
+            cache_create = prefix_tokens
+        else:
+            cache_read = 0
+            cache_create = 0
 
     return {
         "input_tokens": int(gen.prompt_tokens),
@@ -266,6 +284,7 @@ class AnthropicMessagesRequest(BaseModel):
     stop_sequences: Optional[List[str]] = None
     tools: Optional[List[Dict[str, Any]]] = None
     tool_choice: Optional[Dict[str, Any]] = None
+    parallel_tool_calls: Optional[bool] = None
     metadata: Optional[Dict[str, Any]] = None
 
 
@@ -334,6 +353,13 @@ def build_anthropic_router() -> APIRouter:
 
         raw_msgs = [m.model_dump() for m in body.messages]
         is_boresight_model = (body.model or "").lower().startswith("boresight")
+        disable_parallel = bool(
+            isinstance(body.tool_choice, dict) and body.tool_choice.get("disable_parallel_tool_use")
+        )
+        if body.parallel_tool_calls is not None:
+            parallel_tc = bool(body.parallel_tool_calls) and not disable_parallel
+        else:
+            parallel_tc = not disable_parallel
 
         msgs, evidence_hits, count_msgs, _has_cc = await _run_read(
             request,
@@ -345,6 +371,7 @@ def build_anthropic_router() -> APIRouter:
             system=body.system,
             tools=body.tools,
             tool_choice=body.tool_choice,
+            parallel_tool_calls=parallel_tc,
             collect_evidence=is_boresight_model,
         )
 
@@ -398,14 +425,20 @@ def build_anthropic_router() -> APIRouter:
                             },
                         )
 
-                        out_tokens = 0
+                        usage_final: Dict[str, int] = {
+                            "input_tokens": int(est_in_tokens),
+                            "output_tokens": 0,
+                            "cache_creation_input_tokens": 0,
+                            "cache_read_input_tokens": 0,
+                        }
                         final_stop_reason = "tool_use"
                         if callable(tc_stream_fn):
+                            next_block_idx = 0
                             open_idx: Optional[int] = None
                             open_kind: Optional[str] = None
                             emitted_blocks = False
-                            started_tool_indices: set[int] = set()
-                            emitted_args_indices: set[int] = set()
+                            tool_to_block: Dict[int, int] = {}
+                            emitted_args_tools: set[int] = set()
                             kw_stream: Dict[str, Any] = {
                                 "tool_choice": tc_choice,
                                 "max_tokens": body.max_tokens,
@@ -415,8 +448,12 @@ def build_anthropic_router() -> APIRouter:
                                 "cancel_event": cancel,
                             }
                             try:
-                                if "stop_sequences" in inspect.signature(tc_stream_fn).parameters:
+                                tc_sig = inspect.signature(tc_stream_fn).parameters
+                                has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in tc_sig.values())
+                                if "stop_sequences" in tc_sig or has_varkw:
                                     kw_stream["stop_sequences"] = body.stop_sequences
+                                if "parallel_tool_calls" in tc_sig or has_varkw:
+                                    kw_stream["parallel_tool_calls"] = parallel_tc
                             except Exception:
                                 pass
 
@@ -427,16 +464,19 @@ def build_anthropic_router() -> APIRouter:
                                 if etype == "tool_call_start":
                                     if open_idx is not None:
                                         yield _sse("content_block_stop", {"type": "content_block_stop", "index": open_idx})
-                                    open_idx = int(ev.get("index", 0))
+                                    logical_idx = int(ev.get("index", len(tool_to_block)))
+                                    block_idx = next_block_idx
+                                    next_block_idx += 1
+                                    tool_to_block[logical_idx] = block_idx
+                                    open_idx = block_idx
                                     open_kind = "tool_use"
-                                    started_tool_indices.add(open_idx)
                                     emitted_blocks = True
                                     tid = f"toolu_{uuid.uuid4().hex[:20]}"
                                     yield _sse(
                                         "content_block_start",
                                         {
                                             "type": "content_block_start",
-                                            "index": open_idx,
+                                            "index": block_idx,
                                             "content_block": {
                                                 "type": "tool_use",
                                                 "id": tid,
@@ -446,34 +486,36 @@ def build_anthropic_router() -> APIRouter:
                                         },
                                     )
                                 elif etype in ("tool_call_args_delta", "tool_call_delta", "arguments_delta"):
-                                    idx = int(ev.get("index", open_idx or 0))
+                                    logical_idx = int(ev.get("index", 0))
+                                    block_idx = tool_to_block.get(logical_idx, open_idx if open_idx is not None else 0)
                                     piece = str(ev.get("delta") or ev.get("arguments") or ev.get("partial_json") or "")
                                     if piece:
                                         emitted_blocks = True
-                                        emitted_args_indices.add(idx)
+                                        emitted_args_tools.add(logical_idx)
                                         yield _sse(
                                             "content_block_delta",
                                             {
                                                 "type": "content_block_delta",
-                                                "index": idx,
+                                                "index": block_idx,
                                                 "delta": {"type": "input_json_delta", "partial_json": piece},
                                             },
                                         )
                                 elif etype == "tool_call_end":
-                                    idx = int(ev.get("index", open_idx or 0))
-                                    if idx not in emitted_args_indices:
+                                    logical_idx = int(ev.get("index", 0))
+                                    block_idx = tool_to_block.get(logical_idx, open_idx if open_idx is not None else 0)
+                                    if logical_idx not in emitted_args_tools:
                                         fallback_json = json.dumps(ev.get("arguments") or {}, ensure_ascii=False)
                                         yield _sse(
                                             "content_block_delta",
                                             {
                                                 "type": "content_block_delta",
-                                                "index": idx,
+                                                "index": block_idx,
                                                 "delta": {"type": "input_json_delta", "partial_json": fallback_json},
                                             },
                                         )
-                                        emitted_args_indices.add(idx)
-                                    if open_idx == idx:
-                                        yield _sse("content_block_stop", {"type": "content_block_stop", "index": idx})
+                                        emitted_args_tools.add(logical_idx)
+                                    if open_idx == block_idx:
+                                        yield _sse("content_block_stop", {"type": "content_block_stop", "index": block_idx})
                                         open_idx = None
                                         open_kind = None
                                 elif etype in ("text_delta", "token"):
@@ -482,7 +524,8 @@ def build_anthropic_router() -> APIRouter:
                                         if open_kind != "text":
                                             if open_idx is not None:
                                                 yield _sse("content_block_stop", {"type": "content_block_stop", "index": open_idx})
-                                            open_idx = 0 if open_idx is None else open_idx + 1
+                                            open_idx = next_block_idx
+                                            next_block_idx += 1
                                             open_kind = "text"
                                             yield _sse(
                                                 "content_block_start",
@@ -502,53 +545,64 @@ def build_anthropic_router() -> APIRouter:
                                     res_obj = ev.get("result")
                                     if isinstance(res_obj, dict) and "gen" in res_obj:
                                         gen_tc: GenerationResult = res_obj["gen"]
-                                        out_tokens = gen_tc.completion_tokens
+                                        usage_final = _usage_with_aspx(gen_tc, count_msgs, llm)
                                         if res_obj.get("kind") == "tool_calls" and res_obj.get("tool_calls"):
-                                            for idx, tc in enumerate(res_obj["tool_calls"]):
-                                                if idx not in started_tool_indices:
+                                            for logical_idx, tc in enumerate(res_obj["tool_calls"]):
+                                                if logical_idx not in tool_to_block:
                                                     if open_idx is not None:
                                                         yield _sse("content_block_stop", {"type": "content_block_stop", "index": open_idx})
                                                         open_idx = None
+                                                        open_kind = None
+                                                    block_idx = next_block_idx
+                                                    next_block_idx += 1
+                                                    tool_to_block[logical_idx] = block_idx
                                                     tid = f"toolu_{uuid.uuid4().hex[:20]}"
                                                     yield _sse(
                                                         "content_block_start",
                                                         {
                                                             "type": "content_block_start",
-                                                            "index": idx,
+                                                            "index": block_idx,
                                                             "content_block": {"type": "tool_use", "id": tid, "name": tc["name"], "input": {}},
                                                         },
                                                     )
-                                                    started_tool_indices.add(idx)
-                                                    open_idx = idx
-                                                if idx not in emitted_args_indices:
+                                                    open_idx = block_idx
+                                                    open_kind = "tool_use"
+                                                block_idx = tool_to_block[logical_idx]
+                                                if logical_idx not in emitted_args_tools:
                                                     for piece in _chunk_str(json.dumps(tc.get("arguments") or {}, ensure_ascii=False)):
                                                         yield _sse(
                                                             "content_block_delta",
                                                             {
                                                                 "type": "content_block_delta",
-                                                                "index": idx,
+                                                                "index": block_idx,
                                                                 "delta": {"type": "input_json_delta", "partial_json": piece},
                                                             },
                                                         )
-                                                    emitted_args_indices.add(idx)
-                                                if open_idx == idx:
-                                                    yield _sse("content_block_stop", {"type": "content_block_stop", "index": idx})
+                                                    emitted_args_tools.add(logical_idx)
+                                                if open_idx == block_idx:
+                                                    yield _sse("content_block_stop", {"type": "content_block_stop", "index": block_idx})
                                                     open_idx = None
+                                                    open_kind = None
                                             final_stop_reason = "tool_use"
                                         elif not emitted_blocks:
                                             txt = str(res_obj.get("content") or gen_tc.text or "")
-                                            yield _sse("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
-                                            yield _sse("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": txt}})
-                                            yield _sse("content_block_stop", {"type": "content_block_stop", "index": 0})
+                                            block_idx = next_block_idx
+                                            next_block_idx += 1
+                                            yield _sse("content_block_start", {"type": "content_block_start", "index": block_idx, "content_block": {"type": "text", "text": ""}})
+                                            yield _sse("content_block_delta", {"type": "content_block_delta", "index": block_idx, "delta": {"type": "text_delta", "text": txt}})
+                                            yield _sse("content_block_stop", {"type": "content_block_stop", "index": block_idx})
                                             open_idx = None
+                                            open_kind = None
                                             final_stop_reason = _stop_reason(gen_tc.finish_reason)
                                         else:
                                             final_stop_reason = "tool_use" if res_obj.get("kind") == "tool_calls" else _stop_reason(gen_tc.finish_reason)
                                     elif isinstance(res_obj, GenerationResult):
-                                        out_tokens = res_obj.completion_tokens
+                                        usage_final = _usage_with_aspx(res_obj, count_msgs, llm)
                                         if open_kind != "tool_use":
                                             final_stop_reason = _stop_reason(res_obj.finish_reason)
                                 elif etype == "error":
+                                    if ev.get("code") == "pool_timeout":
+                                        _record_pool_timeout(request)
                                     err_t = "overloaded_error" if ev.get("code") == "pool_timeout" else "api_error"
                                     yield _sse("error", {"type": "error", "error": {"type": err_t, "message": str(ev.get("error") or "Error")}})
                                     return
@@ -556,23 +610,32 @@ def build_anthropic_router() -> APIRouter:
                                 yield _sse("content_block_stop", {"type": "content_block_stop", "index": open_idx})
                         else:
                             loop = asyncio.get_running_loop()
+                            tc_sync_kw: Dict[str, Any] = {
+                                "tool_choice": tc_choice,
+                                "max_tokens": body.max_tokens,
+                                "temperature": body.temperature,
+                                "top_p": body.top_p,
+                                "top_k": body.top_k,
+                                "cancel_event": cancel,
+                            }
+                            sync_params = inspect.signature(llm.generate_tool_call_sync).parameters
+                            if "parallel_tool_calls" in sync_params or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD for p in sync_params.values()
+                            ):
+                                tc_sync_kw["parallel_tool_calls"] = parallel_tc
                             tc_res = await loop.run_in_executor(
-                                None,
-                                lambda: llm.generate_tool_call_sync(
+                                llm.executor,
+                                functools.partial(
+                                    llm.generate_tool_call_sync,
                                     msgs,
                                     body.tools or [],
-                                    tool_choice=tc_choice,
-                                    max_tokens=body.max_tokens,
-                                    temperature=body.temperature,
-                                    top_p=body.top_p,
-                                    top_k=body.top_k,
-                                    cancel_event=cancel,
+                                    **tc_sync_kw,
                                 ),
                             )
                             if cancel.is_set():
                                 return
                             gen_tc = tc_res["gen"]
-                            out_tokens = gen_tc.completion_tokens
+                            usage_final = _usage_with_aspx(gen_tc, count_msgs, llm)
                             if tc_res["kind"] == "tool_calls" and tc_res["tool_calls"]:
                                 final_stop_reason = "tool_use"
                                 for idx, tc in enumerate(tc_res["tool_calls"]):
@@ -615,11 +678,12 @@ def build_anthropic_router() -> APIRouter:
                                 {
                                     "type": "message_delta",
                                     "delta": {"stop_reason": final_stop_reason, "stop_sequence": None},
-                                    "usage": {"output_tokens": out_tokens},
+                                    "usage": usage_final,
                                 },
                             )
                             yield _sse("message_stop", {"type": "message_stop"})
                     except AsmiePoolTimeoutError as exc:
+                        _record_pool_timeout(request)
                         yield _sse("error", {"type": "error", "error": {"type": "overloaded_error", "message": str(exc)}})
                     finally:
                         cancel.set()
@@ -630,21 +694,31 @@ def build_anthropic_router() -> APIRouter:
             cancel = threading.Event()
             watcher = asyncio.create_task(_watch_disconnect(request, cancel))
             loop = asyncio.get_running_loop()
+            tc_sync_kw_ns: Dict[str, Any] = {
+                "tool_choice": tc_choice,
+                "max_tokens": body.max_tokens,
+                "temperature": body.temperature,
+                "top_p": body.top_p,
+                "top_k": body.top_k,
+                "cancel_event": cancel,
+            }
+            sync_params_ns = inspect.signature(llm.generate_tool_call_sync).parameters
+            if "parallel_tool_calls" in sync_params_ns or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sync_params_ns.values()
+            ):
+                tc_sync_kw_ns["parallel_tool_calls"] = parallel_tc
             try:
                 tc_res = await loop.run_in_executor(
-                    None,
-                    lambda: llm.generate_tool_call_sync(
+                    llm.executor,
+                    functools.partial(
+                        llm.generate_tool_call_sync,
                         msgs,
                         body.tools or [],
-                        tool_choice=tc_choice,
-                        max_tokens=body.max_tokens,
-                        temperature=body.temperature,
-                        top_p=body.top_p,
-                        top_k=body.top_k,
-                        cancel_event=cancel,
+                        **tc_sync_kw_ns,
                     ),
                 )
             except AsmiePoolTimeoutError as exc:
+                _record_pool_timeout(request)
                 return _anthropic_error(503, "overloaded_error", str(exc))
             finally:
                 cancel.set()
@@ -733,6 +807,7 @@ def build_anthropic_router() -> APIRouter:
 
                     stop_res = "end_turn"
                     matched_stop_seq: Optional[str] = None
+                    in_tokens = int(est_in_tokens)
                     out_tokens = 0
                     cache_read = 0
                     cache_create = 0
@@ -765,11 +840,14 @@ def build_anthropic_router() -> APIRouter:
                             stop_res = _stop_reason(gen_done.finish_reason)
                             matched_stop_seq = gen_done.stop_sequence
                             usage_done = _usage_with_aspx(gen_done, msgs, llm)
+                            in_tokens = usage_done["input_tokens"]
                             out_tokens = usage_done["output_tokens"]
                             cache_read = usage_done["cache_read_input_tokens"]
                             cache_create = usage_done["cache_creation_input_tokens"]
                         elif ev["type"] == "error":
                             had_error = True
+                            if ev.get("code") == "pool_timeout":
+                                _record_pool_timeout(request)
                             err_t = "overloaded_error" if ev.get("code") == "pool_timeout" else "api_error"
                             yield _sse(
                                 "error",
@@ -786,6 +864,7 @@ def build_anthropic_router() -> APIRouter:
                             "type": "message_delta",
                             "delta": {"stop_reason": stop_res, "stop_sequence": matched_stop_seq},
                             "usage": {
+                                "input_tokens": in_tokens,
                                 "output_tokens": out_tokens,
                                 "cache_creation_input_tokens": cache_create,
                                 "cache_read_input_tokens": cache_read,
@@ -816,6 +895,7 @@ def build_anthropic_router() -> APIRouter:
                 cancel_event=cancel,
             )
         except AsmiePoolTimeoutError as exc:
+            _record_pool_timeout(request)
             return _anthropic_error(503, "overloaded_error", str(exc))
         finally:
             cancel.set()
