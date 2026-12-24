@@ -132,6 +132,7 @@ jobs:
         shell: bash
         run: |
           python - << 'EOF'
+          import os
           import sys
           from pathlib import Path
           sys.path.insert(0, "backend")
@@ -141,12 +142,13 @@ jobs:
 
           lib_path = _resolve_asmie_lib(Path.cwd())
           assert lib_path.exists(), f"ASMIE shared lib not found at {lib_path}"
+          os.environ["ASMIE_LIB_PATH"] = str(lib_path)
           lib = asmie.load_library(lib_path)
           info = asmie.cpu_info(lib=lib)
           print("ASMIE loaded:", asmie.__version__, lib_path, info)
           assert asmie.__version__ == "0.4.0"
           assert info.num_cores >= 1
-          assert asmie.turboquant_packed_bytes(128) == 50
+          assert asmie.turboquant_packed_bytes(128, lib=lib) == 50
           EOF
 
   backend-offline-matrix:

@@ -1053,8 +1053,9 @@ def _print_report(report: Dict[str, Any]) -> None:
         f"  {'data_version()':<34} {'-':>12} "
         f"{sql['data_version_warm_p50_ms']:>15.3f} {dv_detail:>18}"
     )
+    dots_label = 'get_program_dots("Shopify")'
     print(
-        f"  {'get_program_dots(\"Shopify\")':<34} {sql['program_dots_shopify_cold_ms']:>12.2f} "
+        f"  {dots_label:<34} {sql['program_dots_shopify_cold_ms']:>12.2f} "
         f"{sql['program_dots_shopify_warm_p50_ms']:>15.3f} {dots_detail:>18}"
     )
     print(

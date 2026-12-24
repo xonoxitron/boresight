@@ -1341,7 +1341,8 @@ def _h_plan_tests(rt: ToolRuntime, a: Dict[str, Any]) -> Dict[str, Any]:
             meta = ", ".join(
                 p for p in [e["program"], e["severity"], _money(e["bounty_usd"]), f"{e['votes']} votes"] if p
             )
-            wwd = f"\n  {re.sub(r'\\s+', ' ', e['what_was_done'])}" if e["what_was_done"] else ""
+            wwd_clean = re.sub(r"\s+", " ", e["what_was_done"]) if e["what_was_done"] else ""
+            wwd = f"\n  {wwd_clean}" if wwd_clean else ""
             lines.append(f"- #{e['id']} {e['title']} ({meta}){wwd}")
     lines.append(
         "\nNext: boresight_get_testing_playbook for a class above, boresight_find_payloads for what to send, boresight_find_bypasses if something blocks you."

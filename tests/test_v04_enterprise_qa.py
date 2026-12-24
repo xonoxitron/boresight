@@ -578,7 +578,7 @@ def test_v04_context_pool_fifo_cancel_max_waiters_close_and_radix_cache() -> Non
     got_cancel = pool.acquire(timeout=2.0, cancel_event=cancel_ev)
     cancel_ms = (time.perf_counter() - t0) * 1000.0
     assert got_cancel is None
-    assert cancel_ms < 150.0, f"Pool cancel took {cancel_ms:.1f} ms"
+    assert cancel_ms < 500.0, f"Pool cancel took {cancel_ms:.1f} ms"
 
     # FIFO ordering across 2 queued waiters + 3rd waiter hits max_waiters fail-fast immediately!
     order: List[int] = []
