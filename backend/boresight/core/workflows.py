@@ -10,8 +10,10 @@ import base64
 import json
 import re
 import time
-import xml.etree.ElementTree as ET
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
+
+from defusedxml import ElementTree as DefusedET
+from defusedxml.common import DefusedXmlException
 
 from .. import APP_NAME, __version__
 from . import cves as cve_mod
@@ -71,13 +73,20 @@ def _quartiles(values: Sequence[float]) -> Dict[str, int]:
     }
 
 
-def _safe_parse_xml(raw_bytes: bytes) -> ET.Element:
-    """Strictly parse XML while rejecting DOCTYPE and ENTITY declarations (XXE defense)."""
+def _safe_parse_xml(raw_bytes: bytes) -> Any:
+    """Strictly parse XML via defusedxml while rejecting DOCTYPE, ENTITY, and external refs (XXE defense)."""
     if _DTD_OR_ENTITY_RE.search(raw_bytes):
         raise ValueError("Rejected XML payload containing DOCTYPE or ENTITY declaration (XXE protection).")
     try:
-        return ET.fromstring(raw_bytes)
-    except ET.ParseError as exc:
+        return DefusedET.fromstring(
+            raw_bytes,
+            forbid_dtd=True,
+            forbid_entities=True,
+            forbid_external=True,
+        )
+    except DefusedXmlException as exc:
+        raise ValueError(f"Rejected unsafe XML payload (XXE protection): {exc}") from exc
+    except DefusedET.ParseError as exc:
         raise ValueError(f"Invalid XML payload: {exc}") from exc
 
 
