@@ -456,14 +456,26 @@ def _fetch_pending_items(
                 (model_id,),
             )
         }
-        rows = conn.execute(
-            f"""
-            SELECT id, title, program, program_name, weakness, weakness_guess,
-                   severity, cwe_id, summary, body
-            FROM reports
-            ORDER BY votes DESC, id DESC{lim_clause}
-            """
-        ).fetchall()
+        if limit is not None:
+            rows = conn.execute(
+                """
+                SELECT id, title, program, program_name, weakness, weakness_guess,
+                       severity, cwe_id, summary, body
+                FROM reports
+                ORDER BY votes DESC, id DESC
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, title, program, program_name, weakness, weakness_guess,
+                       severity, cwe_id, summary, body
+                FROM reports
+                ORDER BY votes DESC, id DESC
+                """
+            ).fetchall()
         fn = _canonical_report_text
         extra_fn = lambda r: None
     elif scope == "sections":
@@ -474,16 +486,30 @@ def _fetch_pending_items(
                 (model_id,),
             )
         }
-        rows = conn.execute(
-            f"""
-            SELECT s.id, s.report_id, s.heading, s.text,
-                   r.title AS report_title, r.program, r.program_name,
-                   r.weakness, r.weakness_guess
-            FROM sections s
-            JOIN reports r ON r.id = s.report_id
-            ORDER BY s.report_id, s.seq{lim_clause}
-            """
-        ).fetchall()
+        if limit is not None:
+            rows = conn.execute(
+                """
+                SELECT s.id, s.report_id, s.heading, s.text,
+                       r.title AS report_title, r.program, r.program_name,
+                       r.weakness, r.weakness_guess
+                FROM sections s
+                JOIN reports r ON r.id = s.report_id
+                ORDER BY s.report_id, s.seq
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT s.id, s.report_id, s.heading, s.text,
+                       r.title AS report_title, r.program, r.program_name,
+                       r.weakness, r.weakness_guess
+                FROM sections s
+                JOIN reports r ON r.id = s.report_id
+                ORDER BY s.report_id, s.seq
+                """
+            ).fetchall()
         fn = _canonical_section_text
         extra_fn = lambda r: int(r["report_id"])
     elif scope == "techniques":
@@ -504,9 +530,15 @@ def _fetch_pending_items(
                 (model_id,),
             )
         }
-        rows = conn.execute(
-            f"SELECT id, source, topic, class_id, path, text FROM techniques ORDER BY id{lim_clause}"
-        ).fetchall()
+        if limit is not None:
+            rows = conn.execute(
+                "SELECT id, source, topic, class_id, path, text FROM techniques ORDER BY id LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, source, topic, class_id, path, text FROM techniques ORDER BY id"
+            ).fetchall()
         fn = _canonical_technique_text
         extra_fn = lambda r: None
     elif scope == "cves":
@@ -517,14 +549,26 @@ def _fetch_pending_items(
                 (model_id,),
             )
         }
-        rows = conn.execute(
-            f"""
-            SELECT id, name, severity, vendor, product, cwe, tags,
-                   description, impact, check_summary
-            FROM cves
-            ORDER BY kev DESC, COALESCE(epss, 0.0) DESC, id{lim_clause}
-            """
-        ).fetchall()
+        if limit is not None:
+            rows = conn.execute(
+                """
+                SELECT id, name, severity, vendor, product, cwe, tags,
+                       description, impact, check_summary
+                FROM cves
+                ORDER BY kev DESC, COALESCE(epss, 0.0) DESC, id
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, name, severity, vendor, product, cwe, tags,
+                       description, impact, check_summary
+                FROM cves
+                ORDER BY kev DESC, COALESCE(epss, 0.0) DESC, id
+                """
+            ).fetchall()
         fn = _canonical_cve_text
         extra_fn = lambda r: None
     elif scope == "custom_docs":
@@ -535,13 +579,24 @@ def _fetch_pending_items(
                 (model_id,),
             )
         }
-        rows = conn.execute(
-            f"""
-            SELECT id, title, program, vuln_class, severity, tags, content
-            FROM custom_docs
-            ORDER BY id{lim_clause}
-            """
-        ).fetchall()
+        if limit is not None:
+            rows = conn.execute(
+                """
+                SELECT id, title, program, vuln_class, severity, tags, content
+                FROM custom_docs
+                ORDER BY id
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, title, program, vuln_class, severity, tags, content
+                FROM custom_docs
+                ORDER BY id
+                """
+            ).fetchall()
         fn = _canonical_custom_doc_text
         extra_fn = lambda r: None
     else:
@@ -656,7 +711,7 @@ def _count_embedded_rows(conn: sqlite3.Connection, scope: str, model_id: str) ->
         "cves": "cve_embeddings",
         "custom_docs": "custom_doc_embeddings",
     }[scope]
-    row = conn.execute(f"SELECT COUNT(*) FROM {tbl} WHERE model_id = ?", (model_id,)).fetchone()
+    row = conn.execute(f"SELECT COUNT(*) FROM {tbl} WHERE model_id = ?", (model_id,)).fetchone()  # nosec B608
     return int(row[0]) if row else 0
 
 
@@ -770,8 +825,17 @@ def build_embeddings(
             s_stat.total_embedded_rows = _count_embedded_rows(conn, scope, spec.model_id)
             stats.scopes[scope] = s_stat
 
-        # Refresh embedding_meta.created_at so intel-backend reloads in-RAM Int8 matrices automatically
+        # Refresh embedding_meta.created_at + meta.embeddings_at so HybridSearchEngine reloads Int8 matrices cleanly
         _upsert_embedding_meta(conn, embedder, repo_root)
+        emb_ts = _utc_now()
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO meta (k, v, updated_at) VALUES ('embeddings_at', ?, ?)
+                ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = excluded.updated_at
+                """,
+                (emb_ts, emb_ts),
+            )
     finally:
         conn.close()
 

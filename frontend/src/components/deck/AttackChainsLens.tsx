@@ -32,7 +32,7 @@ type BypassArc = {
 
 type Cam = { x: number; y: number; z: number };
 
-function buildInitialLayout(
+export function buildInitialLayout(
   classList: { id: string; name: string; count: number; bounty: number }[],
   edges: ChainEdge[],
 ): SimNode[] {
@@ -45,7 +45,6 @@ function buildInitialLayout(
   const n = Math.max(1, classes.length);
   const maxCount = Math.max(1, ...classes.map((c) => c.count));
 
-  // Place nodes on a clean precision double-ring / constellation before gentle force relaxation
   const nodes: SimNode[] = classes.map((c, i) => {
     const angle = -Math.PI / 2 + (i * Math.PI * 2) / n;
     const rad = i % 2 === 0 ? 225 : 272;
@@ -64,12 +63,10 @@ function buildInitialLayout(
   const byId = new Map(nodes.map((nd) => [nd.id, nd]));
   const maxEdge = Math.max(1, ...edges.map((e) => e.count));
 
-  // Deterministic 70-step force relaxation so closely chained classes pull gracefully nearer
   for (let step = 0; step < 70; step++) {
     const fx = new Float64Array(nodes.length);
     const fy = new Float64Array(nodes.length);
 
-    // Pairwise repulsion
     for (let i = 0; i < nodes.length; i++) {
       for (let j = i + 1; j < nodes.length; j++) {
         const dx = nodes[j].x - nodes[i].x;
@@ -86,7 +83,6 @@ function buildInitialLayout(
       }
     }
 
-    // Gentle attraction along edges
     for (const e of edges) {
       const a = byId.get(e.source);
       const b = byId.get(e.target);
@@ -104,7 +100,6 @@ function buildInitialLayout(
       fy[bi] -= (dy / dist) * pull;
     }
 
-    // Soft orbital gravity around r=235 so constellation stays centered and optical
     for (let i = 0; i < nodes.length; i++) {
       const dist = Math.hypot(nodes[i].x, nodes[i].y) || 1;
       const targetR = clamp(dist, 125, 295);
@@ -149,10 +144,12 @@ export default function AttackChainsLens({
   showCooccurrence,
   showBypasses,
   minWeight,
+  tableView = false,
   selection,
   zoomRef,
   onZoomChange,
   onSelect,
+  onRetry,
 }: {
   graph: Graph;
   clusters?: SemanticCluster[];
@@ -162,10 +159,12 @@ export default function AttackChainsLens({
   showCooccurrence: boolean;
   showBypasses: boolean;
   minWeight: number;
+  tableView?: boolean;
   selection: DeckSelection;
   zoomRef: RefObject<ZoomHandle | null>;
   onZoomChange: (pct: number) => void;
   onSelect: (sel: DeckSelection) => void;
+  onRetry?: () => void;
 }) {
   const { theme } = useTheme();
   const pal = useMemo(() => getOpticalCanvasColors(theme), [theme]);
@@ -179,6 +178,10 @@ export default function AttackChainsLens({
   const camRef = useRef<Cam>({ x: 0, y: 0, z: 1 });
   const nodesRef = useRef<SimNode[]>([]);
   const drawRef = useRef<() => void>(() => {});
+  const hoverRafRef = useRef<number>(0);
+  const pendingPtrRef = useRef<{ sx: number; sy: number } | null>(null);
+  const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchStartRef = useRef<{ dist: number; z: number } | null>(null);
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -191,6 +194,12 @@ export default function AttackChainsLens({
     });
     ro.observe(el);
     return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (hoverRafRef.current) cancelAnimationFrame(hoverRafRef.current);
+    };
   }, []);
 
   const allEdges = useMemo<ChainEdge[]>(() => {
@@ -229,7 +238,6 @@ export default function AttackChainsLens({
     return clusters.map((c) => ({ id: c.id, name: c.name, count: c.count, bounty: c.bounty }));
   }, [graph.classes, clusters]);
 
-  // Initialize node positions when classes load
   useEffect(() => {
     if (!classNodesSource.length) return;
     nodesRef.current = buildInitialLayout(classNodesSource, allEdges);
@@ -296,7 +304,6 @@ export default function AttackChainsLens({
     const byId = new Map(nodes.map((n) => [n.id, n]));
     const s0 = baseScale(w, h) * cam.z;
 
-    // 1. Ambient Optical Calibration Rings
     const [ox, oy] = worldToScreen(0, 0, cam, w, h);
     ctx.save();
     ctx.strokeStyle = pal.gridLine;
@@ -310,7 +317,6 @@ export default function AttackChainsLens({
     ctx.setLineDash([]);
     ctx.restore();
 
-    // Determine active ego-network focus (hover overrides selection cleanly)
     const activeNodeId =
       hoverNode?.id ??
       (selection?.kind === "class" ? selection.id.toUpperCase() : null);
@@ -336,10 +342,8 @@ export default function AttackChainsLens({
       egoNeighbors.add(activeEdge.target);
     }
     const egoActive = Boolean(activeNodeId || activeEdge);
-
     const maxEdgeCount = Math.max(1, ...visibleEdges.map((e) => e.count));
 
-    // 2. Co-occurrence Chords
     for (const e of visibleEdges) {
       const a = byId.get(e.source);
       const b = byId.get(e.target);
@@ -347,7 +351,6 @@ export default function AttackChainsLens({
       const [x0, y0] = worldToScreen(a.x, a.y, cam, w, h);
       const [x1, y1] = worldToScreen(b.x, b.y, cam, w, h);
 
-      // Pull control point slightly toward optical center for clean chord rhythm
       const cpx = (x0 + x1) * 0.5 * 0.78 + ox * 0.22;
       const cpy = (y0 + y1) * 0.5 * 0.78 + oy * 0.22;
 
@@ -379,7 +382,6 @@ export default function AttackChainsLens({
       ctx.quadraticCurveTo(cpx, cpy, x1, y1);
       ctx.stroke();
 
-      // Render crisp tabular edge weight badge on isolated ego edges
       if (isConnected) {
         const bx = 0.25 * x0 + 0.5 * cpx + 0.25 * x1;
         const by = 0.25 * y0 + 0.5 * cpy + 0.25 * y1;
@@ -393,14 +395,13 @@ export default function AttackChainsLens({
         ctx.roundRect(bx - tw * 0.5, by - 8, tw, 16, 3);
         ctx.fill();
         ctx.stroke();
-        ctx.fillStyle = isDirectEdge ? pal.bg : pal.ink;
+        ctx.fillStyle = isDirectEdge ? pal.signalInk : pal.ink;
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         ctx.fillText(txt, bx, by + 0.5);
       }
     }
 
-    // 3. Emerald Fix-Regression Bypass Arcs
     for (const bArc of bypassArcs) {
       const a = byId.get(bArc.source);
       const b = byId.get(bArc.target);
@@ -421,7 +422,6 @@ export default function AttackChainsLens({
       ctx.lineWidth = isConnected ? clamp(1.3 + bArc.count * 0.25, 1.3, 3.2) : 1;
 
       if (a.id === b.id) {
-        // Self-loop fix regression (same class bypassed again)
         const loopR = a.r * s0 + 11;
         const ang = Math.atan2(y0 - oy, x0 - ox);
         const lx = x0 + Math.cos(ang) * loopR;
@@ -430,7 +430,6 @@ export default function AttackChainsLens({
         ctx.arc(lx, ly, 11, 0, Math.PI * 2);
         ctx.stroke();
       } else {
-        // Curve outward slightly opposite to co-occurrence chord so both are legible
         const mx = (x0 + x1) * 0.5;
         const my = (y0 + y1) * 0.5;
         const dx = x1 - x0;
@@ -446,7 +445,6 @@ export default function AttackChainsLens({
       ctx.restore();
     }
 
-    // 4. Class Nodes
     for (const nd of nodes) {
       const [nx, ny] = worldToScreen(nd.x, nd.y, cam, w, h);
       const nr = clamp(nd.r * s0, 14, 42);
@@ -457,7 +455,6 @@ export default function AttackChainsLens({
       ctx.save();
       ctx.globalAlpha = inEgo ? 1 : 0.16;
 
-      // Outer halo on active node
       if (isPrimary) {
         ctx.beginPath();
         ctx.fillStyle = hexToRgba(pal.signal, 0.18);
@@ -465,7 +462,6 @@ export default function AttackChainsLens({
         ctx.fill();
       }
 
-      // Machined instrument disc
       ctx.beginPath();
       ctx.fillStyle = pal.panel;
       ctx.strokeStyle = isPrimary ? pal.signal : col;
@@ -474,14 +470,12 @@ export default function AttackChainsLens({
       ctx.fill();
       ctx.stroke();
 
-      // Inner colored accent ring
       ctx.beginPath();
       ctx.strokeStyle = hexToRgba(col, 0.28);
       ctx.lineWidth = 3;
       ctx.arc(nx, ny, Math.max(4, nr - 3.5), 0, Math.PI * 2);
       ctx.stroke();
 
-      // Node short code + compact count
       ctx.fillStyle = pal.ink;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
@@ -502,7 +496,6 @@ export default function AttackChainsLens({
     draw();
   }, [draw]);
 
-  // Hit-testing nodes then edges
   const hitTest = useCallback(
     (sx: number, sy: number): { node: SimNode | null; edge: ChainEdge | null } => {
       const cam = camRef.current;
@@ -542,7 +535,6 @@ export default function AttackChainsLens({
     [size, visibleEdges, baseScale, worldToScreen],
   );
 
-  // Node drag + canvas pan
   const dragRef = useRef<{
     mode: "none" | "node" | "pan";
     node: SimNode | null;
@@ -554,11 +546,23 @@ export default function AttackChainsLens({
   }>({ mode: "none", node: null, moved: false, startX: 0, startY: 0, origX: 0, origY: 0 });
 
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 && e.pointerType === "mouse") return;
     const rect = e.currentTarget.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
     e.currentTarget.setPointerCapture(e.pointerId);
+    pointersRef.current.set(e.pointerId, { x: sx, y: sy });
+
+    if (pointersRef.current.size === 2) {
+      const pts = [...pointersRef.current.values()];
+      pinchStartRef.current = {
+        dist: Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y)),
+        z: camRef.current.z,
+      };
+      dragRef.current.mode = "none";
+      return;
+    }
+
     const hit = hitTest(sx, sy);
     if (hit.node) {
       dragRef.current = {
@@ -587,7 +591,20 @@ export default function AttackChainsLens({
     const rect = e.currentTarget.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
-    setHoverPos({ x: sx, y: sy });
+
+    if (pointersRef.current.has(e.pointerId)) {
+      pointersRef.current.set(e.pointerId, { x: sx, y: sy });
+    }
+
+    if (pointersRef.current.size === 2 && pinchStartRef.current) {
+      const pts = [...pointersRef.current.values()];
+      const dist = Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+      const nextZ = clamp(pinchStartRef.current.z * (dist / pinchStartRef.current.dist), 0.55, 4.5);
+      camRef.current.z = nextZ;
+      onZoomChange(Math.round(nextZ * 100));
+      draw();
+      return;
+    }
 
     const dr = dragRef.current;
     if (dr.mode !== "none") {
@@ -606,23 +623,38 @@ export default function AttackChainsLens({
       return;
     }
 
-    const hit = hitTest(sx, sy);
-    setHoverNode(hit.node);
-    setHoverEdge(hit.edge);
+    pendingPtrRef.current = { sx, sy };
+    if (!hoverRafRef.current) {
+      hoverRafRef.current = requestAnimationFrame(() => {
+        hoverRafRef.current = 0;
+        const p = pendingPtrRef.current;
+        if (!p) return;
+        const hit = hitTest(p.sx, p.sy);
+        setHoverNode(hit.node);
+        setHoverEdge(hit.edge);
+        if (hit.node || hit.edge) {
+          setHoverPos({ x: p.sx, y: p.sy });
+        }
+      });
+    }
   };
 
   const onPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
+    pointersRef.current.delete(e.pointerId);
+    if (pointersRef.current.size < 2) pinchStartRef.current = null;
+
     const wasMoved = dragRef.current.moved;
+    const prevMode = dragRef.current.mode;
     dragRef.current.mode = "none";
     dragRef.current.node = null;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
 
-    if (!wasMoved) {
+    if (prevMode !== "none" && !wasMoved) {
       const hit = hitTest(sx, sy);
       if (hit.node) {
         onSelect({ kind: "class", id: hit.node.id, name: hit.node.name });
@@ -637,7 +669,27 @@ export default function AttackChainsLens({
     }
   };
 
-  // Smooth zoom-to-cursor wheel handler
+  const onCanvasKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+    const step = 36 / camRef.current.z;
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      camRef.current.x = clamp(camRef.current.x - step, -420, 420);
+      draw();
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      camRef.current.x = clamp(camRef.current.x + step, -420, 420);
+      draw();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      camRef.current.y = clamp(camRef.current.y - step, -360, 360);
+      draw();
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      camRef.current.y = clamp(camRef.current.y + step, -360, 360);
+      draw();
+    }
+  };
+
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -670,42 +722,106 @@ export default function AttackChainsLens({
     return { left, top };
   }, [hoverNode, hoverEdge, hoverPos, size]);
 
+  const sortedEdgesForTable = useMemo(
+    () => [...visibleEdges].sort((a, b) => b.count - a.count),
+    [visibleEdges],
+  );
+
   return (
     <div ref={wrapRef} className={s.stage}>
       <canvas
         ref={canvasRef}
+        tabIndex={0}
         className={`${s.canvas} ${hoverNode || hoverEdge ? s.canvasPointer : ""}`}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
+        onPointerCancel={(e) => {
+          pointersRef.current.delete(e.pointerId);
+          dragRef.current.mode = "none";
+        }}
         onPointerLeave={() => {
           setHoverNode(null);
           setHoverEdge(null);
         }}
+        onKeyDown={onCanvasKeyDown}
         aria-label="Interactive Attack Chains and Fix-Regression Bypass Network"
       />
 
+      {tableView && !loading && !error && (
+        <div className={s.tableViewWrap} role="region" aria-label="Attack Chains Accessible Table">
+          <div className={s.tableViewHead}>
+            <span>
+              <strong>{num(sortedEdgesForTable.length)}</strong> class co-occurrence chords ·{" "}
+              <strong>{num(chains?.fix_chains.length ?? 0)}</strong> fix-regression bypasses
+            </span>
+            <span>Click any chain edge to inspect in Live Intelligence Rail</span>
+          </div>
+          <table className={s.deckTable}>
+            <thead>
+              <tr>
+                <th>Source Class</th>
+                <th>Target Class</th>
+                <th>Co-Occurrences</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {sortedEdgesForTable.map((e) => (
+                <tr
+                  key={`${e.source}-${e.target}`}
+                  onClick={() =>
+                    onSelect({ kind: "chain_edge", source: e.source, target: e.target, count: e.count })
+                  }
+                >
+                  <td className="mono">{e.source}</td>
+                  <td className="mono">{e.target}</td>
+                  <td className="mono">{num(e.count)}</td>
+                  <td>
+                    <button
+                      type="button"
+                      className={s.deckTableBtn}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        onSelect({ kind: "chain_edge", source: e.source, target: e.target, count: e.count });
+                      }}
+                    >
+                      Inspect Chain
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
       {loading && classNodesSource.length === 0 && (
-        <div className={s.lensCenterMsg}>
+        <div className={s.lensCenterMsg} role="status" aria-live="polite">
           <strong>Tracing Cross-Class Attack Chains...</strong>
           <span>Loading co-occurrence chords and fix-regression bypass links</span>
         </div>
       )}
 
       {!loading && error && classNodesSource.length === 0 && (
-        <div className={s.lensCenterMsg}>
+        <div className={`${s.lensCenterMsg} ${s.lensCenterMsgInteractive}`} role="alert">
           <strong style={{ color: "var(--kev)" }}>Attack Chains Error</strong>
           <span>{error}</span>
+          {onRetry && (
+            <button type="button" className={s.retryBtn} onClick={onRetry}>
+              Retry
+            </button>
+          )}
         </div>
       )}
 
-      {(hoverNode || hoverEdge) && tipPos && (
+      {!tableView && (hoverNode || hoverEdge) && tipPos && (
         <div className={s.tooltip} style={{ left: tipPos.left, top: tipPos.top }}>
           {hoverNode ? (
             <>
               <div className={s.tipTop}>
                 <span className={s.tipBadge}>
-                  <span className={s.sevDot} style={{ background: classColor(hoverNode.id) }} />
+                  <span className={s.sevDot} style={{ background: classColor(hoverNode.id, theme) }} />
                   CLASS NODE · {hoverNode.id}
                 </span>
                 <span>DRAG OR CLICK</span>
@@ -742,17 +858,19 @@ export default function AttackChainsLens({
         </div>
       )}
 
-      <div className={s.legendHud}>
-        <span className={s.legendItem}>
-          <span className={s.sevDot} style={{ background: "#FF622E" }} />
-          Co-occurrence Chords ({num(visibleEdges.length)})
-        </span>
-        <span className={s.legendItem}>
-          <span className={s.sevDot} style={{ background: "#5EC98B" }} />
-          Fix-Regression Bypasses ({num(chains?.total_refs ?? bypassArcs.length)})
-        </span>
-        <span>Hover any node to isolate ego network · Drag nodes to rearrange</span>
-      </div>
+      {!tableView && (
+        <div className={s.legendHud}>
+          <span className={s.legendItem}>
+            <span className={s.sevDot} style={{ background: "var(--signal)" }} />
+            Co-occurrence Chords ({num(visibleEdges.length)})
+          </span>
+          <span className={s.legendItem}>
+            <span className={s.sevDot} style={{ background: "var(--local)" }} />
+            Fix-Regression Bypasses ({num(chains?.total_refs ?? bypassArcs.length)})
+          </span>
+          <span>Hover any node to isolate ego network · Drag nodes to rearrange</span>
+        </div>
+      )}
     </div>
   );
 }

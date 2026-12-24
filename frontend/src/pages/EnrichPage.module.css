@@ -101,10 +101,119 @@
   padding: 0 18px;
   border-radius: 6px;
   background: var(--signal);
-  color: var(--bg);
+  color: var(--signal-ink);
   font-size: 0.82rem;
-  font-weight: 500;
+  font-weight: 600;
   font-variation-settings: "MONO" 0.55;
+}
+
+.modeTabs {
+  display: inline-flex;
+  background: var(--raise);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.modeTabs button {
+  height: 28px !important;
+  padding: 0 11px !important;
+  border: 0 !important;
+  background: transparent !important;
+  color: var(--dim) !important;
+  border-radius: 4px !important;
+}
+
+.modeTabs button[aria-selected="true"] {
+  background: var(--ink) !important;
+  color: var(--bg) !important;
+}
+
+.diffSlot {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.diffSlotHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.78rem;
+  color: var(--dim);
+  font-variation-settings: "MONO" 0.55;
+}
+
+.policyRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 18px;
+  padding: 8px 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+}
+
+.policyCtrl {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.72rem;
+  color: var(--dim);
+  font-variation-settings: "MONO" 0.55;
+}
+
+.policyCtrl select,
+.policyCtrl input {
+  height: 28px;
+  padding: 0 8px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: var(--ink);
+  font-size: 0.74rem;
+}
+
+.checkInline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.75rem;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.checkInline input {
+  accent-color: var(--signal);
+}
+
+.policyBanner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 10px 14px;
+  border-radius: 6px;
+  font-size: 0.82rem;
+  font-variation-settings: "MONO" 0.55;
+}
+
+.policyBanner[data-pass="true"] {
+  background: rgba(var(--local-rgb), 0.1);
+  border: 1px solid rgba(var(--local-rgb), 0.45);
+  color: var(--local);
+}
+
+.policyBanner[data-pass="false"] {
+  background: rgba(var(--kev-rgb), 0.1);
+  border: 1px solid rgba(var(--kev-rgb), 0.5);
+  color: var(--kev);
 }
 
 .runBtn:disabled {

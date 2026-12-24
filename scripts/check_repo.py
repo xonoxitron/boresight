@@ -7,15 +7,19 @@ and xonoxitron/metamorph quality gates.
 Checks performed:
   1. Governance files presence & full version parity (pyproject.toml, __init__.py,
      CHANGELOG.md, frontend/package.json, frontend/package-lock.json, Makefile,
-     deploy/Dockerfile, deploy/docker-compose.yml, deploy/boresight.service)
-  2. Secret & runtime-key hygiene (.receipt_key ignore rule, high-confidence credential scan)
+     deploy/{Dockerfile,docker-compose.yml,boresight.service,k8s-deployment.yaml},
+     packaging/homebrew/boresight.rb, flake.nix, action.yml, SECURITY.md,
+     examples/10_broad_compatibility/03_rust_arag_reader/Cargo.toml,
+     examples/10_broad_compatibility/06_docker_and_ci_quickstart.sh)
+  2. Secret, personal-path (/home/<user>, /Users/<user>) & runtime-key hygiene
   3. Oversized binary gate (> 5 MiB outside ignored runtime directories)
   4. Brand SVG XML safety & dimensions (assets/*.svg, frontend/public/favicon.svg)
   5. Brand PNG header & exact dimensions (boresight-icon.png 512x512, boresight-social-preview.png 1280x640)
-  6. JSON validity across examples/04_mcp_clients/*.json and repo JSON configs
+  6. JSON validity across examples/04_mcp_clients/*.json, docs/schemas/*.json, and repo JSON configs
   7. Relative Markdown link integrity across docs, README, AGENTS, llms.txt, SKILL.md, examples
-  8. Strict offline invariant: zero remote CDN/font URLs in frontend/src (& frontend/dist)
-     and zero forbidden outbound HTTP client imports in backend/boresight/{core,engine,api,sdk.py}
+  8. Strict offline invariant: zero remote CDN/font URLs in frontend/src, frontend/dist,
+     and /api/docs (backend/boresight/main.py), plus zero forbidden outbound HTTP client
+     imports in backend/boresight/{core,engine,api,sdk.py}
   9. Hard zero-em-dash (U+2014) typography gate across ALL tracked and workspace text files
 """
 
@@ -117,6 +121,7 @@ FORBIDDEN_CDN_MARKERS: Tuple[str, ...] = (
     "cdn.tailwindcss.com",
     "googletagmanager.com",
     "google-analytics.com",
+    "fastapi.tiangolo.com",
 )
 
 FORBIDDEN_OFFLINE_IMPORTS: Set[str] = {
@@ -153,6 +158,9 @@ EM_DASH_TEXT_EXTS: Set[str] = {
     ".toml",
     ".service",
     ".timer",
+    ".rb",
+    ".nix",
+    ".ps1",
 }
 
 EM_DASH_TEXT_NAMES: Set[str] = {
@@ -162,6 +170,24 @@ EM_DASH_TEXT_NAMES: Set[str] = {
     "pyproject.toml",
     ".gitignore",
     ".editorconfig",
+}
+
+# Dynamically constructed personal-path regex so this gate never matches itself.
+PERSONAL_PATH_RE: re.Pattern[str] = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:/" + "home|/" + "Users)/([A-Za-z0-9._-]+)"
+)
+ALLOWED_PLACEHOLDER_USERS: Set[str] = {
+    "user",
+    "username",
+    "you",
+    "youruser",
+    "your-user",
+    "analyst",
+    "operator",
+    "runner",
+    "ci",
+    "boresight",
+    "example",
 }
 
 # Construct regexes dynamically so this audit script never triggers its own secret scan.
@@ -264,13 +290,46 @@ class RepoAuditor:
             "deploy/boresight.service": _regex_ver(
                 "deploy/boresight.service", r"^Description=Boresight v([0-9]+\.[0-9]+\.[0-9]+)\b"
             ),
+            "deploy/k8s-deployment.yaml": _regex_ver(
+                "deploy/k8s-deployment.yaml", r'app\.kubernetes\.io/version:\s*"([0-9]+\.[0-9]+\.[0-9]+)"'
+            ),
+            "packaging/homebrew/boresight.rb": _regex_ver(
+                "packaging/homebrew/boresight.rb", r'^\s*version\s+"([0-9]+\.[0-9]+\.[0-9]+)"'
+            ),
+            "flake.nix": _regex_ver(
+                "flake.nix", r'^\s*version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)";'
+            ),
+            "action.yml": _regex_ver(
+                "action.yml", r'boresight-version:[\s\S]{0,240}?default:\s*"([0-9]+\.[0-9]+\.[0-9]+)"'
+            ),
+            "examples/10_broad_compatibility/03_rust_arag_reader/Cargo.toml": _regex_ver(
+                "examples/10_broad_compatibility/03_rust_arag_reader/Cargo.toml",
+                r'^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"',
+            ),
+            "examples/10_broad_compatibility/06_docker_and_ci_quickstart.sh": _regex_ver(
+                "examples/10_broad_compatibility/06_docker_and_ci_quickstart.sh",
+                r'^IMAGE_TAG="boresight:([0-9]+\.[0-9]+\.[0-9]+)-local"',
+            ),
         }
         missing = [k for k, v in versions.items() if v is None]
         if missing:
             self.err(f"version missing in manifests ({', '.join(missing)}): {versions}")
         elif len(set(versions.values())) != 1:
             self.err(f"version mismatch across manifests: {versions}")
-        self.stats["version_manifests_checked"] = len(versions)
+        else:
+            canonical = next(iter(versions.values()))
+            assert canonical is not None
+            major_minor = ".".join(canonical.split(".")[:2])
+            sec_mm = _regex_ver(
+                "SECURITY.md", r"^\|\s*`([0-9]+\.[0-9]+)\.x`\s*/\s*`main`\s*\|\s*Yes\s*\|"
+            )
+            if sec_mm is None:
+                self.err("SECURITY.md missing active supported version row (`X.Y.x` / `main` | Yes)")
+            elif sec_mm != major_minor:
+                self.err(
+                    f"SECURITY.md active version series '{sec_mm}.x' does not match canonical version '{canonical}'"
+                )
+        self.stats["version_manifests_checked"] = len(versions) + 1
 
     def check_secrets_and_sizes(self) -> None:
         scanned = 0
@@ -298,6 +357,14 @@ class RepoAuditor:
                 if pat.search(text):
                     self.err(f"possible {kind} detected in {rel}")
 
+            for lineno, line in enumerate(text.splitlines(), 1):
+                for m in PERSONAL_PATH_RE.finditer(line):
+                    user = m.group(1)
+                    if user.lower() not in ALLOWED_PLACEHOLDER_USERS:
+                        self.err(
+                            f"personal filesystem path leak '{m.group(0)}' detected in {rel}:{lineno}"
+                        )
+
         # If git is initialized at ROOT, also verify the git index holds zero secret/data files.
         if (ROOT / ".git").exists():
             try:
@@ -308,7 +375,7 @@ class RepoAuditor:
                 )
                 for line in out.splitlines():
                     if re.search(
-                        r"(^|/)\.receipt_key$|^data/|\.db(-wal|-shm)?$|\.gguf$|\.onnx$|\.asml$|\.aspx$",
+                        r"(^|/)\.receipt_key$|(^|/)\.receipt_keys\.json$|^data/|\.db(-wal|-shm)?$|\.gguf$|\.onnx$|\.asml$|\.aspx$|\.so$|\.dylib$|\.dll$",
                         line,
                     ):
                         self.err(f"forbidden runtime/secret artifact tracked in git index: {line}")
@@ -518,6 +585,22 @@ class RepoAuditor:
                 for marker in FORBIDDEN_CDN_MARKERS:
                     if marker in text:
                         self.err(f"forbidden external CDN/font reference '{marker}' in {f.relative_to(ROOT)}")
+
+        # 1b. Audit /api/docs server wiring in backend/boresight/main.py for zero external CDNs
+        main_py = ROOT / "backend" / "boresight" / "main.py"
+        if main_py.exists():
+            main_text = main_py.read_text(encoding="utf-8", errors="ignore")
+            main_lower = main_text.lower()
+            for marker in FORBIDDEN_CDN_MARKERS:
+                if marker in main_lower:
+                    self.err(
+                        f"forbidden external CDN reference '{marker}' in backend/boresight/main.py (/api/docs)"
+                    )
+            if re.search(r'\b(?:docs_url|redoc_url)\s*=\s*["\'][^"\']+["\']', main_text):
+                self.err(
+                    "FastAPI default CDN docs_url/redoc_url enabled in backend/boresight/main.py; "
+                    "must set docs_url=None and redoc_url=None to enforce zero-CDN /api/docs"
+                )
 
         # 2. Offline backend AST import audit (zero outbound HTTP clients in runtime modules)
         offline_targets: List[Path] = []

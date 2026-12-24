@@ -1,6 +1,6 @@
 [package]
 name = "boresight-arag-reader"
-version = "0.2.0"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 description = "Zero-dependency Rust ARAG v1 binary vector reader, FIPS 180-4 SHA-256 verifier, and Int8 cosine top-K search for Boresight"

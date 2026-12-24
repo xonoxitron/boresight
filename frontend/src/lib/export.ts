@@ -2,13 +2,18 @@ import { money, num } from "./format";
 import type {
   AgentMessageRecord,
   AgentSessionSummary,
+  CustomDoc,
   CveDetail,
   DeckSelection,
+  EnrichedFinding,
   ReceiptRecord,
   ReportDetail,
+  ReportListItem,
   SemanticCluster,
+  SemanticMapPoint,
   SemanticNeighborNode,
   TriageResponse,
+  TriageTemplate,
 } from "./types";
 
 /** Copy arbitrary text to the clipboard with an offline execCommand fallback. */
@@ -54,6 +59,170 @@ export function downloadText(filename: string, content: string, mime = "text/mar
 
 export function downloadJson(filename: string, data: unknown) {
   downloadText(filename, JSON.stringify(data, null, 2) + "\n", "application/json;charset=utf-8");
+}
+
+/** RFC 4180 CSV encoder with formula-injection hardening for spreadsheet safety. */
+export function csvEscapeCell(val: unknown): string {
+  if (val === null || val === undefined) return "";
+  let s = String(val);
+  // Neutralize spreadsheet formula triggers (=, +, -, @, tab, cr) safely when prefixed
+  if (/^[=+\-@\t\r]/.test(s)) {
+    s = "'" + s;
+  }
+  if (/[",\r\n]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+export function toCsv(headers: string[], rows: unknown[][]): string {
+  const head = headers.map(csvEscapeCell).join(",");
+  const body = rows.map((row) => row.map(csvEscapeCell).join(","));
+  return [head, ...body].join("\r\n") + "\r\n";
+}
+
+export function downloadCsv(filename: string, headers: string[], rows: unknown[][]) {
+  downloadText(filename, toCsv(headers, rows), "text/csv;charset=utf-8");
+}
+
+export function buildEnrichCsv(findings: EnrichedFinding[]): string {
+  const headers = [
+    "Priority",
+    "KEV",
+    "Title",
+    "Target",
+    "Severity",
+    "CVE",
+    "CWE",
+    "Class",
+    "EPSS_Pct",
+    "CVSS",
+    "Est_Median_Bounty_USD",
+    "H1_Precedents",
+    "Nuclei_Command",
+  ];
+  const rows = findings.map((f) => [
+    f.priority,
+    f.kev ? "YES" : "NO",
+    f.title,
+    f.target || "",
+    f.severity || "",
+    f.cve_id || "",
+    f.cwe_id || "",
+    f.vuln_class || "",
+    f.epss != null ? (f.epss * 100).toFixed(2) : "",
+    f.cvss != null ? f.cvss.toFixed(1) : "",
+    f.empirical_median_bounty_usd != null ? Math.round(f.empirical_median_bounty_usd) : "",
+    f.h1_precedents.length,
+    f.nuclei_cmd || "",
+  ]);
+  return toCsv(headers, rows);
+}
+
+export function buildReportsCsv(reports: ReportListItem[]): string {
+  const headers = [
+    "ID",
+    "Title",
+    "Program",
+    "Severity",
+    "Weakness",
+    "CWE",
+    "CVSS",
+    "Bounty_USD",
+    "Votes",
+    "Status",
+    "Disclosed_At",
+  ];
+  const rows = reports.map((r) => [
+    r.id,
+    r.title,
+    r.program_name || r.program || "",
+    r.severity || "",
+    r.weakness || r.weakness_guess || "",
+    r.cwe_id || "",
+    r.cvss_score != null ? r.cvss_score.toFixed(1) : "",
+    r.bounty ?? "",
+    r.votes ?? 0,
+    r.substate || "",
+    r.disclosed_at || "",
+  ]);
+  return toCsv(headers, rows);
+}
+
+export function buildNotesCsv(docs: CustomDoc[]): string {
+  const headers = ["Slug", "Title", "Program", "Class", "Severity", "Tags", "Updated_At", "Content"];
+  const rows = docs.map((d) => [
+    d.slug,
+    d.title,
+    d.program || "",
+    d.vuln_class || "",
+    d.severity || "",
+    d.tags.join("; "),
+    d.updated_at || d.created_at || "",
+    d.content,
+  ]);
+  return toCsv(headers, rows);
+}
+
+export function buildNotesBundleMarkdown(docs: CustomDoc[]): string {
+  const lines: string[] = [
+    "# Boresight Private Research Notes Export",
+    "",
+    `- **Total Notes**: ${docs.length}`,
+    `- **Exported**: ${new Date().toISOString()}`,
+    "",
+  ];
+  for (const d of docs) {
+    lines.push(`---`, "", `## ${d.title} (\`${d.slug}\`)`, "");
+    const meta: string[] = [];
+    if (d.program) meta.push(`Program: ${d.program}`);
+    if (d.vuln_class) meta.push(`Class: ${d.vuln_class}`);
+    if (d.severity) meta.push(`Severity: ${d.severity}`);
+    if (d.tags.length) meta.push(`Tags: ${d.tags.join(", ")}`);
+    if (meta.length) lines.push(`*${meta.join(" · ")}*`, "");
+    lines.push(d.content.trim(), "");
+  }
+  return lines.join("\n") + "\n";
+}
+
+export function buildLassoMarkdown(points: SemanticMapPoint[]): string {
+  const reports = points.filter((pt) => pt.kind === 0);
+  const lateral = points.filter((pt) => pt.kind === 1);
+  const kevs = points.filter((pt) => pt.kind === 2);
+  const totalBounty = reports.reduce((acc, pt) => acc + (pt.bounty || 0), 0);
+  const byClass = new Map<string, number>();
+  for (const pt of points) {
+    byClass.set(pt.clsId, (byClass.get(pt.clsId) || 0) + 1);
+  }
+  const topClasses = [...byClass.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8);
+  const lines: string[] = [
+    "# Boresight Semantic Atlas Lasso Selection",
+    "",
+    `- **Selected Points**: ${num(points.length)} (${num(reports.length)} H1 reports, ${num(lateral.length)} lateral refs, ${num(kevs.length)} CISA KEV CVEs)`,
+    `- **Combined Disclosed Bounties**: ${money(totalBounty) || "$0"}`,
+    "",
+    "## Class Breakdown",
+    "",
+    ...topClasses.map(([cid, cnt]) => `- **${cid}**: ${num(cnt)}`),
+    "",
+  ];
+  if (kevs.length > 0) {
+    lines.push("## Selected CISA KEV CVEs", "");
+    kevs.slice(0, 20).forEach((k) => lines.push(`- **${k.id}**: ${k.title}`));
+    lines.push("");
+  }
+  if (reports.length > 0) {
+    lines.push("## Top Selected Disclosed Reports", "");
+    const sorted = [...reports].sort((a, b) => (b.bounty || 0) - (a.bounty || 0) || b.votes - a.votes);
+    sorted.slice(0, 25).forEach((r) => {
+      lines.push(
+        `- **#${r.id}** (${r.prog || "H1"} · ${r.clsId}${r.bounty ? ` · ${money(r.bounty)}` : ""}): ${r.title}`,
+      );
+    });
+    lines.push("");
+  }
+  lines.push("---", "*Exported locally from Boresight Semantic Vector Atlas (100% offline).*");
+  return lines.join("\n") + "\n";
 }
 
 export function safeSlug(raw: string): string {
@@ -146,19 +315,76 @@ export function buildSessionMarkdown(
 }
 
 export function buildTriageDraftFallback(
-  input: { title: string; description: string; program?: string; weakness?: string; severity_claim?: string },
+  input: {
+    title: string;
+    description: string;
+    program?: string;
+    weakness?: string;
+    severity_claim?: string;
+    cvss_vector?: string;
+    cvss_score?: number;
+    template?: TriageTemplate;
+  },
   result: TriageResponse,
 ): string {
+  const tpl = input.template || "h1";
+  const title = input.title.trim() || "Vulnerability Report Draft";
+  const prog = input.program?.trim() || "Unspecified";
+  const cwe = result.predicted_cwe ? ` (${result.predicted_cwe})` : "";
+  const cvssLine = input.cvss_vector
+    ? `${input.cvss_score != null ? `${input.cvss_score.toFixed(1)} ` : ""}(\`${input.cvss_vector}\`)`
+    : null;
+
   const lines: string[] = [];
-  lines.push(`# ${input.title.trim() || "Vulnerability Report Draft"}`);
+
+  if (tpl === "jira") {
+    lines.push(`h1. [SECURITY/${result.predicted_severity.toUpperCase()}] ${title}`);
+    lines.push("");
+    lines.push(`* *Target / Program*: ${prog}`);
+    lines.push(`* *Classification*: ${result.predicted_class}${cwe}`);
+    lines.push(`* *Severity*: ${result.predicted_severity.toUpperCase()}${cvssLine ? ` | CVSS: ${cvssLine}` : ""}`);
+    lines.push(`* *Triage Risk*: Duplicate ${Math.round(result.duplicate_risk * 100)}% / Informative ${Math.round(result.informative_risk * 100)}%`);
+    lines.push("", "h2. Technical Reproduction", "", input.description.trim());
+    if (result.impact_strengthening_steps.length > 0) {
+      lines.push("", "h2. Impact & Verification Checklist", "");
+      result.impact_strengthening_steps.forEach((step, idx) => lines.push(`# ${step} (Step ${idx + 1})`));
+    }
+    return lines.join("\n") + "\n";
+  }
+
+  if (tpl === "ghsa") {
+    lines.push(`# Security Advisory: ${title}`);
+    lines.push("");
+    lines.push(`### Summary`);
+    lines.push(`- **Affected Package / Target**: ${prog}`);
+    lines.push(`- **Weakness**: ${result.predicted_class}${cwe}`);
+    lines.push(`- **Severity**: ${result.predicted_severity.toUpperCase()}${cvssLine ? ` (${cvssLine})` : ""}`);
+    lines.push("", "### Details & Proof of Concept", "", input.description.trim());
+    if (result.impact_strengthening_steps.length > 0) {
+      lines.push("", "### Impact & Mitigation Verification", "");
+      result.impact_strengthening_steps.forEach((step) => lines.push(`- ${step}`));
+    }
+    return lines.join("\n") + "\n";
+  }
+
+  const headerTag =
+    tpl === "bugcrowd"
+      ? "Bugcrowd VRT Submission Draft"
+      : tpl === "intigriti"
+        ? "Intigriti Submission Draft"
+        : "HackerOne Submission Draft";
+
+  lines.push(`# ${title}`);
   lines.push("");
-  lines.push(`- **Program**: ${input.program?.trim() || "Unspecified"}`);
-  lines.push(`- **Predicted Class**: ${result.predicted_class}${result.predicted_cwe ? ` (${result.predicted_cwe})` : ""}`);
+  lines.push(`> **Template**: ${headerTag}`);
+  lines.push(`- **Program**: ${prog}`);
+  lines.push(`- **Predicted Class**: ${result.predicted_class}${cwe}`);
   lines.push(`- **Predicted Severity**: ${result.predicted_severity}`);
+  if (cvssLine) lines.push(`- **CVSS 3.1**: ${cvssLine}`);
   lines.push(`- **Duplicate Risk**: ${Math.round(result.duplicate_risk * 100)}%`);
   lines.push(`- **Informative Risk**: ${Math.round(result.informative_risk * 100)}%`);
   lines.push("");
-  lines.push("## Technical Summary", "", input.description.trim());
+  lines.push("## Technical Summary & Reproduction", "", input.description.trim());
   if (result.impact_strengthening_steps.length > 0) {
     lines.push("", "## Impact & Proof-of-Concept Checklist", "");
     result.impact_strengthening_steps.forEach((step, idx) => {
@@ -186,6 +412,13 @@ export function buildRailMarkdown(opts: {
 }): { filename: string; content: string } | null {
   const { selection, reportDetail, neighbors, cveDetail, cluster } = opts;
   if (!selection) return null;
+
+  if (selection.kind === "lasso") {
+    return {
+      filename: `boresight-lasso-${selection.points.length}-items.md`,
+      content: buildLassoMarkdown(selection.points),
+    };
+  }
 
   if (selection.kind === "report") {
     if (reportDetail) {

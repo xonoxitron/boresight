@@ -1,4 +1,7 @@
-/* Boresight Canonical Color & Instrument Tokens (docs/BRANDING.md §3.1) */
+/* Boresight Canonical Color & Instrument Tokens (docs/BRANDING.md §3.1)
+ * Calibrated for WCAG 2.1 AA (>= 4.5:1 text contrast across --bg, --panel, --raise)
+ * in both Dark Obsidian and Light Archival Vellum themes.
+ */
 :root {
   --bg: #11110e;
   --panel: #171612;
@@ -7,14 +10,16 @@
   --line-hi: #4d4839;
   --line-subtle: #26231b;
   --ink: #efe6d0;
-  --dim: #918a77;
+  --dim: #9c9582;
   --signal: #ff622e;
+  --signal-ink: #11110e;
   --hot: #ff622e;
-  --kev: #ff3b30;
+  --kev: #ff574d;
   --kev-ink: #ffb8b3;
-  --red: #ff3b30;
+  --red: #ff574d;
   --amber: #e6a83a;
   --local: #5ec98b;
+  --local-ink: #11110e;
 
   /* RGB triplets for canvas & alpha layers */
   --bg-rgb: 17, 17, 14;
@@ -23,17 +28,17 @@
   --line-rgb: 50, 47, 37;
   --ink-rgb: 239, 230, 208;
   --signal-rgb: 255, 98, 46;
-  --kev-rgb: 255, 59, 48;
+  --kev-rgb: 255, 87, 77;
   --amber-rgb: 230, 168, 58;
   --local-rgb: 94, 201, 139;
   --shadow-rgb: 0, 0, 0;
 
-  /* Severity & CVE risk scale */
-  --sev-0: #696354;
-  --sev-1: #918a77;
+  /* Severity & CVE risk scale (>= 4.5:1 AA on --bg/--panel/--raise) */
+  --sev-0: #8d8674;
+  --sev-1: #a19a87;
   --sev-2: #e6a83a;
   --sev-3: #ff622e;
-  --sev-4: #ff3b30;
+  --sev-4: #ff574d;
 
   /* Typography */
   --font-sans: "Recursive", ui-sans-serif, system-ui, -apple-system, sans-serif;
@@ -42,42 +47,44 @@
   color-scheme: dark;
 }
 
-/* Warm Archival Vellum Optical Light Theme (docs/BRANDING.md §3.1 Light Mode) */
+/* Warm Archival Vellum Optical Light Theme (WCAG 2.1 AA >= 5.0:1 across all surfaces) */
 :root[data-theme="light"] {
   --bg: #f6f4ed;
   --panel: #efece2;
   --raise: #e5e0d2;
-  --line: #d4cdbc;
-  --line-hi: #aba28d;
+  --line: #cfc8b6;
+  --line-hi: #9a917c;
   --line-subtle: #e0dacb;
   --ink: #151411;
-  --dim: #5e594c;
-  --signal: #d94616;
-  --hot: #d94616;
-  --kev: #c62820;
-  --kev-ink: #8f1b15;
-  --red: #c62820;
-  --amber: #9e6809;
-  --local: #1b7a4a;
+  --dim: #524d42;
+  --signal: #a83008;
+  --signal-ink: #ffffff;
+  --hot: #a83008;
+  --kev: #a41c16;
+  --kev-ink: #7e1510;
+  --red: #a41c16;
+  --amber: #754a03;
+  --local: #125c35;
+  --local-ink: #ffffff;
 
   /* RGB triplets for canvas & alpha layers */
   --bg-rgb: 246, 244, 237;
   --panel-rgb: 239, 236, 226;
   --raise-rgb: 229, 224, 210;
-  --line-rgb: 212, 205, 188;
+  --line-rgb: 207, 200, 182;
   --ink-rgb: 21, 20, 17;
-  --signal-rgb: 217, 70, 22;
-  --kev-rgb: 198, 40, 32;
-  --amber-rgb: 158, 104, 9;
-  --local-rgb: 27, 122, 74;
+  --signal-rgb: 168, 48, 8;
+  --kev-rgb: 164, 28, 22;
+  --amber-rgb: 117, 74, 3;
+  --local-rgb: 18, 92, 53;
   --shadow-rgb: 21, 20, 17;
 
-  /* Severity & CVE risk scale calibrated for archival vellum contrast */
-  --sev-0: #787264;
-  --sev-1: #5e594c;
-  --sev-2: #a86c08;
-  --sev-3: #d94616;
-  --sev-4: #c62820;
+  /* Severity & CVE risk scale calibrated for archival vellum WCAG 2.1 AA contrast */
+  --sev-0: #555045;
+  --sev-1: #524d42;
+  --sev-2: #754a03;
+  --sev-3: #a83008;
+  --sev-4: #a41c16;
 
   color-scheme: light;
 }

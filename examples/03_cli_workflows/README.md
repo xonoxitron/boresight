@@ -19,7 +19,7 @@ Every script forces `BORESIGHT_OFFLINE=1` and reads `data/boresight.db` safely w
 
 ## Quick Copy-Paste Commands
 
-Run from the repository root (`/home/matteo/Development/cyber-asmie`):
+Run from the repository root (`/path/to/boresight`):
 
 ```bash
 ./examples/03_cli_workflows/bug_bounty_hunt.sh --program Shopify --focus "SSRF webhook"

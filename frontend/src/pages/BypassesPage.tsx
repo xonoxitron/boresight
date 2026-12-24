@@ -12,20 +12,20 @@ export default function BypassesPage() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    let live = true;
-    getBypasses()
+    const ctrl = new AbortController();
+    getBypasses(ctrl.signal)
       .then((res) => {
-        if (live) setData(res);
+        if (!ctrl.signal.aborted) setData(res);
       })
-      .catch(() => {
-        if (live) setData({ total: 0, defences: [] });
+      .catch((err) => {
+        if (!ctrl.signal.aborted && (err as Error)?.name !== "AbortError") {
+          setData({ total: 0, defences: [] });
+        }
       })
       .finally(() => {
-        if (live) setLoading(false);
+        if (!ctrl.signal.aborted) setLoading(false);
       });
-    return () => {
-      live = false;
-    };
+    return () => ctrl.abort();
   }, []);
 
   return (

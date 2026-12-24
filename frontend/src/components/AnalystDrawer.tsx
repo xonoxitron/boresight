@@ -36,6 +36,8 @@ export default function AnalystDrawer({
   const abortRef = useRef<AbortController | null>(null);
   const feedRef = useRef<HTMLDivElement>(null);
 
+  const llmUnavailable = Boolean(health && health.asmie && !health.asmie.available);
+
   useEffect(() => {
     feedRef.current?.scrollTo({ top: feedRef.current.scrollHeight, behavior: "smooth" });
   }, [messages, statusText]);
@@ -73,10 +75,16 @@ export default function AnalystDrawer({
   const send = async (promptText: string) => {
     const q = promptText.trim();
     if (!q || streaming) return;
+    if (llmUnavailable) {
+      setError(
+        "Embedder-Only Mode active: local GGUF LLM is not loaded. Provision with `boresight models pull` or use Deterministic Triage / Hybrid Search.",
+      );
+      return;
+    }
     setError(null);
     setInput("");
     setStreaming(true);
-    setStatusText(mode === "agent" ? "Initializing ASMIE v0.4.0 ReAct planner…" : "Retrieving hybrid RRF context…");
+    setStatusText(mode === "agent" ? "Initializing ASMIE v0.4.0 ReAct planner..." : "Retrieving hybrid RRF context...");
 
     const contextualPrompt = context
       ? `[Atlas Context: ${context.label}] ${q}`
@@ -126,13 +134,13 @@ export default function AnalystDrawer({
               typeof d === "string"
                 ? d
                 : d?.phase === "planning"
-                  ? `Planning step ${d.step}/${d.max_steps}…`
+                  ? `Planning step ${d.step}/${d.max_steps}...`
                   : d?.phase === "synthesizing"
-                    ? `Synthesizing from ${d.steps_completed ?? 0} tool calls…`
-                    : String(d?.message ?? d?.status ?? "Working…");
+                    ? `Synthesizing from ${d.steps_completed ?? 0} tool calls...`
+                    : String(d?.message ?? d?.status ?? "Working...");
             setStatusText(msg);
           } else if (ev.event === "context") {
-            setStatusText(`Grounded with ${Array.isArray(d?.hits) ? d.hits.length : "local"} corpus passages…`);
+            setStatusText(`Grounded with ${Array.isArray(d?.hits) ? d.hits.length : "local"} corpus passages...`);
           } else if (ev.event === "tool_call") {
             const step: AgentToolStep = {
               id: String(d?.tool_call_id ?? d?.call_id ?? d?.id ?? `${Date.now()}-${Math.random()}`),
@@ -141,7 +149,7 @@ export default function AnalystDrawer({
               rationale: d?.rationale,
               status: "running",
             };
-            setStatusText(`Calling ${step.tool}…`);
+            setStatusText(`Calling ${step.tool}...`);
             updateLast((m) => ({ ...m, steps: [...(m.steps || []), step] }));
           } else if (ev.event === "tool_result") {
             const rcpt: ReceiptRecord | null = d?.receipt
@@ -176,7 +184,7 @@ export default function AnalystDrawer({
           } else if (ev.event === "token") {
             const chunk = typeof d === "string" ? d : String(d?.text ?? d?.token ?? d?.delta ?? "");
             if (chunk) {
-              setStatusText("Streaming from ASMIE v0.4.0…");
+              setStatusText("Streaming from ASMIE v0.4.0...");
               updateLast((m) => ({ ...m, content: m.content + chunk }));
             }
           } else if (ev.event === "done") {
@@ -219,13 +227,20 @@ export default function AnalystDrawer({
       className={`${s.drawer} ${open ? s.open : ""}`}
       aria-label="Local ASMIE Analyst Drawer"
       aria-hidden={!open}
+      inert={!open}
     >
       <div className={s.header}>
         <div className={s.titleGroup}>
           <strong>Local Analyst</strong>
-          <small>
-            ● {health?.asmie?.model_id || "ASMIE v0.4.0"} · {health?.asmie?.isa || "AVX2-FMA"} · 0 CLOUD
-          </small>
+          {llmUnavailable ? (
+            <small className={s.amberTelemetry}>
+              ▲ Embedder-Only · Local GGUF unavailable (0 CLOUD)
+            </small>
+          ) : (
+            <small>
+              ● {health?.asmie?.model_id || "ASMIE v0.4.0"} · {health?.asmie?.isa || "AVX2-FMA"} · 0 CLOUD
+            </small>
+          )}
         </div>
         <div className={s.headBtns}>
           <Link to={workbenchUrl}>Full Workbench →</Link>
@@ -234,6 +249,14 @@ export default function AnalystDrawer({
           </button>
         </div>
       </div>
+
+      {llmUnavailable && (
+        <div className={s.degradedBar} role="status">
+          Freeform LLM chat requires a local GGUF model (<code>boresight models pull</code>). Hybrid
+          search, <Link to="/triage">Deterministic Triage</Link>, and <Link to="/enrich">Scanner Enricher</Link>{" "}
+          remain 100% active offline.
+        </div>
+      )}
 
       {context && (
         <div className={s.ctxBar}>
@@ -245,7 +268,7 @@ export default function AnalystDrawer({
 
       <div className={s.quickChips}>
         {quickPrompts.map((p) => (
-          <button key={p} type="button" onClick={() => send(p)} disabled={streaming}>
+          <button key={p} type="button" onClick={() => send(p)} disabled={streaming || llmUnavailable}>
             {p}
           </button>
         ))}
@@ -254,7 +277,7 @@ export default function AnalystDrawer({
       <div className={s.feed} ref={feedRef}>
         {messages.length === 0 && (
           <p style={{ color: "var(--dim)", fontSize: "0.85rem", margin: 0 }}>
-            Ask ASMIE anything about the currently selected node without leaving the radial dial. Every tool
+            Ask ASMIE anything about the currently selected node without leaving the Command Deck. Every tool
             invocation executes against local SQLite + Int8 vectors and emits a verifiable HMAC-SHA256 receipt.
           </p>
         )}
@@ -286,14 +309,22 @@ export default function AnalystDrawer({
                   </div>
                 )}
                 <div className={s.assistantBubble}>
-                  {m.content ? <Writeup linkifyCitations>{m.content}</Writeup> : streaming && idx === messages.length - 1 ? "…" : null}
+                  {m.content ? <Writeup linkifyCitations>{m.content}</Writeup> : streaming && idx === messages.length - 1 ? "..." : null}
                 </div>
               </>
             )}
           </div>
         ))}
-        {statusText && <div className={s.statusLine}>▸ {statusText}</div>}
-        {error && <div className={s.errLine}>{error}</div>}
+        {statusText && (
+          <div className={s.statusLine} aria-live="polite">
+            ▸ {statusText}
+          </div>
+        )}
+        {error && (
+          <div className={s.errLine} role="alert">
+            {error}
+          </div>
+        )}
       </div>
 
       <form
@@ -312,8 +343,13 @@ export default function AnalystDrawer({
               send(input);
             }
           }}
-          placeholder="Ask ASMIE about this dial target… (Enter to send)"
-          disabled={streaming}
+          placeholder={
+            llmUnavailable
+              ? "Local GGUF model not loaded (Embedder-Only Mode)..."
+              : "Ask ASMIE about this target... (Enter to send)"
+          }
+          disabled={streaming || llmUnavailable}
+          aria-label="Prompt for local ASMIE analyst"
         />
         <div className={s.compBar}>
           <div className={s.modeToggle} role="group" aria-label="Inference mode">
@@ -341,7 +377,7 @@ export default function AnalystDrawer({
               Stop
             </button>
           ) : (
-            <button type="submit" className={s.sendBtn} disabled={!input.trim()}>
+            <button type="submit" className={s.sendBtn} disabled={!input.trim() || llmUnavailable}>
               Send
             </button>
           )}

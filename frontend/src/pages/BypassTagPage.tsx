@@ -11,6 +11,7 @@ import p from "@/styles/plain.module.css";
 export default function BypassTagPage() {
   const { tag } = useParams();
   const tagId = decodeURIComponent(tag || "");
+  const [limit, setLimit] = useState(100);
   const [data, setData] = useState<{
     id: string;
     name: string;
@@ -19,24 +20,33 @@ export default function BypassTagPage() {
     rows: ReportListItem[];
   } | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
 
   useEffect(() => {
-    let live = true;
-    setLoading(true);
-    getBypassTag(tagId, 100)
+    setLimit(100);
+  }, [tagId]);
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    if (limit === 100) setLoading(true);
+    else setLoadingMore(true);
+
+    getBypassTag(tagId, limit, ctrl.signal)
       .then((res) => {
-        if (live) setData(res);
+        if (!ctrl.signal.aborted) setData(res);
       })
-      .catch(() => {
-        if (live) setData(null);
+      .catch((err) => {
+        if ((err as Error)?.name === "AbortError") return;
+        if (!ctrl.signal.aborted) setData(null);
       })
       .finally(() => {
-        if (live) setLoading(false);
+        if (!ctrl.signal.aborted) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
       });
-    return () => {
-      live = false;
-    };
-  }, [tagId]);
+    return () => ctrl.abort();
+  }, [tagId, limit]);
 
   return (
     <Sheet here="bypasses" className={`${p.page} ${p.wide}`}>
@@ -64,7 +74,20 @@ export default function BypassTagPage() {
       ) : !data || data.rows.length === 0 ? (
         <div className={p.emptyState}>No reports tagged under "{tagId}" yet.</div>
       ) : (
-        <ReportList rows={data.rows} />
+        <>
+          <ReportList rows={data.rows} />
+          {data.rows.length >= limit && limit < 250 && (
+            <div className={p.acts} style={{ marginTop: 18 }}>
+              <button
+                type="button"
+                disabled={loadingMore}
+                onClick={() => setLimit((n) => Math.min(250, n + 100))}
+              >
+                {loadingMore ? "Loading more..." : "Load more bypass reports"}
+              </button>
+            </div>
+          )}
+        </>
       )}
     </Sheet>
   );

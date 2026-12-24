@@ -30,7 +30,12 @@ import time
 from typing import Any, Dict, List
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-ASMIE_LIB = REPO_ROOT / "asmie" / "build" / "libasmie.so"
+if str(REPO_ROOT / "backend") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "backend"))
+
+from boresight.config import _resolve_asmie_lib
+
+ASMIE_LIB = _resolve_asmie_lib(REPO_ROOT)
 ASMIE_PY_DIR = REPO_ROOT / "asmie" / "bindings" / "python"
 MODEL_GGUF = REPO_ROOT / "data" / "models" / "llm" / "qwen2.5-coder-3b-instruct-q4_0.gguf"
 TOKENIZER_JSON = REPO_ROOT / "data" / "models" / "llm" / "qwen2.5-coder-3b-instruct.tokenizer.json"
@@ -43,7 +48,7 @@ DEMO_ENUM_REPORT_IDS = [341876, 827052, 470520, 737140, 921780, 403417]
 
 
 def load_reports(db_path: Path, report_ids: List[int]) -> Dict[int, Dict[str, Any]]:
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
         qmarks = ",".join("?" for _ in report_ids)

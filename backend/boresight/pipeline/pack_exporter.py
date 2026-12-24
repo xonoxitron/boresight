@@ -1,12 +1,15 @@
-"""360° Portable Knowledge Pack exporter, verifier & importer (`data/portable/`).
+"""360-degree Portable Knowledge Pack exporter, verifier, importer & full-state backup (`data/portable/`).
 
 Exports a self-contained, zero-lock-in Boresight Knowledge Pack consumable by
 Python, Node/TS (`node:sqlite`), C/ASMIE (`examples/19/local_rag.c`), Rust, Go,
 WASM, DuckDB, FAISS, LanceDB, or HuggingFace Datasets:
 
   <pack_dir>/
-  ├── manifest.json                   # SHA-256 of EVERY file, schema/model/row stats
-  ├── boresight.db                    # Clean VACUUM'd SQLite (journal_mode=DELETE)
+  ├── manifest.json                   # SHA-256 of EVERY file, schema/model/row/asset stats
+  ├── boresight.db                    # Clean VACUUM'd SQLite (journal_mode=DELETE, full canonical indexes)
+  ├── assets/
+  │   ├── subdomains/<handle>.txt.gz  # Bundled Chaos attack surfaces (when include_assets=True)
+  │   └── logos/<program>.<ext>       # Bundled offline program logos (when include_assets=True)
   ├── jsonl/
   │   ├── reports.jsonl.gz
   │   ├── sections.jsonl.gz
@@ -40,9 +43,11 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import gzip
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import struct
@@ -50,7 +55,7 @@ import tarfile
 import tempfile
 import time
 import zipfile
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -76,6 +81,299 @@ FTS_TABLES: Tuple[str, ...] = (
 )
 
 VECTOR_SCOPES_PUBLIC: Tuple[str, ...] = ("reports", "sections", "techniques", "cves")
+
+MAX_IMPORT_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety cap on uncompressed extraction
+MAX_IMPORT_ARCHIVE_FILES = 50_000
+_STREAM_CHUNK_BYTES = 64 * 1024
+
+_LOGO_EXTENSIONS: frozenset[str] = frozenset(
+    {".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".bmp", ".avif", ".svg"}
+)
+
+# Canonical fallback index catalog (merged with live `db/schema.sql` parsing).
+_FALLBACK_CANONICAL_INDEXES: Tuple[Tuple[str, str, str], ...] = (
+    ("reports_weakness", "reports", "CREATE INDEX IF NOT EXISTS reports_weakness ON reports(weakness)"),
+    (
+        "reports_weakness_eff",
+        "reports",
+        "CREATE INDEX IF NOT EXISTS reports_weakness_eff ON reports(COALESCE(weakness, NULLIF(weakness_guess, '')))",
+    ),
+    ("reports_disclosed", "reports", "CREATE INDEX IF NOT EXISTS reports_disclosed ON reports(disclosed_at)"),
+    ("reports_votes", "reports", "CREATE INDEX IF NOT EXISTS reports_votes ON reports(votes DESC, id DESC)"),
+    ("reports_bounty", "reports", "CREATE INDEX IF NOT EXISTS reports_bounty ON reports(bounty DESC, votes DESC)"),
+    ("reports_program", "reports", "CREATE INDEX IF NOT EXISTS reports_program ON reports(COALESCE(program_name, program))"),
+    ("reports_handle", "reports", "CREATE INDEX IF NOT EXISTS reports_handle ON reports(lower(program))"),
+    ("reports_substate", "reports", "CREATE INDEX IF NOT EXISTS reports_substate ON reports(substate)"),
+    ("reports_severity", "reports", "CREATE INDEX IF NOT EXISTS reports_severity ON reports(severity)"),
+    ("reports_cwe", "reports", "CREATE INDEX IF NOT EXISTS reports_cwe ON reports(cwe_id)"),
+    ("reports_h1_weakness", "reports", "CREATE INDEX IF NOT EXISTS reports_h1_weakness ON reports(h1_weakness_id)"),
+    (
+        "reports_original",
+        "reports",
+        "CREATE INDEX IF NOT EXISTS reports_original ON reports(original_report_id) WHERE original_report_id IS NOT NULL",
+    ),
+    (
+        "reports_detail_queue",
+        "reports",
+        "CREATE INDEX IF NOT EXISTS reports_detail_queue ON reports(detail_at, detail_status, votes DESC, id DESC)",
+    ),
+    (
+        "fetch_runs_source_started",
+        "fetch_runs",
+        "CREATE INDEX IF NOT EXISTS fetch_runs_source_started ON fetch_runs(source, started_at DESC)",
+    ),
+    ("programs_handle", "programs", "CREATE INDEX IF NOT EXISTS programs_handle ON programs(lower(handle))"),
+    ("sections_report", "sections", "CREATE INDEX IF NOT EXISTS sections_report ON sections(report_id, seq)"),
+    (
+        "sections_report_seq_uniq",
+        "sections",
+        "CREATE UNIQUE INDEX IF NOT EXISTS sections_report_seq_uniq ON sections(report_id, seq)",
+    ),
+    ("report_tags_tag", "report_tags", "CREATE INDEX IF NOT EXISTS report_tags_tag ON report_tags(tag)"),
+    ("report_refs_ref", "report_refs", "CREATE INDEX IF NOT EXISTS report_refs_ref ON report_refs(ref_id)"),
+    ("techniques_topic", "techniques", "CREATE INDEX IF NOT EXISTS techniques_topic ON techniques(topic)"),
+    ("techniques_class", "techniques", "CREATE INDEX IF NOT EXISTS techniques_class ON techniques(class_id)"),
+    (
+        "techniques_source_lower",
+        "techniques",
+        "CREATE INDEX IF NOT EXISTS techniques_source_lower ON techniques(lower(source))",
+    ),
+    (
+        "techniques_source_key",
+        "techniques",
+        "CREATE UNIQUE INDEX IF NOT EXISTS techniques_source_key ON techniques(source_key) WHERE source_key IS NOT NULL",
+    ),
+    ("cves_product", "cves", "CREATE INDEX IF NOT EXISTS cves_product ON cves(product)"),
+    ("cves_vendor", "cves", "CREATE INDEX IF NOT EXISTS cves_vendor ON cves(vendor)"),
+    ("cves_product_lower", "cves", "CREATE INDEX IF NOT EXISTS cves_product_lower ON cves(lower(product))"),
+    ("cves_vendor_lower", "cves", "CREATE INDEX IF NOT EXISTS cves_vendor_lower ON cves(lower(vendor))"),
+    ("cves_kev_epss", "cves", "CREATE INDEX IF NOT EXISTS cves_kev_epss ON cves(kev DESC, epss DESC)"),
+    ("cve_map_place", "cve_map", "CREATE INDEX IF NOT EXISTS cve_map_place ON cve_map(year, band, pos)"),
+    ("cve_map_month", "cve_map", "CREATE INDEX IF NOT EXISTS cve_map_month ON cve_map(year, month, band, pos)"),
+    ("custom_docs_program", "custom_docs", "CREATE INDEX IF NOT EXISTS custom_docs_program ON custom_docs(program)"),
+    ("custom_docs_class", "custom_docs", "CREATE INDEX IF NOT EXISTS custom_docs_class ON custom_docs(vuln_class)"),
+    (
+        "report_embeddings_model",
+        "report_embeddings",
+        "CREATE INDEX IF NOT EXISTS report_embeddings_model ON report_embeddings(model_id)",
+    ),
+    (
+        "section_embeddings_model",
+        "section_embeddings",
+        "CREATE INDEX IF NOT EXISTS section_embeddings_model ON section_embeddings(model_id)",
+    ),
+    (
+        "section_embeddings_report",
+        "section_embeddings",
+        "CREATE INDEX IF NOT EXISTS section_embeddings_report ON section_embeddings(report_id, model_id)",
+    ),
+    (
+        "technique_embeddings_model",
+        "technique_embeddings",
+        "CREATE INDEX IF NOT EXISTS technique_embeddings_model ON technique_embeddings(model_id)",
+    ),
+    (
+        "cve_embeddings_model",
+        "cve_embeddings",
+        "CREATE INDEX IF NOT EXISTS cve_embeddings_model ON cve_embeddings(model_id)",
+    ),
+    (
+        "custom_doc_embeddings_model",
+        "custom_doc_embeddings",
+        "CREATE INDEX IF NOT EXISTS custom_doc_embeddings_model ON custom_doc_embeddings(model_id)",
+    ),
+    (
+        "agent_sessions_updated",
+        "agent_sessions",
+        "CREATE INDEX IF NOT EXISTS agent_sessions_updated ON agent_sessions(updated_at DESC)",
+    ),
+    (
+        "agent_messages_session",
+        "agent_messages",
+        "CREATE INDEX IF NOT EXISTS agent_messages_session ON agent_messages(session_id, turn_index)",
+    ),
+    (
+        "tool_receipts_session",
+        "tool_receipts",
+        "CREATE INDEX IF NOT EXISTS tool_receipts_session ON tool_receipts(session_id, id)",
+    ),
+    (
+        "tool_receipts_tool",
+        "tool_receipts",
+        "CREATE INDEX IF NOT EXISTS tool_receipts_tool ON tool_receipts(tool_name, created_at DESC)",
+    ),
+    (
+        "tool_receipts_caller",
+        "tool_receipts",
+        "CREATE INDEX IF NOT EXISTS tool_receipts_caller ON tool_receipts(caller, id DESC)",
+    ),
+    (
+        "agent_memory_scope",
+        "agent_memory",
+        "CREATE INDEX IF NOT EXISTS agent_memory_scope ON agent_memory(scope, scope_key, created_at DESC)",
+    ),
+    (
+        "entity_links_src",
+        "entity_links",
+        "CREATE INDEX IF NOT EXISTS entity_links_src ON entity_links(src_type, src_id)",
+    ),
+    (
+        "entity_links_dst",
+        "entity_links",
+        "CREATE INDEX IF NOT EXISTS entity_links_dst ON entity_links(dst_type, dst_id)",
+    ),
+    (
+        "entity_links_rel",
+        "entity_links",
+        "CREATE INDEX IF NOT EXISTS entity_links_rel ON entity_links(rel, src_type, dst_type)",
+    ),
+    (
+        "osv_adv_eco_pkg",
+        "osv_advisories",
+        "CREATE INDEX IF NOT EXISTS osv_adv_eco_pkg ON osv_advisories(lower(ecosystem), lower(package))",
+    ),
+    (
+        "osv_adv_pkg",
+        "osv_advisories",
+        "CREATE INDEX IF NOT EXISTS osv_adv_pkg ON osv_advisories(lower(package))",
+    ),
+    (
+        "engagements_status",
+        "engagements",
+        "CREATE INDEX IF NOT EXISTS engagements_status ON engagements(status, updated_at DESC)",
+    ),
+    (
+        "engagement_artifacts_slug",
+        "engagement_artifacts",
+        "CREATE INDEX IF NOT EXISTS engagement_artifacts_slug ON engagement_artifacts(engagement_slug, id DESC)",
+    ),
+)
+
+_CANONICAL_BASE_TABLES: frozenset[str] = frozenset(
+    {
+        "meta",
+        "reports",
+        "fetch_runs",
+        "programs",
+        "program_assets",
+        "sections",
+        "report_tags",
+        "report_refs",
+        "techniques",
+        "cves",
+        "cve_info",
+        "cve_map",
+        "custom_docs",
+        "embedding_meta",
+        "report_embeddings",
+        "section_embeddings",
+        "technique_embeddings",
+        "cve_embeddings",
+        "custom_doc_embeddings",
+        "trainset_builds",
+        "portable_packs",
+        "agent_sessions",
+        "agent_messages",
+        "tool_receipts",
+        "agent_memory",
+        "entity_links",
+        "osv_advisories",
+        "engagements",
+        "engagement_artifacts",
+    }
+)
+
+_CANONICAL_FTS_STEMS: frozenset[str] = frozenset(
+    {
+        "reports_fts",
+        "sections_fts",
+        "techniques_fts",
+        "cves_fts",
+        "cve_info_fts",
+        "custom_docs_fts",
+        "bypasses_fts",
+        "osv_advisories_fts",
+    }
+)
+
+_FTS_SHADOW_SUFFIXES: Tuple[str, ...] = ("", "_data", "_idx", "_content", "_docsize", "_config")
+
+_SQLITE_INTERNAL_TABLES: frozenset[str] = frozenset(
+    {"sqlite_sequence", "sqlite_stat1", "sqlite_stat2", "sqlite_stat3", "sqlite_stat4"}
+)
+
+_SQL_KEYWORDS_AND_FUNCS: frozenset[str] = frozenset(
+    {
+        "coalesce",
+        "nullif",
+        "lower",
+        "upper",
+        "asc",
+        "desc",
+        "collate",
+        "nocase",
+        "binary",
+        "rtrim",
+        "is",
+        "not",
+        "null",
+        "and",
+        "or",
+        "where",
+        "on",
+        "if",
+        "exists",
+        "trim",
+        "ltrim",
+        "length",
+        "substr",
+        "cast",
+        "as",
+        "text",
+        "integer",
+        "real",
+        "blob",
+        "true",
+        "false",
+        "in",
+        "like",
+        "glob",
+        "case",
+        "when",
+        "then",
+        "else",
+        "end",
+    }
+)
+
+_CREATE_INDEX_RE = re.compile(
+    r"CREATE\s+(?:(?P<unique>UNIQUE)\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s+ON\s+(?P<table>[A-Za-z_][A-Za-z0-9_]*)\s*"
+    r"(?P<tail>\(.*?);",
+    re.IGNORECASE | re.DOTALL,
+)
+_CREATE_TABLE_RE = re.compile(
+    r"CREATE\s+(?:VIRTUAL\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)",
+    re.IGNORECASE,
+)
+_CREATE_TRIGGER_RE = re.compile(
+    r"CREATE\s+TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)",
+    re.IGNORECASE,
+)
+_CREATE_VIEW_RE = re.compile(
+    r"CREATE\s+VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)",
+    re.IGNORECASE,
+)
+_SQL_LINE_COMMENT_RE = re.compile(r"--[^\n]*")
+_SQL_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_SQL_SINGLE_QUOTED_RE = re.compile(r"'(?:''|[^'])*'")
+_IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+_AUTOINDEX_RE = re.compile(r"^sqlite_autoindex_(?P<table>[A-Za-z_][A-Za-z0-9_]*)_\d+$")
+_SAFE_FLAT_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$")
+_SAFE_FTS_INSERT_STMT_RE = re.compile(
+    r"^INSERT\s+INTO\s+(?P<fts>[A-Za-z_][A-Za-z0-9_]*)\s*\([^;]+\)\s*VALUES\s*\([^;]+\)$",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 def _utc_now() -> str:
@@ -106,6 +404,11 @@ def _fnv1a_64(text: str) -> int:
     return h
 
 
+def _sqlite_ro_uri(db_path: Path) -> str:
+    """Build a cross-platform (Linux/macOS/Windows) SQLite read-only file URI."""
+    return db_path.resolve().as_uri() + "?mode=ro"
+
+
 def _connect_rw(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
@@ -113,6 +416,378 @@ def _connect_rw(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON;")
     conn.execute("PRAGMA busy_timeout = 30000;")
     return conn
+
+
+def _connect_for_backup(db_path: Path) -> sqlite3.Connection:
+    """Open SQLite source DB for online `Connection.backup()`, handling read-only mounts."""
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 30000;")
+        return conn
+    except sqlite3.OperationalError:
+        conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 30000;")
+        return conn
+
+
+def _resolve_schema_path() -> Optional[Path]:
+    try:
+        from ..config import get_settings
+
+        cand = get_settings().schema_path
+        if cand.is_file():
+            return cand
+    except Exception:
+        pass
+    repo_cand = Path(__file__).resolve().parents[3] / "db" / "schema.sql"
+    if repo_cand.is_file():
+        return repo_cand
+    return None
+
+
+def _strip_sql_comments(sql_text: str) -> str:
+    no_block = _SQL_BLOCK_COMMENT_RE.sub(" ", sql_text)
+    return _SQL_LINE_COMMENT_RE.sub("", no_block)
+
+
+_CORE_REQUIRED_INDEX_NAMES: frozenset[str] = frozenset(
+    {
+        "reports_bounty",
+        "reports_weakness_eff",
+        "techniques_source_lower",
+        "cves_product_lower",
+        "cves_vendor_lower",
+        "cves_kev_epss",
+        "tool_receipts_caller",
+    }
+)
+
+
+def _parse_canonical_schema(
+    schema_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Parse canonical tables, indexes, triggers, and views from `db/schema.sql` + built-in fallback."""
+    sp = schema_path if schema_path is not None else _resolve_schema_path()
+    required_by_name: Dict[str, Tuple[str, str, str]] = {}
+    allowed_index_names: Set[str] = set()
+    tables: Set[str] = set(_CANONICAL_BASE_TABLES)
+    fts_stems: Set[str] = set(_CANONICAL_FTS_STEMS)
+    triggers: Set[str] = set()
+    views: Set[str] = set()
+
+    has_schema_file = sp is not None and sp.is_file()
+    if has_schema_file and sp is not None:
+        cleaned = _strip_sql_comments(sp.read_text(encoding="utf-8"))
+        for m in _CREATE_TABLE_RE.finditer(cleaned):
+            tname = m.group("name")
+            tables.add(tname)
+            if tname.endswith("_fts"):
+                fts_stems.add(tname)
+        for m in _CREATE_TRIGGER_RE.finditer(cleaned):
+            triggers.add(m.group("name"))
+        for m in _CREATE_VIEW_RE.finditer(cleaned):
+            views.add(m.group("name"))
+        for m in _CREATE_INDEX_RE.finditer(cleaned):
+            uniq = "UNIQUE " if m.group("unique") else ""
+            idx_name = m.group("name")
+            tbl_name = m.group("table")
+            tail = " ".join(m.group("tail").split())
+            sql_norm = f"CREATE {uniq}INDEX IF NOT EXISTS {idx_name} ON {tbl_name} {tail}"
+            required_by_name[idx_name] = (idx_name, tbl_name, sql_norm)
+            allowed_index_names.add(idx_name)
+
+    # Always allow all known canonical fallback indexes in the schema allowlist,
+    # and enforce core indexes (or all fallback indexes if schema.sql is unavailable).
+    for idx_name, tbl_name, create_sql in _FALLBACK_CANONICAL_INDEXES:
+        allowed_index_names.add(idx_name)
+        if not has_schema_file or idx_name in _CORE_REQUIRED_INDEX_NAMES:
+            required_by_name.setdefault(idx_name, (idx_name, tbl_name, create_sql))
+
+    for stem in fts_stems:
+        for suf in _FTS_SHADOW_SUFFIXES:
+            tables.add(f"{stem}{suf}")
+        for trig_suf in ("_ai", "_ad", "_au"):
+            triggers.add(f"{stem}{trig_suf}")
+    tables.update(_SQLITE_INTERNAL_TABLES)
+
+    return {
+        "indexes": list(required_by_name.values()),
+        "index_names": allowed_index_names,
+        "tables": tables,
+        "fts_stems": fts_stems,
+        "triggers": triggers,
+        "views": views,
+    }
+
+
+def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table_name,)
+    ).fetchone()
+    return row is not None
+
+
+def _table_columns_lower(conn: sqlite3.Connection, table_name: str) -> Set[str]:
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", table_name):
+        return set()
+    rows = conn.execute(f'PRAGMA table_info("{table_name}")').fetchall()
+    return {str(r[1]).lower() for r in rows}
+
+
+def _index_columns_available(table_cols_lower: Set[str], create_sql: str) -> bool:
+    """Return True when every column identifier referenced by a CREATE INDEX exists on the table."""
+    m = _CREATE_INDEX_RE.search(create_sql.rstrip(";") + ";")
+    if not m:
+        return True
+    tail = m.group("tail")
+    scrubbed = _SQL_SINGLE_QUOTED_RE.sub(" ", tail)
+    for ident in _IDENT_RE.findall(scrubbed):
+        low = ident.lower()
+        if low in _SQL_KEYWORDS_AND_FUNCS:
+            continue
+        if low not in table_cols_lower:
+            return False
+    return True
+
+
+def _ensure_canonical_indexes(
+    conn: sqlite3.Connection,
+    schema_path: Optional[Path] = None,
+) -> List[str]:
+    """Create all canonical SQLite indexes for tables & columns present in `conn`."""
+    schema = _parse_canonical_schema(schema_path)
+    existing_tables = {
+        str(r[0])
+        for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    cols_cache: Dict[str, Set[str]] = {}
+    ensured: List[str] = []
+    for idx_name, tbl_name, create_sql in schema["indexes"]:
+        if tbl_name not in existing_tables:
+            continue
+        if tbl_name not in cols_cache:
+            cols_cache[tbl_name] = _table_columns_lower(conn, tbl_name)
+        if not _index_columns_available(cols_cache[tbl_name], create_sql):
+            continue
+        conn.execute(create_sql)
+        ensured.append(idx_name)
+    return ensured
+
+
+def _check_canonical_index_parity(
+    conn: sqlite3.Connection,
+    schema_path: Optional[Path] = None,
+) -> List[str]:
+    """Return sorted list of canonical indexes missing for tables & columns present in `conn`."""
+    schema = _parse_canonical_schema(schema_path)
+    existing_tables = {
+        str(r[0])
+        for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    existing_indexes = {
+        str(r[0])
+        for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+    }
+    cols_cache: Dict[str, Set[str]] = {}
+    missing: List[str] = []
+    for idx_name, tbl_name, create_sql in schema["indexes"]:
+        if tbl_name not in existing_tables:
+            continue
+        if tbl_name not in cols_cache:
+            cols_cache[tbl_name] = _table_columns_lower(conn, tbl_name)
+        if not _index_columns_available(cols_cache[tbl_name], create_sql):
+            continue
+        if idx_name not in existing_indexes:
+            missing.append(idx_name)
+    return sorted(missing)
+
+
+def _is_safe_fts_trigger_sql(name: str, sql: Optional[str], allowed_fts_stems: Set[str]) -> bool:
+    """Ensure a canonical FTS trigger body contains only expected FTS5 INSERT sync statements."""
+    if not sql:
+        return False
+    cleaned = _strip_sql_comments(sql).strip()
+    m = re.search(r"\bBEGIN\b(.*)\bEND\s*;?\s*$", cleaned, re.IGNORECASE | re.DOTALL)
+    if not m:
+        return False
+    body = m.group(1).strip()
+    stmts = [s.strip() for s in body.split(";") if s.strip()]
+    if not stmts or len(stmts) > 2:
+        return False
+    for stmt in stmts:
+        sm = _SAFE_FTS_INSERT_STMT_RE.match(stmt)
+        if not sm:
+            return False
+        target_fts = sm.group("fts")
+        if target_fts not in allowed_fts_stems:
+            return False
+        if not name.startswith(f"{target_fts}_"):
+            return False
+    return True
+
+
+def _audit_sqlite_schema_allowlist(
+    conn: sqlite3.Connection,
+    schema_path: Optional[Path] = None,
+) -> List[str]:
+    """Validate every object in `sqlite_master` against Boresight's strict schema allowlist."""
+    schema = _parse_canonical_schema(schema_path)
+    allowed_tables: Set[str] = schema["tables"]
+    allowed_indexes: Set[str] = schema["index_names"]
+    allowed_triggers: Set[str] = schema["triggers"]
+    allowed_views: Set[str] = schema["views"]
+    allowed_fts_stems: Set[str] = schema["fts_stems"]
+
+    violations: List[str] = []
+    rows = conn.execute(
+        "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
+    ).fetchall()
+    for obj_type, name, tbl_name, sql in rows:
+        otype = str(obj_type or "")
+        oname = str(name or "")
+        otbl = str(tbl_name or "")
+        if otype == "table":
+            if oname not in allowed_tables:
+                violations.append(f"unexpected table: {oname}")
+        elif otype == "view":
+            if oname not in allowed_views:
+                violations.append(f"unexpected view: {oname}")
+        elif otype == "trigger":
+            if oname not in allowed_triggers or otbl not in allowed_tables:
+                violations.append(f"unexpected trigger: {oname} on {otbl}")
+            elif not _is_safe_fts_trigger_sql(oname, sql, allowed_fts_stems):
+                violations.append(f"disallowed trigger SQL in {oname}")
+        elif otype == "index":
+            if oname in allowed_indexes:
+                continue
+            am = _AUTOINDEX_RE.match(oname)
+            if am and am.group("table") in allowed_tables:
+                continue
+            violations.append(f"unexpected index: {oname} on {otbl}")
+        else:
+            violations.append(f"unexpected schema object ({otype}): {oname}")
+    return violations
+
+
+def _validate_safe_flat_filename(filename: str) -> str:
+    """Validate that a bundled asset filename is a clean, flat basename with zero traversal."""
+    if (
+        not filename
+        or "\x00" in filename
+        or "/" in filename
+        or "\\" in filename
+        or filename in (".", "..")
+        or ".." in filename
+        or not _SAFE_FLAT_FILENAME_RE.match(filename)
+    ):
+        raise ValueError(f"Unsafe asset filename rejected: {filename!r}")
+    return filename
+
+
+def _copy_assets_to_staging(
+    staging_dir: Path,
+    *,
+    subdomains_src: Optional[Path],
+    logos_src: Optional[Path],
+) -> Dict[str, int]:
+    """Copy valid `*.txt.gz` subdomains and image logos into `<staging_dir>/assets/`."""
+    counts = {"subdomains": 0, "logos": 0}
+
+    if subdomains_src is not None and subdomains_src.is_dir():
+        dst_sub = staging_dir / "assets" / "subdomains"
+        sub_files = [
+            f
+            for f in sorted(subdomains_src.iterdir())
+            if f.is_file() and not f.is_symlink() and f.name.endswith(".txt.gz")
+        ]
+        if sub_files:
+            dst_sub.mkdir(parents=True, exist_ok=True)
+            for f in sub_files:
+                fname = _validate_safe_flat_filename(f.name)
+                shutil.copy2(f, dst_sub / fname)
+                counts["subdomains"] += 1
+
+    if logos_src is not None and logos_src.is_dir():
+        dst_logo = staging_dir / "assets" / "logos"
+        logo_files = [
+            f
+            for f in sorted(logos_src.iterdir())
+            if f.is_file() and not f.is_symlink() and f.suffix.lower() in _LOGO_EXTENSIONS
+        ]
+        if logo_files:
+            dst_logo.mkdir(parents=True, exist_ok=True)
+            for f in logo_files:
+                fname = _validate_safe_flat_filename(f.name)
+                shutil.copy2(f, dst_logo / fname)
+                counts["logos"] += 1
+
+    return counts
+
+
+def _restore_assets_from_staging(
+    staging_dir: Path,
+    *,
+    subdomains_dst: Path,
+    logos_dst: Path,
+) -> Dict[str, Any]:
+    """Atomically restore bundled `assets/subdomains/*` and `assets/logos/*` with traversal checks."""
+    restored_sub = 0
+    restored_logo = 0
+
+    src_sub = staging_dir / "assets" / "subdomains"
+    if src_sub.is_dir():
+        dst_sub_resolved = subdomains_dst.resolve()
+        sub_entries = [p for p in sorted(src_sub.rglob("*")) if p.is_file() or p.is_symlink()]
+        if sub_entries:
+            dst_sub_resolved.mkdir(parents=True, exist_ok=True)
+            for entry in sub_entries:
+                if entry.is_symlink():
+                    raise ValueError(f"Symlink forbidden in bundled subdomains: {entry.name!r}")
+                rel_parts = entry.relative_to(src_sub).parts
+                if len(rel_parts) != 1:
+                    raise ValueError(f"Nested path forbidden in bundled subdomains: {rel_parts!r}")
+                fname = _validate_safe_flat_filename(rel_parts[0])
+                if not fname.endswith(".txt.gz"):
+                    raise ValueError(f"Unexpected subdomain asset extension: {fname!r}")
+                target = (dst_sub_resolved / fname).resolve()
+                if not _is_within_dir(dst_sub_resolved, target):
+                    raise ValueError(f"Subdomain restore target escapes destination: {fname!r}")
+                tmp = dst_sub_resolved / f".{fname}.{os.getpid()}.tmp"
+                shutil.copy2(entry, tmp)
+                os.replace(tmp, target)
+                restored_sub += 1
+
+    src_logo = staging_dir / "assets" / "logos"
+    if src_logo.is_dir():
+        dst_logo_resolved = logos_dst.resolve()
+        logo_entries = [p for p in sorted(src_logo.rglob("*")) if p.is_file() or p.is_symlink()]
+        if logo_entries:
+            dst_logo_resolved.mkdir(parents=True, exist_ok=True)
+            for entry in logo_entries:
+                if entry.is_symlink():
+                    raise ValueError(f"Symlink forbidden in bundled logos: {entry.name!r}")
+                rel_parts = entry.relative_to(src_logo).parts
+                if len(rel_parts) != 1:
+                    raise ValueError(f"Nested path forbidden in bundled logos: {rel_parts!r}")
+                fname = _validate_safe_flat_filename(rel_parts[0])
+                if Path(fname).suffix.lower() not in _LOGO_EXTENSIONS:
+                    raise ValueError(f"Unexpected logo asset extension: {fname!r}")
+                target = (dst_logo_resolved / fname).resolve()
+                if not _is_within_dir(dst_logo_resolved, target):
+                    raise ValueError(f"Logo restore target escapes destination: {fname!r}")
+                tmp = dst_logo_resolved / f".{fname}.{os.getpid()}.tmp"
+                shutil.copy2(entry, tmp)
+                os.replace(tmp, target)
+                restored_logo += 1
+
+    return {
+        "subdomains": restored_sub,
+        "logos": restored_logo,
+        "subdomains_dir": str(subdomains_dst.resolve()),
+        "logos_dir": str(logos_dst.resolve()),
+    }
 
 
 def _resolve_model_meta(conn: sqlite3.Connection, model_id: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -404,7 +1079,7 @@ def _run_fts_integrity_checks(conn: sqlite3.Connection) -> Dict[str, str]:
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (fts,)
         ).fetchone()
         if exists:
-            conn.execute(f"INSERT INTO {fts}({fts}) VALUES ('integrity-check')")
+            conn.execute(f"INSERT INTO {fts}({fts}) VALUES ('integrity-check')")  # nosec B608
             results[fts] = "ok"
     return results
 
@@ -413,12 +1088,15 @@ def export_pack(
     db_path: Path | str,
     out_dir: Path | str,
     *,
-    exclude_private: bool = True,
-    model_id: Optional[str] = None,
     pack_id: Optional[str] = None,
+    model_id: Optional[str] = None,
+    exclude_private: bool = True,
+    include_assets: bool = True,
+    logos_dir: Optional[Path | str] = None,
+    subdomains_dir: Optional[Path | str] = None,
     progress_cb: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
-    """Export a 360° self-contained Portable Knowledge Pack with SHA-256 manifest."""
+    """Export a 360-degree self-contained Portable Knowledge Pack with SHA-256 manifest."""
     t0 = time.perf_counter()
     db_p = Path(db_path).resolve()
     if not db_p.is_file():
@@ -443,7 +1121,7 @@ def export_pack(
 
     exported_db = pack_dir / "boresight.db"
 
-    # 1. Online backup snapshot from live WAL DB (safe while h1-fetcher writes!)
+    # 1. Online backup snapshot from live WAL DB (safe while background fetchers write)
     src_conn = _connect_rw(db_p)
     try:
         dst_conn = sqlite3.connect(str(exported_db), timeout=30.0)
@@ -452,7 +1130,7 @@ def export_pack(
         finally:
             dst_conn.close()
 
-        # 2. Clean up exported snapshot: optionally strip private tables, DELETE journal + VACUUM
+        # 2. Clean up exported snapshot: strip private tables, enforce ALL canonical indexes, DELETE journal + VACUUM
         clean_conn = sqlite3.connect(str(exported_db), timeout=30.0, isolation_level=None)
         clean_conn.row_factory = sqlite3.Row
         try:
@@ -460,17 +1138,31 @@ def export_pack(
             if exclude_private:
                 clean_conn.execute("BEGIN;")
                 try:
-                    clean_conn.execute("DELETE FROM custom_doc_embeddings;")
-                    clean_conn.execute("DELETE FROM custom_docs;")
-                    clean_conn.execute("DELETE FROM tool_receipts;")
-                    clean_conn.execute("DELETE FROM agent_messages;")
-                    clean_conn.execute("DELETE FROM agent_memory;")
-                    clean_conn.execute("DELETE FROM agent_sessions;")
-                    clean_conn.execute("INSERT INTO custom_docs_fts(custom_docs_fts) VALUES ('rebuild');")
+                    if _table_exists(clean_conn, "custom_doc_embeddings"):
+                        clean_conn.execute("DELETE FROM custom_doc_embeddings;")
+                    if _table_exists(clean_conn, "custom_docs"):
+                        clean_conn.execute("DELETE FROM custom_docs;")
+                    if _table_exists(clean_conn, "engagement_artifacts"):
+                        clean_conn.execute("DELETE FROM engagement_artifacts;")
+                    if _table_exists(clean_conn, "engagements"):
+                        clean_conn.execute("DELETE FROM engagements;")
+                    if _table_exists(clean_conn, "tool_receipts"):
+                        clean_conn.execute("DELETE FROM tool_receipts;")
+                    if _table_exists(clean_conn, "agent_messages"):
+                        clean_conn.execute("DELETE FROM agent_messages;")
+                    if _table_exists(clean_conn, "agent_memory"):
+                        clean_conn.execute("DELETE FROM agent_memory;")
+                    if _table_exists(clean_conn, "agent_sessions"):
+                        clean_conn.execute("DELETE FROM agent_sessions;")
+                    if _table_exists(clean_conn, "custom_docs_fts"):
+                        clean_conn.execute("INSERT INTO custom_docs_fts(custom_docs_fts) VALUES ('rebuild');")
                     clean_conn.execute("COMMIT;")
                 except Exception:
                     clean_conn.execute("ROLLBACK;")
                     raise
+
+            # Ensure ALL canonical SQLite indexes exist BEFORE VACUUM + ANALYZE
+            ensured_indexes = _ensure_canonical_indexes(clean_conn)
 
             # Verify exported DB integrity BEFORE finalizing DELETE + VACUUM
             ic = clean_conn.execute("PRAGMA integrity_check;").fetchone()[0]
@@ -509,7 +1201,13 @@ def export_pack(
                 "cve_embeddings",
                 "custom_doc_embeddings",
             ):
-                table_counts[tbl] = int(clean_conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+                table_counts[tbl] = int(clean_conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])  # nosec B608
+
+            for opt_tbl in ("entity_links", "osv_advisories"):
+                if _table_exists(clean_conn, opt_tbl):
+                    table_counts[opt_tbl] = int(
+                        clean_conn.execute(f"SELECT COUNT(*) FROM {opt_tbl}").fetchone()[0]  # nosec B608
+                    )
 
             techniques_by_source: Dict[str, int] = {
                 str(r[0]): int(r[1])
@@ -532,6 +1230,27 @@ def export_pack(
         for sidecar in (Path(f"{exported_db}-wal"), Path(f"{exported_db}-shm")):
             if sidecar.exists():
                 sidecar.unlink()
+
+        # 3b. Bundle subdomains & logos under assets/ when include_assets=True
+        assets_counts: Dict[str, int] = {"subdomains": 0, "logos": 0}
+        if include_assets:
+            sub_src = (
+                Path(subdomains_dir).expanduser().resolve()
+                if subdomains_dir is not None
+                else (db_p.parent / "subdomains")
+            )
+            logo_src = (
+                Path(logos_dir).expanduser().resolve()
+                if logos_dir is not None
+                else (db_p.parent / "logos")
+            )
+            if progress_cb:
+                progress_cb(f"[pack] Bundling offline assets (subdomains={sub_src}, logos={logo_src})")
+            assets_counts = _copy_assets_to_staging(
+                pack_dir,
+                subdomains_src=sub_src,
+                logos_src=logo_src,
+            )
 
         # 4. Compute SHA-256 of EVERY single file inside pack_dir
         files_manifest: Dict[str, Dict[str, Any]] = {}
@@ -557,6 +1276,9 @@ def export_pack(
             "created_at": _utc_now(),
             "db_data_at": db_data_at,
             "exclude_private": bool(exclude_private),
+            "include_assets": bool(include_assets),
+            "assets_counts": assets_counts,
+            "canonical_indexes_ensured": len(ensured_indexes),
             "embedder": model_meta,
             "table_counts": table_counts,
             "techniques_by_source": techniques_by_source,
@@ -584,39 +1306,48 @@ def export_pack(
         manifest_sha256 = _sha256_file(manifest_path)
 
         # Update `data/portable/latest` symlink when writing inside `data/portable/`
+        # Fallback to `latest.txt` pointer file on platforms without symlink privileges (e.g. Windows).
         if out_root.name == "portable":
             latest_link = out_root / "latest"
-            if latest_link.is_symlink() or latest_link.exists():
-                latest_link.unlink()
-            latest_link.symlink_to(pack_dir.name)
+            try:
+                if latest_link.is_symlink() or latest_link.exists():
+                    if latest_link.is_dir() and not latest_link.is_symlink():
+                        shutil.rmtree(latest_link)
+                    else:
+                        latest_link.unlink()
+                latest_link.symlink_to(pack_dir.name)
+            except OSError:
+                (out_root / "latest.txt").write_text(pack_dir.name + "\n", encoding="utf-8")
 
         # 5. Record provenance row in source DB's `portable_packs` table
         stats_payload = {
             "table_counts": table_counts,
             "vector_counts": vec_counts,
+            "assets_counts": assets_counts,
             "total_bytes": total_pack_bytes,
             "exclude_private": bool(exclude_private),
         }
-        with src_conn:
-            src_conn.execute(
-                """
-                INSERT INTO portable_packs (
-                    pack_id, format_version, output_dir, db_sha256, manifest_sha256, stats_json
-                ) VALUES (?, '1.0', ?, ?, ?, ?)
-                ON CONFLICT(pack_id) DO UPDATE SET
-                    output_dir = excluded.output_dir,
-                    db_sha256 = excluded.db_sha256,
-                    manifest_sha256 = excluded.manifest_sha256,
-                    stats_json = excluded.stats_json
-                """,
-                (
-                    eff_pack_id,
-                    str(pack_dir),
-                    db_sha256,
-                    manifest_sha256,
-                    json.dumps(stats_payload, sort_keys=True),
-                ),
-            )
+        if _table_exists(src_conn, "portable_packs"):
+            with src_conn:
+                src_conn.execute(
+                    """
+                    INSERT INTO portable_packs (
+                        pack_id, format_version, output_dir, db_sha256, manifest_sha256, stats_json
+                    ) VALUES (?, '1.0', ?, ?, ?, ?)
+                    ON CONFLICT(pack_id) DO UPDATE SET
+                        output_dir = excluded.output_dir,
+                        db_sha256 = excluded.db_sha256,
+                        manifest_sha256 = excluded.manifest_sha256,
+                        stats_json = excluded.stats_json
+                    """,
+                    (
+                        eff_pack_id,
+                        str(pack_dir),
+                        db_sha256,
+                        manifest_sha256,
+                        json.dumps(stats_payload, sort_keys=True),
+                    ),
+                )
 
         manifest["pack_dir"] = str(pack_dir)
         manifest["db_sha256"] = db_sha256
@@ -679,43 +1410,128 @@ def _verify_arag_binary(arag_path: Path, expected_counts: Dict[str, int], expect
     }
 
 
-def verify_pack(pack_dir: Path | str) -> Dict[str, Any]:
+def _verify_directory_manifest_files(
+    root_dir: Path,
+    files_spec: Dict[str, Dict[str, Any]],
+    *,
+    manifest_filename: str,
+) -> Tuple[int, List[str], List[str]]:
+    """Verify every manifest entry's path safety, size, SHA-256, and reject unmanifested files/symlinks."""
+    errors: List[str] = []
+    unmanifested_files: List[str] = []
+    verified_files = 0
+    normalized_manifest_keys: Set[str] = set()
+
+    for rel, info in files_spec.items():
+        try:
+            rel_clean = _validate_archive_member_name(rel).as_posix()
+        except ValueError as exc:
+            errors.append(f"Unsafe manifest path {rel!r}: {exc}")
+            continue
+        if rel_clean in (".", manifest_filename):
+            errors.append(f"Invalid manifest entry path: {rel!r}")
+            continue
+        normalized_manifest_keys.add(rel_clean)
+        fpath = root_dir / rel_clean
+        if fpath.is_symlink():
+            errors.append(f"Symlink forbidden for manifest entry: {rel_clean}")
+            continue
+        if not _is_within_dir(root_dir, fpath):
+            errors.append(f"Manifest entry escapes root directory: {rel_clean}")
+            continue
+        if not fpath.is_file():
+            errors.append(f"Missing file: {rel_clean}")
+            continue
+        actual_bytes = fpath.stat().st_size
+        if actual_bytes != int(info["bytes"]):
+            errors.append(f"Size mismatch for {rel_clean}: expected {info['bytes']}, got {actual_bytes}")
+            continue
+        actual_sha = _sha256_file(fpath)
+        if not hmac.compare_digest(actual_sha.lower(), str(info["sha256"]).strip().lower()):
+            errors.append(f"SHA-256 mismatch for {rel_clean}: expected {info['sha256']}, got {actual_sha}")
+            continue
+        verified_files += 1
+
+    # Walk directory to detect unmanifested extra files or symlinks
+    for entry in sorted(root_dir.rglob("*")):
+        rel = entry.relative_to(root_dir).as_posix()
+        if entry.is_symlink():
+            errors.append(f"Unexpected symlink inside package: {rel}")
+            continue
+        if entry.is_file():
+            if rel == manifest_filename:
+                continue
+            if rel not in normalized_manifest_keys:
+                unmanifested_files.append(rel)
+                errors.append(f"Unmanifested extra file inside package: {rel}")
+
+    return verified_files, unmanifested_files, errors
+
+
+def verify_pack(
+    pack_dir: Path | str,
+    *,
+    expected_manifest_sha256: Optional[str] = None,
+    check_indexes: bool = True,
+) -> Dict[str, Any]:
     """Cryptographically and structurally verify a Portable Knowledge Pack."""
     pdir = Path(pack_dir).resolve()
     manifest_path = pdir / "manifest.json"
-    if not manifest_path.is_file():
+    if not manifest_path.is_file() or manifest_path.is_symlink():
         raise FileNotFoundError(f"manifest.json not found in {pdir}")
+
+    actual_manifest_sha256 = _sha256_file(manifest_path)
+    errors: List[str] = []
+
+    if expected_manifest_sha256 is not None:
+        exp_sha = expected_manifest_sha256.strip().lower()
+        if not hmac.compare_digest(actual_manifest_sha256.lower(), exp_sha):
+            errors.append(
+                f"Manifest SHA-256 mismatch: expected {exp_sha}, got {actual_manifest_sha256}"
+            )
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     files_spec: Dict[str, Dict[str, Any]] = manifest.get("files") or {}
     if not files_spec:
         raise ValueError("manifest.json contains no file entries")
 
-    # 1. Verify EVERY listed file exists, size matches, SHA-256 matches
-    errors: List[str] = []
-    verified_files = 0
-    for rel, info in files_spec.items():
-        fpath = pdir / rel
-        if not fpath.is_file():
-            errors.append(f"Missing file: {rel}")
-            continue
-        actual_bytes = fpath.stat().st_size
-        if actual_bytes != int(info["bytes"]):
-            errors.append(f"Size mismatch for {rel}: expected {info['bytes']}, got {actual_bytes}")
-            continue
-        actual_sha = _sha256_file(fpath)
-        if actual_sha != info["sha256"]:
-            errors.append(f"SHA-256 mismatch for {rel}: expected {info['sha256']}, got {actual_sha}")
-            continue
-        verified_files += 1
+    # 1. Verify EVERY listed file exists, size & SHA-256 match, and reject unmanifested extras/symlinks
+    verified_files, unmanifested_files, file_errors = _verify_directory_manifest_files(
+        pdir, files_spec, manifest_filename="manifest.json"
+    )
+    errors.extend(file_errors)
 
-    # 2. Verify SQLite integrity + FK check + all 6 FTS5 integrity checks
+    # 2. Verify SQLite integrity + schema allowlist + index parity + FK check + all 6 FTS5 checks
     # Copy DB to a temp file for FTS5 integrity-check so we NEVER mutate exported boresight.db mtime/hash
     db_file = pdir / "boresight.db"
     db_checks: Dict[str, Any] = {}
-    if db_file.is_file():
-        ro_conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
+    if db_file.is_file() and not db_file.is_symlink():
+        schema_violations: List[str] = []
+        ro_conn = sqlite3.connect(_sqlite_ro_uri(db_file), uri=True)
         try:
+            ro_conn.execute("PRAGMA trusted_schema = OFF;")
+            schema_violations = _audit_sqlite_schema_allowlist(ro_conn)
+            db_checks["trusted_schema"] = "OFF"
+            db_checks["unexpected_schema_objects"] = schema_violations
+            if schema_violations:
+                errors.append(
+                    f"Untrusted SQLite schema objects detected ({len(schema_violations)}): "
+                    + "; ".join(schema_violations[:10])
+                )
+
+            if check_indexes:
+                missing_indexes = _check_canonical_index_parity(ro_conn)
+                db_checks["missing_indexes"] = missing_indexes
+                db_checks["index_parity"] = len(missing_indexes) == 0
+                if missing_indexes:
+                    errors.append(
+                        f"Missing canonical SQLite indexes ({len(missing_indexes)}): "
+                        + ", ".join(missing_indexes)
+                    )
+            else:
+                db_checks["missing_indexes"] = []
+                db_checks["index_parity"] = None
+
             ic = ro_conn.execute("PRAGMA integrity_check;").fetchone()[0]
             fk = ro_conn.execute("PRAGMA foreign_key_check;").fetchall()
             jm = ro_conn.execute("PRAGMA journal_mode;").fetchone()[0]
@@ -729,16 +1545,19 @@ def verify_pack(pack_dir: Path | str) -> Dict[str, Any]:
         finally:
             ro_conn.close()
 
-        with tempfile.TemporaryDirectory(prefix="boresight_verify_") as td:
-            tmp_db = Path(td) / "check.db"
-            shutil.copy2(db_file, tmp_db)
-            rw_tmp = sqlite3.connect(str(tmp_db))
-            try:
-                db_checks["fts5"] = _run_fts_integrity_checks(rw_tmp)
-            except Exception as exc:
-                errors.append(f"FTS5 integrity-check failed: {exc}")
-            finally:
-                rw_tmp.close()
+        # Only execute FTS5 write integrity-checks on temp copy if schema allowlist passed
+        if not schema_violations:
+            with tempfile.TemporaryDirectory(prefix="boresight_verify_") as td:
+                tmp_db = Path(td) / "check.db"
+                shutil.copy2(db_file, tmp_db)
+                rw_tmp = sqlite3.connect(str(tmp_db))
+                try:
+                    rw_tmp.execute("PRAGMA trusted_schema = OFF;")
+                    db_checks["fts5"] = _run_fts_integrity_checks(rw_tmp)
+                except Exception as exc:
+                    errors.append(f"FTS5 integrity-check failed: {exc}")
+                finally:
+                    rw_tmp.close()
     else:
         errors.append("Missing boresight.db")
 
@@ -749,14 +1568,21 @@ def verify_pack(pack_dir: Path | str) -> Dict[str, Any]:
     for scope, vinfo in vec_scopes.items():
         dim = int(vinfo["dim"])
         expected_dim = dim
-        ids_obj = json.loads((pdir / vinfo["ids_file"]).read_text(encoding="utf-8"))
+        ids_path = pdir / vinfo["ids_file"]
+        i8_path = pdir / vinfo["i8_file"]
+        sc_path = pdir / vinfo["scales_file"]
+        nm_path = pdir / vinfo["norms_file"]
+        if not (ids_path.is_file() and i8_path.is_file() and sc_path.is_file() and nm_path.is_file()):
+            errors.append(f"Missing vector files for scope {scope}")
+            continue
+        ids_obj = json.loads(ids_path.read_text(encoding="utf-8"))
         cnt = len(ids_obj["ids"])
         expected_counts[scope] = cnt
         if cnt != int(vinfo["count"]) or cnt != int(ids_obj["count"]):
             errors.append(f"Vector ID count mismatch in {scope}: ids={cnt}, manifest={vinfo['count']}")
-        i8_sz = (pdir / vinfo["i8_file"]).stat().st_size
-        sc_sz = (pdir / vinfo["scales_file"]).stat().st_size
-        nm_sz = (pdir / vinfo["norms_file"]).stat().st_size
+        i8_sz = i8_path.stat().st_size
+        sc_sz = sc_path.stat().st_size
+        nm_sz = nm_path.stat().st_size
         if i8_sz != cnt * dim:
             errors.append(f"{scope}.i8.bin size {i8_sz} != {cnt} * {dim}")
         if sc_sz != cnt * 4:
@@ -767,7 +1593,7 @@ def verify_pack(pack_dir: Path | str) -> Dict[str, Any]:
     # 4. Verify single-file ASMIE `vectors/asmie_rag_v1.bin`
     arag_check: Dict[str, Any] = {}
     arag_path = pdir / "vectors" / "asmie_rag_v1.bin"
-    if arag_path.is_file():
+    if arag_path.is_file() and not arag_path.is_symlink():
         try:
             arag_check = _verify_arag_binary(arag_path, expected_counts, expected_dim)
         except Exception as exc:
@@ -778,18 +1604,18 @@ def verify_pack(pack_dir: Path | str) -> Dict[str, Any]:
     result = {
         "pack_dir": str(pdir),
         "pack_id": manifest.get("pack_id"),
+        "manifest_sha256": actual_manifest_sha256,
         "passed": len(errors) == 0,
         "verified_files": verified_files,
         "total_manifest_files": len(files_spec),
+        "unmanifested_files": unmanifested_files,
+        "assets_counts": manifest.get("assets_counts") or {"subdomains": 0, "logos": 0},
         "db_checks": db_checks,
         "vector_counts": expected_counts,
         "asmie_rag_v1": arag_check,
         "errors": errors,
     }
     return result
-
-
-MAX_IMPORT_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety cap on uncompressed pack extraction
 
 
 def _is_within_dir(base_dir: Path, target: Path) -> bool:
@@ -812,15 +1638,71 @@ def _validate_archive_member_name(name: str) -> Path:
     return Path(*parts) if parts else Path(".")
 
 
-def _extract_pack_archive(archive_path: Path, dest_dir: Path) -> Path:
-    """Safely extract a `.tar.gz`/`.tgz` or `.zip` Portable Pack with strict zip-slip/tar-slip guards."""
+def _ensure_no_symlink_ancestors(base_dir: Path, target: Path) -> None:
+    cur = target
+    base_res = base_dir.resolve()
+    while True:
+        if cur.is_symlink():
+            raise ValueError(f"Symlink ancestor forbidden during extraction: {cur}")
+        if cur == base_res or cur.parent == cur:
+            break
+        cur = cur.parent
+
+
+def _copy_stream_bounded(
+    src_f: Any,
+    dst_path: Path,
+    *,
+    remaining_bytes: int,
+    max_limit: int,
+) -> int:
+    """Stream-copy decompressed bytes while enforcing an exact byte cap on actual bytes read."""
+    written = 0
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with dst_path.open("wb") as dst_f:
+            while True:
+                to_read = min(_STREAM_CHUNK_BYTES, remaining_bytes - written + 1)
+                chunk = src_f.read(to_read)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > remaining_bytes:
+                    raise ValueError(
+                        f"Pack archive exceeds maximum uncompressed size limit ({max_limit} bytes)."
+                    )
+                dst_f.write(chunk)
+    except Exception:
+        try:
+            dst_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return written
+
+
+def _extract_pack_archive(
+    archive_path: Path,
+    dest_dir: Path,
+    *,
+    max_bytes: Optional[int] = None,
+    required_manifest: str = "manifest.json",
+) -> Path:
+    """Safely extract a `.tar.gz`/`.tgz`/`.tar` or `.zip` archive with zip-slip/tar-slip & actual-byte zip-bomb guards."""
     dest_resolved = dest_dir.resolve()
     name_low = archive_path.name.lower()
+    limit_bytes = MAX_IMPORT_ARCHIVE_BYTES if max_bytes is None else int(max_bytes)
+    if limit_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
     total_extracted = 0
+    file_count = 0
 
     if name_low.endswith(".zip"):
         with zipfile.ZipFile(archive_path, "r") as zf:
             for info in zf.infolist():
+                file_count += 1
+                if file_count > MAX_IMPORT_ARCHIVE_FILES:
+                    raise ValueError("Pack archive exceeds maximum member file count.")
                 # Reject symlinks stored in zip unix external_attr (0o120000)
                 unix_mode = (info.external_attr >> 16) & 0o170000
                 if unix_mode == 0o120000:
@@ -831,18 +1713,32 @@ def _extract_pack_archive(archive_path: Path, dest_dir: Path) -> Path:
                 target = (dest_resolved / rel).resolve()
                 if not _is_within_dir(dest_resolved, target):
                     raise ValueError(f"Zip-slip target escapes extraction root: {info.filename!r}")
+                _ensure_no_symlink_ancestors(dest_resolved, target)
                 if info.is_dir():
                     target.mkdir(parents=True, exist_ok=True)
                     continue
-                total_extracted += int(info.file_size)
-                if total_extracted > MAX_IMPORT_ARCHIVE_BYTES:
-                    raise ValueError("Pack archive exceeds maximum uncompressed size limit.")
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with zf.open(info, "r") as src_f, target.open("wb") as dst_f:
-                    shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
+                if int(info.file_size) < 0 or (int(info.file_size) == 0 and int(info.compress_size) > 2):
+                    raise ValueError(
+                        f"Suspicious zip member header size in pack archive: {info.filename!r}"
+                    )
+                if int(info.file_size) > limit_bytes - total_extracted:
+                    raise ValueError(
+                        f"Pack archive exceeds maximum uncompressed size limit ({limit_bytes} bytes)."
+                    )
+                with zf.open(info, "r") as src_f:
+                    written = _copy_stream_bounded(
+                        src_f,
+                        target,
+                        remaining_bytes=limit_bytes - total_extracted,
+                        max_limit=limit_bytes,
+                    )
+                total_extracted += written
     elif name_low.endswith((".tar.gz", ".tgz", ".tar")):
         with tarfile.open(archive_path, "r:*") as tf:
             for member in tf.getmembers():
+                file_count += 1
+                if file_count > MAX_IMPORT_ARCHIVE_FILES:
+                    raise ValueError("Pack archive exceeds maximum member file count.")
                 if member.issym() or member.islnk() or member.isdev() or member.isfifo():
                     raise ValueError(f"Links/special files are forbidden in pack archive: {member.name!r}")
                 rel = _validate_archive_member_name(member.name)
@@ -851,29 +1747,90 @@ def _extract_pack_archive(archive_path: Path, dest_dir: Path) -> Path:
                 target = (dest_resolved / rel).resolve()
                 if not _is_within_dir(dest_resolved, target):
                     raise ValueError(f"Tar-slip target escapes extraction root: {member.name!r}")
+                _ensure_no_symlink_ancestors(dest_resolved, target)
                 if member.isdir():
                     target.mkdir(parents=True, exist_ok=True)
                     continue
                 if not member.isfile():
-                    continue
-                total_extracted += int(member.size)
-                if total_extracted > MAX_IMPORT_ARCHIVE_BYTES:
-                    raise ValueError("Pack archive exceeds maximum uncompressed size limit.")
-                target.parent.mkdir(parents=True, exist_ok=True)
+                    raise ValueError(f"Unsupported non-regular member in pack archive: {member.name!r}")
+                if int(member.size) > limit_bytes - total_extracted:
+                    raise ValueError(
+                        f"Pack archive exceeds maximum uncompressed size limit ({limit_bytes} bytes)."
+                    )
                 extracted = tf.extractfile(member)
                 if extracted is None:
                     continue
-                with extracted, target.open("wb") as dst_f:
-                    shutil.copyfileobj(extracted, dst_f, length=1024 * 1024)
+                with extracted:
+                    written = _copy_stream_bounded(
+                        extracted,
+                        target,
+                        remaining_bytes=limit_bytes - total_extracted,
+                        max_limit=limit_bytes,
+                    )
+                total_extracted += written
     else:
         raise ValueError(f"Unsupported pack archive format: {archive_path.name}")
 
-    if (dest_resolved / "manifest.json").is_file():
+    if (dest_resolved / required_manifest).is_file():
         return dest_resolved
-    subdirs = [p for p in dest_resolved.iterdir() if p.is_dir() and (p / "manifest.json").is_file()]
+    subdirs = [p for p in dest_resolved.iterdir() if p.is_dir() and (p / required_manifest).is_file()]
     if len(subdirs) == 1:
         return subdirs[0]
-    raise FileNotFoundError(f"Extracted archive {archive_path.name} does not contain a valid manifest.json")
+    raise FileNotFoundError(
+        f"Extracted archive {archive_path.name} does not contain a valid {required_manifest}"
+    )
+
+
+def _atomic_restore_sqlite(src_db: Path, dst_db: Path) -> None:
+    """Atomically copy `src_db` to `dst_db`, enable WAL mode, verify integrity, and swap cleanly."""
+    dst_db.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dst = dst_db.parent / f".{dst_db.name}.import.{os.getpid()}.tmp"
+    shutil.copy2(src_db, tmp_dst)
+    try:
+        conn = sqlite3.connect(str(tmp_dst), timeout=30.0)
+        try:
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
+            conn.execute("PRAGMA foreign_keys = ON;")
+            ic = conn.execute("PRAGMA integrity_check;").fetchone()[0]
+            if ic != "ok":
+                raise RuntimeError(f"Restored DB failed integrity_check: {ic}")
+        finally:
+            conn.close()
+
+        if dst_db.exists():
+            for sc in (Path(f"{dst_db}-wal"), Path(f"{dst_db}-shm")):
+                if sc.exists():
+                    sc.unlink()
+        os.replace(tmp_dst, dst_db)
+    except Exception:
+        tmp_dst.unlink(missing_ok=True)
+        raise
+    finally:
+        for sc in (Path(f"{tmp_dst}-wal"), Path(f"{tmp_dst}-shm")):
+            if sc.exists():
+                sc.unlink()
+
+
+def _atomic_write_secret_file(src_file: Path, dst_file: Path, mode: int = 0o600) -> None:
+    """Atomically install a sensitive key file with strict `0600` permissions."""
+    dst_file.parent.mkdir(parents=True, exist_ok=True)
+    raw = src_file.read_bytes()
+    tmp_dst = dst_file.parent / f".{dst_file.name}.restore.{os.getpid()}.tmp"
+    fd = os.open(str(tmp_dst), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        os.write(fd, raw)
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(tmp_dst, mode)
+    except OSError:
+        pass
+    os.replace(tmp_dst, dst_file)
+    try:
+        os.chmod(dst_file, mode)
+    except OSError:
+        pass
 
 
 def import_pack(
@@ -881,17 +1838,29 @@ def import_pack(
     target_db_path: Path | str,
     *,
     overwrite: bool = False,
+    expected_manifest_sha256: Optional[str] = None,
+    logos_dir: Optional[Path | str] = None,
+    subdomains_dir: Optional[Path | str] = None,
+    restore_assets: bool = True,
 ) -> Dict[str, Any]:
-    """Verify a Portable Knowledge Pack directory or `.tar.gz`/`.tgz`/`.zip` archive and restore `boresight.db` atomically."""
+    """Verify a Portable Knowledge Pack directory or `.tar.gz`/`.tgz`/`.zip` archive and restore `boresight.db` + assets atomically."""
     src_path = Path(pack_dir).expanduser().resolve()
     if src_path.is_file():
         with tempfile.TemporaryDirectory(prefix="boresight_import_") as td:
             extracted_dir = _extract_pack_archive(src_path, Path(td))
-            res = import_pack(extracted_dir, target_db_path, overwrite=overwrite)
+            res = import_pack(
+                extracted_dir,
+                target_db_path,
+                overwrite=overwrite,
+                expected_manifest_sha256=expected_manifest_sha256,
+                logos_dir=logos_dir,
+                subdomains_dir=subdomains_dir,
+                restore_assets=restore_assets,
+            )
             res["source_archive"] = str(src_path)
             return res
 
-    ver = verify_pack(src_path)
+    ver = verify_pack(src_path, expected_manifest_sha256=expected_manifest_sha256)
     if not ver["passed"]:
         raise RuntimeError(f"Refusing to import invalid pack: {ver['errors']}")
 
@@ -900,37 +1869,373 @@ def import_pack(
     if dst_db.exists() and not overwrite:
         raise FileExistsError(f"Target DB already exists (pass overwrite=True): {dst_db}")
 
-    dst_db.parent.mkdir(parents=True, exist_ok=True)
-    tmp_dst = dst_db.parent / f".{dst_db.name}.import.{os.getpid()}.tmp"
-    shutil.copy2(src_db, tmp_dst)
+    _atomic_restore_sqlite(src_db, dst_db)
 
-    # Switch restored DB into WAL runtime mode and verify integrity
-    conn = sqlite3.connect(str(tmp_dst), timeout=30.0)
-    try:
-        conn.execute("PRAGMA journal_mode = WAL;")
-        conn.execute("PRAGMA synchronous = NORMAL;")
-        conn.execute("PRAGMA foreign_keys = ON;")
-        ic = conn.execute("PRAGMA integrity_check;").fetchone()[0]
-        if ic != "ok":
-            raise RuntimeError(f"Restored DB failed integrity_check: {ic}")
-    finally:
-        conn.close()
-
-    # Clean up stale WAL/SHM on overwrite before atomic replace
-    if dst_db.exists():
-        for sc in (Path(f"{dst_db}-wal"), Path(f"{dst_db}-shm")):
-            if sc.exists():
-                sc.unlink()
-    os.replace(tmp_dst, dst_db)
-    # Remove any WAL/SHM created on tmp path
-    for sc in (Path(f"{tmp_dst}-wal"), Path(f"{tmp_dst}-shm")):
-        if sc.exists():
-            sc.unlink()
+    dst_subdomains = (
+        Path(subdomains_dir).expanduser().resolve()
+        if subdomains_dir is not None
+        else (dst_db.parent / "subdomains")
+    )
+    dst_logos = (
+        Path(logos_dir).expanduser().resolve()
+        if logos_dir is not None
+        else (dst_db.parent / "logos")
+    )
+    if restore_assets:
+        restored_assets = _restore_assets_from_staging(
+            src_path,
+            subdomains_dst=dst_subdomains,
+            logos_dst=dst_logos,
+        )
+    else:
+        restored_assets = {
+            "subdomains": 0,
+            "logos": 0,
+            "subdomains_dir": str(dst_subdomains),
+            "logos_dir": str(dst_logos),
+        }
 
     return {
         "imported": True,
         "pack_id": ver["pack_id"],
+        "manifest_sha256": ver["manifest_sha256"],
         "target_db": str(dst_db),
         "verified_files": ver["verified_files"],
         "vector_counts": ver["vector_counts"],
+        "restored_assets": restored_assets,
+    }
+
+
+def _snapshot_sqlite_online(src_db: Path, dst_db: Path) -> None:
+    """Create a consistent single-file DELETE-journal SQLite snapshot using online `backup()`."""
+    dst_db.parent.mkdir(parents=True, exist_ok=True)
+    src_conn = _connect_for_backup(src_db)
+    try:
+        dst_conn = sqlite3.connect(str(dst_db), timeout=30.0)
+        try:
+            src_conn.backup(dst_conn, pages=256, sleep=0.01)
+        finally:
+            dst_conn.close()
+    finally:
+        src_conn.close()
+
+    fin_conn = sqlite3.connect(str(dst_db), timeout=30.0, isolation_level=None)
+    try:
+        fin_conn.execute("PRAGMA trusted_schema = OFF;")
+        ic = fin_conn.execute("PRAGMA integrity_check;").fetchone()[0]
+        if ic != "ok":
+            raise RuntimeError(f"Backup snapshot failed integrity_check ({src_db.name}): {ic}")
+        fin_conn.execute("PRAGMA journal_mode = DELETE;")
+    finally:
+        fin_conn.close()
+
+    for sc in (Path(f"{dst_db}-wal"), Path(f"{dst_db}-shm")):
+        if sc.exists():
+            sc.unlink()
+
+
+def backup_state(
+    db_path: Path | str,
+    dest_archive: Path | str,
+    *,
+    state_db_path: Optional[Path | str] = None,
+    receipt_key_path: Optional[Path | str] = None,
+    logos_dir: Optional[Path | str] = None,
+    subdomains_dir: Optional[Path | str] = None,
+    progress_cb: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    """Create a full-state online `.tar.gz` backup preserving ALL private data, state DB, keys, and assets."""
+    t0 = time.perf_counter()
+    db_p = Path(db_path).expanduser().resolve()
+    if not db_p.is_file():
+        raise FileNotFoundError(f"SQLite DB not found: {db_p}")
+
+    dest_p = Path(dest_archive).expanduser().resolve()
+    dest_p.parent.mkdir(parents=True, exist_ok=True)
+
+    resolved_state_db: Optional[Path] = None
+    if state_db_path is not None:
+        cand = Path(state_db_path).expanduser().resolve()
+        if cand.is_file() and cand != db_p:
+            resolved_state_db = cand
+    else:
+        cand = db_p.parent / "boresight_state.db"
+        if cand.is_file() and cand != db_p:
+            resolved_state_db = cand
+
+    key_p = (
+        Path(receipt_key_path).expanduser().resolve()
+        if receipt_key_path is not None
+        else (db_p.parent / ".receipt_key")
+    )
+    keyring_p = key_p.parent / ".receipt_keys.json"
+
+    sub_src = (
+        Path(subdomains_dir).expanduser().resolve()
+        if subdomains_dir is not None
+        else (db_p.parent / "subdomains")
+    )
+    logo_src = (
+        Path(logos_dir).expanduser().resolve()
+        if logos_dir is not None
+        else (db_p.parent / "logos")
+    )
+
+    with tempfile.TemporaryDirectory(prefix="boresight_backup_") as td:
+        staging = Path(td)
+
+        # 1. Online backup of main corpus DB (keeping ALL private data intact)
+        if progress_cb:
+            progress_cb(f"[backup] Online snapshotting corpus DB: {db_p}")
+        _snapshot_sqlite_online(db_p, staging / "boresight.db")
+
+        # 2. Optional state DB (`boresight_state.db`)
+        has_state_db = False
+        if resolved_state_db is not None:
+            if progress_cb:
+                progress_cb(f"[backup] Online snapshotting state DB: {resolved_state_db}")
+            _snapshot_sqlite_online(resolved_state_db, staging / "state" / "boresight_state.db")
+            has_state_db = True
+
+        # 3. Optional HMAC receipt key & keyring (`0600` metadata)
+        has_receipt_key = False
+        has_receipt_keyring = False
+        sensitive_rels: Set[str] = set()
+        if key_p.is_file() and not key_p.is_symlink():
+            dst_k = staging / "keys" / ".receipt_key"
+            _atomic_write_secret_file(key_p, dst_k, mode=0o600)
+            has_receipt_key = True
+            sensitive_rels.add("keys/.receipt_key")
+        if keyring_p.is_file() and not keyring_p.is_symlink():
+            dst_kr = staging / "keys" / ".receipt_keys.json"
+            _atomic_write_secret_file(keyring_p, dst_kr, mode=0o600)
+            has_receipt_keyring = True
+            sensitive_rels.add("keys/.receipt_keys.json")
+
+        # 4. Bundled offline assets (`subdomains/` and `logos/`)
+        assets_counts = _copy_assets_to_staging(
+            staging,
+            subdomains_src=sub_src,
+            logos_src=logo_src,
+        )
+
+        # 5. Compute SHA-256 manifest for EVERY staged file
+        files_manifest: Dict[str, Dict[str, Any]] = {}
+        for fpath in sorted(staging.rglob("*")):
+            if not fpath.is_file() or fpath.name == "backup_manifest.json":
+                continue
+            rel = fpath.relative_to(staging).as_posix()
+            entry: Dict[str, Any] = {
+                "sha256": _sha256_file(fpath),
+                "bytes": fpath.stat().st_size,
+            }
+            if rel in sensitive_rels:
+                entry["mode"] = "0600"
+            files_manifest[rel] = entry
+
+        total_bytes = sum(v["bytes"] for v in files_manifest.values())
+        manifest: Dict[str, Any] = {
+            "schema": "boresight-state-backup-v1",
+            "format_version": "1.0",
+            "created_at": _utc_now(),
+            "includes_private": True,
+            "has_state_db": has_state_db,
+            "has_receipt_key": has_receipt_key,
+            "has_receipt_keyring": has_receipt_keyring,
+            "assets_counts": assets_counts,
+            "total_bytes": total_bytes,
+            "files": files_manifest,
+        }
+        manifest_path = staging / "backup_manifest.json"
+        manifest_path.write_text(
+            json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        manifest_sha256 = _sha256_file(manifest_path)
+
+        # 6. Package atomically into `.tar.gz`, preserving `0600` on keys and archive when keys included
+        has_sensitive = has_receipt_key or has_receipt_keyring
+        tmp_archive = dest_p.parent / f".{dest_p.name}.{os.getpid()}.tmp"
+        try:
+            with tarfile.open(tmp_archive, "w:gz") as tf:
+                tf.add(manifest_path, arcname="backup_manifest.json")
+                for rel in sorted(files_manifest.keys()):
+                    fp = staging / rel
+                    ti = tf.gettarinfo(str(fp), arcname=rel)
+                    if rel in sensitive_rels:
+                        ti.mode = 0o600
+                    with fp.open("rb") as fh:
+                        tf.addfile(ti, fh)
+            if has_sensitive:
+                try:
+                    os.chmod(tmp_archive, 0o600)
+                except OSError:
+                    pass
+            os.replace(tmp_archive, dest_p)
+            if has_sensitive:
+                try:
+                    os.chmod(dest_p, 0o600)
+                except OSError:
+                    pass
+        except Exception:
+            tmp_archive.unlink(missing_ok=True)
+            raise
+
+    return {
+        "backed_up": True,
+        "archive_path": str(dest_p),
+        "archive_bytes": dest_p.stat().st_size,
+        "archive_sha256": _sha256_file(dest_p),
+        "manifest_sha256": manifest_sha256,
+        "includes_private": True,
+        "has_state_db": has_state_db,
+        "has_receipt_key": has_receipt_key,
+        "has_receipt_keyring": has_receipt_keyring,
+        "assets_counts": assets_counts,
+        "file_count": len(files_manifest),
+        "elapsed_sec": round(time.perf_counter() - t0, 3),
+    }
+
+
+def _verify_backup_sqlite(db_file: Path) -> None:
+    """Verify an extracted backup SQLite file under `PRAGMA trusted_schema = OFF` + allowlist."""
+    ro_conn = sqlite3.connect(_sqlite_ro_uri(db_file), uri=True)
+    try:
+        ro_conn.execute("PRAGMA trusted_schema = OFF;")
+        violations = _audit_sqlite_schema_allowlist(ro_conn)
+        if violations:
+            raise RuntimeError(
+                f"Backup SQLite {db_file.name} failed schema allowlist: {'; '.join(violations[:10])}"
+            )
+        ic = ro_conn.execute("PRAGMA integrity_check;").fetchone()[0]
+        if ic != "ok":
+            raise RuntimeError(f"Backup SQLite {db_file.name} failed integrity_check: {ic}")
+    finally:
+        ro_conn.close()
+
+
+def restore_state(
+    archive_path: Path | str,
+    target_db_path: Path | str,
+    *,
+    state_db_path: Optional[Path | str] = None,
+    receipt_key_path: Optional[Path | str] = None,
+    logos_dir: Optional[Path | str] = None,
+    subdomains_dir: Optional[Path | str] = None,
+    overwrite: bool = False,
+    expected_manifest_sha256: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Verify and atomically restore a full-state `.tar.gz` backup (DB, state DB, `0600` keys, and assets)."""
+    arch_p = Path(archive_path).expanduser().resolve()
+    if not arch_p.is_file():
+        raise FileNotFoundError(f"Backup archive not found: {arch_p}")
+
+    dst_db = Path(target_db_path).expanduser().resolve()
+    dst_state = (
+        Path(state_db_path).expanduser().resolve()
+        if state_db_path is not None
+        else (dst_db.parent / "boresight_state.db")
+    )
+    dst_key = (
+        Path(receipt_key_path).expanduser().resolve()
+        if receipt_key_path is not None
+        else (dst_db.parent / ".receipt_key")
+    )
+    dst_keyring = dst_key.parent / ".receipt_keys.json"
+    dst_subdomains = (
+        Path(subdomains_dir).expanduser().resolve()
+        if subdomains_dir is not None
+        else (dst_db.parent / "subdomains")
+    )
+    dst_logos = (
+        Path(logos_dir).expanduser().resolve()
+        if logos_dir is not None
+        else (dst_db.parent / "logos")
+    )
+
+    with tempfile.TemporaryDirectory(prefix="boresight_restore_") as td:
+        extracted = _extract_pack_archive(
+            arch_p,
+            Path(td),
+            required_manifest="backup_manifest.json",
+        )
+        manifest_path = extracted / "backup_manifest.json"
+        actual_manifest_sha256 = _sha256_file(manifest_path)
+
+        if expected_manifest_sha256 is not None:
+            exp_sha = expected_manifest_sha256.strip().lower()
+            if not hmac.compare_digest(actual_manifest_sha256.lower(), exp_sha):
+                raise RuntimeError(
+                    f"Backup manifest SHA-256 mismatch: expected {exp_sha}, got {actual_manifest_sha256}"
+                )
+
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest.get("schema") != "boresight-state-backup-v1":
+            raise ValueError(f"Unsupported backup manifest schema: {manifest.get('schema')!r}")
+        files_spec: Dict[str, Dict[str, Any]] = manifest.get("files") or {}
+        if not files_spec or "boresight.db" not in files_spec:
+            raise ValueError("backup_manifest.json is missing required boresight.db entry")
+
+        verified_files, _unmanifested, file_errors = _verify_directory_manifest_files(
+            extracted, files_spec, manifest_filename="backup_manifest.json"
+        )
+        if file_errors:
+            raise RuntimeError(f"Refusing to restore invalid backup: {file_errors}")
+
+        src_db = extracted / "boresight.db"
+        src_state = extracted / "state" / "boresight_state.db"
+        src_key = extracted / "keys" / ".receipt_key"
+        src_keyring = extracted / "keys" / ".receipt_keys.json"
+
+        # Refuse overwrite unless explicitly authorized BEFORE touching any destination file
+        if not overwrite:
+            if dst_db.exists():
+                raise FileExistsError(f"Target DB already exists (pass overwrite=True): {dst_db}")
+            if src_state.is_file() and dst_state.exists():
+                raise FileExistsError(f"Target state DB already exists (pass overwrite=True): {dst_state}")
+            if src_key.is_file() and dst_key.exists():
+                raise FileExistsError(f"Target receipt key already exists (pass overwrite=True): {dst_key}")
+            if src_keyring.is_file() and dst_keyring.exists():
+                raise FileExistsError(
+                    f"Target receipt keyring already exists (pass overwrite=True): {dst_keyring}"
+                )
+
+        # Verify SQLite snapshots BEFORE replacing destination files
+        _verify_backup_sqlite(src_db)
+        if src_state.is_file():
+            _verify_backup_sqlite(src_state)
+
+        # Atomically restore corpus DB + optional state DB + strict 0600 keys + assets
+        _atomic_restore_sqlite(src_db, dst_db)
+
+        restored_state: Optional[str] = None
+        if src_state.is_file():
+            _atomic_restore_sqlite(src_state, dst_state)
+            restored_state = str(dst_state)
+
+        restored_key: Optional[str] = None
+        if src_key.is_file():
+            _atomic_write_secret_file(src_key, dst_key, mode=0o600)
+            restored_key = str(dst_key)
+
+        restored_keyring: Optional[str] = None
+        if src_keyring.is_file():
+            _atomic_write_secret_file(src_keyring, dst_keyring, mode=0o600)
+            restored_keyring = str(dst_keyring)
+
+        restored_assets = _restore_assets_from_staging(
+            extracted,
+            subdomains_dst=dst_subdomains,
+            logos_dst=dst_logos,
+        )
+
+    return {
+        "restored": True,
+        "archive_path": str(arch_p),
+        "manifest_sha256": actual_manifest_sha256,
+        "target_db": str(dst_db),
+        "state_db": restored_state,
+        "receipt_key": restored_key,
+        "receipt_keyring": restored_keyring,
+        "restored_assets": restored_assets,
+        "verified_files": verified_files,
     }

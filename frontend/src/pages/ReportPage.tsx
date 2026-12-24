@@ -28,25 +28,26 @@ export default function ReportPage() {
       setLoading(false);
       return;
     }
-    let live = true;
+    const ctrl = new AbortController();
     setLoading(true);
     setError(null);
-    Promise.all([getReportDetail(reportId), getSimilarReports(reportId, 8)])
+    Promise.all([
+      getReportDetail(reportId, ctrl.signal),
+      getSimilarReports(reportId, 8, ctrl.signal),
+    ])
       .then(([rep, sim]) => {
-        if (!live) return;
+        if (ctrl.signal.aborted) return;
         setReport(rep);
         setSimilar(sim);
       })
       .catch((err) => {
-        if (!live) return;
+        if (ctrl.signal.aborted || (err as Error)?.name === "AbortError") return;
         setError(err instanceof Error ? err.message : "Report not found");
       })
       .finally(() => {
-        if (live) setLoading(false);
+        if (!ctrl.signal.aborted) setLoading(false);
       });
-    return () => {
-      live = false;
-    };
+    return () => ctrl.abort();
   }, [reportId]);
 
   if (loading) {

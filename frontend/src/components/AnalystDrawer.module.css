@@ -18,6 +18,12 @@
   transform: none;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .drawer {
+    transition: none;
+  }
+}
+
 .header {
   display: flex;
   align-items: center;
@@ -46,6 +52,31 @@
   font-size: 0.6875rem;
   color: var(--local);
   font-variation-settings: "MONO" 0.55;
+}
+
+.amberTelemetry {
+  color: var(--amber) !important;
+}
+
+.degradedBar {
+  padding: 9px 16px;
+  background: rgba(var(--amber-rgb), 0.1);
+  border-bottom: 1px solid rgba(var(--amber-rgb), 0.4);
+  color: var(--ink);
+  font-size: 0.76rem;
+  line-height: 1.45;
+}
+
+.degradedBar a {
+  color: var(--signal);
+}
+
+.degradedBar code {
+  font-variation-settings: "MONO" 1;
+  background: var(--bg);
+  padding: 1px 4px;
+  border-radius: 3px;
+  font-size: 0.85em;
 }
 
 .headBtns {
@@ -108,9 +139,14 @@
   text-align: left;
 }
 
-.quickChips button:hover {
+.quickChips button:hover:not(:disabled) {
   color: var(--ink);
   border-color: var(--signal);
+}
+
+.quickChips button:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .feed {
@@ -284,9 +320,9 @@
   padding: 6px 14px;
   border-radius: 6px;
   background: var(--signal);
-  color: var(--bg);
+  color: var(--signal-ink);
   font-size: 0.78rem;
-  font-weight: 500;
+  font-weight: 600;
   font-variation-settings: "MONO" 0.5;
 }
 

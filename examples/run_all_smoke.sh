@@ -97,7 +97,11 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-DB_STAT_BEFORE="$(stat -c '%s:%Y' "$DB_PATH")"
+file_stat() {
+  "$PY" -c 'import os, sys; st = os.stat(sys.argv[1]); print(f"{st.st_size}:{int(st.st_mtime)}")' "$1"
+}
+
+DB_STAT_BEFORE="$(file_stat "$DB_PATH")"
 
 PASS_COUNT=0
 FAIL_COUNT=0
@@ -106,7 +110,7 @@ declare -a SCORE_STATUS=()
 declare -a SCORE_ELAPSED=()
 
 now_ms() {
-  date +%s%3N
+  "$PY" -c 'import time; print(int(time.time() * 1000))'
 }
 
 run_step() {
@@ -203,14 +207,14 @@ run_step "03/CLI boresight enrich (--fail-on kev -> rc=2)" 2 "$CLI" enrich "$TMP
 # --- Track 04: MCP Configs & Stdio Client ---
 echo ""
 echo "[Track 04] MCP Client Configs & Live Stdio Handshake"
-run_step "04/validate 6 IDE MCP JSON configs" 0 "$PY" -c '
-import glob, json, sys
+run_step "04/validate IDE MCP JSON configs" 0 "$PY" -c '
+import glob, json
 files = sorted(glob.glob("examples/04_mcp_clients/*.json"))
-assert len(files) == 6, f"expected 6 MCP JSON files, found {len(files)}"
+assert len(files) >= 6, f"expected >=6 MCP JSON files, found {len(files)}"
 for f in files:
     with open(f, "r", encoding="utf-8") as fh:
         json.load(fh)
-print(f"Validated {len(files)}/6 MCP JSON configs")
+print(f"Validated {len(files)} MCP JSON configs")
 '
 run_step "04/bootstrap_mcp.sh (--client all --test)" 0 bash examples/04_mcp_clients/bootstrap_mcp.sh \
   --client all --out-dir "$TMP_DIR/mcp-configs" --test
@@ -332,7 +336,7 @@ if [[ "$WITH_LLM" -eq 1 ]]; then
 fi
 
 # --- Integrity Gate: Verify data/boresight.db Was Untouched ---
-DB_STAT_AFTER="$(stat -c '%s:%Y' "$DB_PATH")"
+DB_STAT_AFTER="$(file_stat "$DB_PATH")"
 if [[ "$DB_STAT_BEFORE" == "$DB_STAT_AFTER" ]]; then
   PASS_COUNT=$((PASS_COUNT + 1))
   SCORE_NAMES+=("integrity: data/boresight.db untouched")

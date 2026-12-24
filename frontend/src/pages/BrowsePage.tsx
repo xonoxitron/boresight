@@ -13,7 +13,14 @@ import {
   getReports,
   semanticSearch,
 } from "@/lib/api";
+import {
+  buildNotesBundleMarkdown,
+  buildNotesCsv,
+  buildReportsCsv,
+  downloadText,
+} from "@/lib/export";
 import { money, num, shortHash } from "@/lib/format";
+import { useSystemHealth } from "@/lib/SystemContext";
 import { CLASSES, SEVERITIES } from "@/lib/taxonomy";
 import type { CustomDoc, ReceiptRecord, ReportListItem, SemanticHit } from "@/lib/types";
 import p from "@/styles/plain.module.css";
@@ -21,8 +28,11 @@ import s from "./BrowsePage.module.css";
 
 type SearchMode = "hybrid" | "semantic" | "lexical";
 
+const PAGE_SIZE = 50;
+
 export default function BrowsePage() {
   const [searchParams, setSearchParams] = useSearchParams();
+  const { health, readonly } = useSystemHealth();
   const initialTab = searchParams.get("tab") === "notes" ? "notes" : "reports";
   const [tab, setTab] = useState<"reports" | "notes">(initialTab);
 
@@ -40,6 +50,8 @@ export default function BrowsePage() {
   const [sort, setSort] = useState("votes");
 
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [reportsError, setReportsError] = useState<string | null>(null);
   const [total, setTotal] = useState(0);
   const [rows, setRows] = useState<ReportListItem[]>([]);
   const [semHits, setSemHits] = useState<SemanticHit[] | null>(null);
@@ -48,9 +60,16 @@ export default function BrowsePage() {
 
   // Custom notes state
   const [notes, setNotes] = useState<CustomDoc[]>([]);
+  const [notesCount, setNotesCount] = useState<number>(health?.database?.custom_docs_count ?? 0);
   const [noteSearch, setNoteSearch] = useState("");
   const [notesLoading, setNotesLoading] = useState(false);
+  const [notesError, setNotesError] = useState<string | null>(null);
   const [activeNote, setActiveNote] = useState<CustomDoc | null>(null);
+  const [editingSlug, setEditingSlug] = useState<string | null>(null);
+  const [confirmDeleteSlug, setConfirmDeleteSlug] = useState<string | null>(null);
+  const [splitPreview, setSplitPreview] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
+
   const [noteTitle, setNoteTitle] = useState("");
   const [noteSlug, setNoteSlug] = useState("");
   const [noteProgram, setNoteProgram] = useState("");
@@ -66,57 +85,131 @@ export default function BrowsePage() {
     return () => clearTimeout(t);
   }, [query]);
 
-  // Fetch reports or semantic hits
+  // Fetch initial custom notes count on mount so tab badge is immediately accurate
+  useEffect(() => {
+    const ctrl = new AbortController();
+    getCustomDocs("", ctrl.signal)
+      .then((list) => {
+        if (!ctrl.signal.aborted) {
+          setNotesCount(list.length);
+          if (tab === "notes") setNotes(list);
+        }
+      })
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Fetch reports or semantic hits with AbortController
   useEffect(() => {
     if (tab !== "reports") return;
-    let live = true;
+    const ctrl = new AbortController();
     setLoading(true);
+    setReportsError(null);
+    const minBountyNum = Number(minBounty) || 0;
     const useVector = debouncedQ.length >= 2 && (mode === "hybrid" || mode === "semantic");
+
     if (useVector) {
-      semanticSearch({
-        query: debouncedQ,
-        scope,
-        mode,
-        alpha,
-        topic: cls || undefined,
-        program: program.trim() || undefined,
-        min_severity: minSev || undefined,
-        status: status || undefined,
-        limit: 40,
-      })
+      semanticSearch(
+        {
+          query: debouncedQ,
+          scope,
+          mode,
+          alpha,
+          topic: cls || undefined,
+          program: program.trim() || undefined,
+          min_severity: minSev || undefined,
+          status: status || undefined,
+          limit: 40,
+        },
+        ctrl.signal,
+      )
         .then((res) => {
-          if (!live) return;
-          setSemHits(res.results);
-          setTotal(res.total);
+          if (ctrl.signal.aborted) return;
+          const filtered =
+            minBountyNum > 0
+              ? res.results.filter((h) => (h.bounty ?? 0) >= minBountyNum)
+              : res.results;
+          setSemHits(filtered);
+          setTotal(minBountyNum > 0 ? filtered.length : res.total);
           setReceipt(res.receipt ?? null);
           setEffectiveMode(res.effective_mode || mode);
           setRows([]);
         })
-        .catch(() => {
-          if (!live) return;
-          // Graceful fallback to lexical /api/reports
-          getReports({
-            q: debouncedQ,
-            cls: cls || undefined,
-            program: program.trim() || undefined,
-            min_severity: minSev || undefined,
-            min_bounty: Number(minBounty) || undefined,
-            status: status || undefined,
-            sort,
-            limit: 40,
-          }).then((lex) => {
-            if (!live) return;
-            setSemHits(null);
-            setRows(lex.rows);
-            setTotal(lex.total);
-            setEffectiveMode("lexical-fallback");
-          });
+        .catch((err) => {
+          if (ctrl.signal.aborted || (err as Error)?.name === "AbortError") return;
+          getReports(
+            {
+              q: debouncedQ,
+              cls: cls || undefined,
+              program: program.trim() || undefined,
+              min_severity: minSev || undefined,
+              min_bounty: minBountyNum || undefined,
+              status: status || undefined,
+              sort,
+              limit: PAGE_SIZE,
+            },
+            ctrl.signal,
+          )
+            .then((lex) => {
+              if (ctrl.signal.aborted) return;
+              setSemHits(null);
+              setRows(lex.rows);
+              setTotal(lex.total);
+              setEffectiveMode("lexical-fallback");
+            })
+            .catch((lexErr) => {
+              if ((lexErr as Error)?.name === "AbortError") return;
+              if (!ctrl.signal.aborted) {
+                setReportsError(lexErr instanceof Error ? lexErr.message : "Failed to search reports");
+              }
+            });
         })
         .finally(() => {
-          if (live) setLoading(false);
+          if (!ctrl.signal.aborted) setLoading(false);
         });
     } else {
-      getReports({
+      getReports(
+        {
+          q: debouncedQ || undefined,
+          cls: cls || undefined,
+          program: program.trim() || undefined,
+          min_severity: minSev || undefined,
+          min_bounty: minBountyNum || undefined,
+          status: status || undefined,
+          sort,
+          offset: 0,
+          limit: PAGE_SIZE,
+        },
+        ctrl.signal,
+      )
+        .then((res) => {
+          if (ctrl.signal.aborted) return;
+          setSemHits(null);
+          setReceipt(null);
+          setEffectiveMode("lexical");
+          setRows(res.rows);
+          setTotal(res.total);
+        })
+        .catch((err) => {
+          if ((err as Error)?.name === "AbortError") return;
+          if (!ctrl.signal.aborted) {
+            setRows([]);
+            setTotal(0);
+            setReportsError(err instanceof Error ? err.message : "Failed to load reports");
+          }
+        })
+        .finally(() => {
+          if (!ctrl.signal.aborted) setLoading(false);
+        });
+    }
+    return () => ctrl.abort();
+  }, [tab, debouncedQ, mode, scope, alpha, cls, program, minSev, minBounty, status, sort]);
+
+  const handleLoadMoreReports = async () => {
+    if (loadingMore || semHits || rows.length >= total) return;
+    setLoadingMore(true);
+    try {
+      const res = await getReports({
         q: debouncedQ || undefined,
         cls: cls || undefined,
         program: program.trim() || undefined,
@@ -124,51 +217,86 @@ export default function BrowsePage() {
         min_bounty: Number(minBounty) || undefined,
         status: status || undefined,
         sort,
-        limit: 50,
-      })
-        .then((res) => {
-          if (!live) return;
-          setSemHits(null);
-          setReceipt(null);
-          setEffectiveMode("lexical");
-          setRows(res.rows);
-          setTotal(res.total);
-        })
-        .catch(() => {
-          if (live) {
-            setRows([]);
-            setTotal(0);
-          }
-        })
-        .finally(() => {
-          if (live) setLoading(false);
-        });
+        offset: rows.length,
+        limit: PAGE_SIZE,
+      });
+      setRows((prev) => {
+        const seen = new Set(prev.map((r) => r.id));
+        const extra = res.rows.filter((r) => !seen.has(r.id));
+        return [...prev, ...extra];
+      });
+      setTotal(res.total);
+    } catch (err) {
+      setReportsError(err instanceof Error ? err.message : "Failed to load more reports");
+    } finally {
+      setLoadingMore(false);
     }
-    return () => {
-      live = false;
-    };
-  }, [tab, debouncedQ, mode, scope, alpha, cls, program, minSev, minBounty, status, sort]);
+  };
 
-  const loadNotes = useCallback((q = "") => {
+  const loadNotes = useCallback((q = "", signal?: AbortSignal) => {
     setNotesLoading(true);
-    getCustomDocs(q)
-      .then((list) => setNotes(list))
-      .catch(() => setNotes([]))
-      .finally(() => setNotesLoading(false));
+    setNotesError(null);
+    getCustomDocs(q, signal)
+      .then((list) => {
+        if (!signal?.aborted) {
+          setNotes(list);
+          if (!q) setNotesCount(list.length);
+        }
+      })
+      .catch((err) => {
+        if ((err as Error)?.name === "AbortError") return;
+        if (!signal?.aborted) {
+          setNotesError(err instanceof Error ? err.message : "Failed to load custom notes");
+        }
+      })
+      .finally(() => {
+        if (!signal?.aborted) setNotesLoading(false);
+      });
   }, []);
 
   useEffect(() => {
     if (tab !== "notes") return;
-    const t = setTimeout(() => loadNotes(noteSearch.trim()), 180);
-    return () => clearTimeout(t);
+    const ctrl = new AbortController();
+    const t = setTimeout(() => loadNotes(noteSearch.trim(), ctrl.signal), 180);
+    return () => {
+      clearTimeout(t);
+      ctrl.abort();
+    };
   }, [tab, noteSearch, loadNotes]);
 
-  const handleCreateNote = async (e: React.FormEvent) => {
+  const resetNoteForm = () => {
+    setEditingSlug(null);
+    setNoteTitle("");
+    setNoteSlug("");
+    setNoteProgram("");
+    setNoteClass("");
+    setNoteSev("medium");
+    setNoteTags("");
+    setNoteContent("");
+  };
+
+  const handleStartEdit = (doc: CustomDoc) => {
+    if (readonly) return;
+    setEditingSlug(doc.slug);
+    setNoteSlug(doc.slug);
+    setNoteTitle(doc.title);
+    setNoteProgram(doc.program || "");
+    setNoteClass(doc.vuln_class || "");
+    setNoteSev(doc.severity || "medium");
+    setNoteTags(doc.tags.join(", "));
+    setNoteContent(doc.content);
+    setNoteMsg(null);
+    setNotesError(null);
+  };
+
+  const handleSaveNote = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!noteTitle.trim() || !noteContent.trim() || noteSaving) return;
+    if (readonly || !noteTitle.trim() || !noteContent.trim() || noteSaving) return;
     setNoteSaving(true);
     setNoteMsg(null);
+    setNotesError(null);
     const slug =
+      editingSlug ||
       noteSlug.trim() ||
       noteTitle
         .trim()
@@ -191,35 +319,91 @@ export default function BrowsePage() {
           .filter(Boolean),
         content: noteContent,
       });
-      setNoteTitle("");
-      setNoteSlug("");
-      setNoteProgram("");
-      setNoteClass("");
-      setNoteTags("");
-      setNoteContent("");
-      setNoteMsg("Saved, FTS5-indexed, and embedded into local SQLite.");
-      loadNotes();
+      const wasEdit = Boolean(editingSlug);
+      resetNoteForm();
+      setNoteMsg(
+        wasEdit
+          ? `Updated note "${slug}", re-indexed FTS5, and refreshed local Int8 vector.`
+          : "Saved, FTS5-indexed, and embedded into local SQLite.",
+      );
+      loadNotes(noteSearch.trim());
     } catch (err) {
-      setNoteMsg(err instanceof Error ? err.message : "Failed to save note");
+      setNotesError(err instanceof Error ? err.message : "Failed to save note");
     } finally {
       setNoteSaving(false);
     }
   };
 
-  const handleFileUpload = (file: File | undefined) => {
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const txt = typeof reader.result === "string" ? reader.result : "";
+  const handleBulkMarkdownImport = async (files: FileList | File[]) => {
+    if (readonly) return;
+    const list = Array.from(files).filter((f) => /\.(md|markdown|txt)$/i.test(f.name));
+    if (list.length === 0) return;
+
+    if (list.length === 1) {
+      const file = list[0];
+      const txt = await file.text();
       setNoteContent(txt);
-      if (!noteTitle) setNoteTitle(file.name.replace(/\.(md|txt)$/i, ""));
-    };
-    reader.readAsText(file);
+      if (!noteTitle) setNoteTitle(file.name.replace(/\.(md|markdown|txt)$/i, ""));
+      return;
+    }
+
+    // Multi-file batch upsert
+    setNoteSaving(true);
+    setNotesError(null);
+    let imported = 0;
+    try {
+      for (const file of list) {
+        const txt = await file.text();
+        if (!txt.trim()) continue;
+        const baseName = file.name.replace(/\.(md|markdown|txt)$/i, "");
+        const slug =
+          baseName
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "-")
+            .replace(/^-|-$/g, "")
+            .slice(0, 64) || `note-${Date.now().toString(36)}`;
+        await createCustomDoc({
+          slug,
+          title: baseName,
+          program: noteProgram.trim() || undefined,
+          vuln_class: noteClass || undefined,
+          severity: noteSev || undefined,
+          tags: ["imported"],
+          content: txt,
+        });
+        imported++;
+      }
+      setNoteMsg(`Imported ${imported} Markdown files into local custom_docs + FTS5 + Int8 vectors.`);
+      loadNotes(noteSearch.trim());
+    } catch (err) {
+      setNotesError(err instanceof Error ? err.message : "Bulk import failed");
+    } finally {
+      setNoteSaving(false);
+    }
   };
 
+  const handleConfirmDelete = async (slug: string) => {
+    if (readonly) return;
+    setNotesError(null);
+    try {
+      await deleteCustomDoc(slug);
+      setConfirmDeleteSlug(null);
+      if (activeNote?.slug === slug) setActiveNote(null);
+      if (editingSlug === slug) resetNoteForm();
+      setNoteMsg(`Deleted note "${slug}".`);
+      loadNotes(noteSearch.trim());
+    } catch (err) {
+      setNotesError(err instanceof Error ? err.message : "Failed to delete note");
+    }
+  };
+
+  // Preserve URL search params across tab switches
   const switchTab = (next: "reports" | "notes") => {
     setTab(next);
-    setSearchParams(next === "notes" ? { tab: "notes" } : {});
+    const sp = new URLSearchParams(searchParams);
+    if (next === "notes") sp.set("tab", "notes");
+    else sp.delete("tab");
+    setSearchParams(sp);
   };
 
   return (
@@ -244,7 +428,7 @@ export default function BrowsePage() {
           aria-selected={tab === "notes"}
           onClick={() => switchTab("notes")}
         >
-          Custom Notes ({notes.length})
+          Custom Notes ({notesCount})
         </button>
       </div>
 
@@ -255,7 +439,7 @@ export default function BrowsePage() {
               className={s.searchInput}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search write-ups & titles (e.g. 'bypass SSRF allowlist via redirect', 'GraphQL IDOR')…"
+              placeholder="Search write-ups & titles (e.g. 'bypass SSRF allowlist via redirect', 'GraphQL IDOR')..."
               aria-label="Search reports"
             />
             <div className={p.pick} style={{ margin: 0 }} role="group" aria-label="Search mode">
@@ -318,7 +502,7 @@ export default function BrowsePage() {
             <input
               value={program}
               onChange={(e) => setProgram(e.target.value)}
-              placeholder="Program filter…"
+              placeholder="Program filter..."
               aria-label="Filter by program"
               style={{ width: 160 }}
             />
@@ -352,13 +536,32 @@ export default function BrowsePage() {
             }}
           >
             <StatusFilter current={status} onChange={setStatus} />
-            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <span className={p.badge}>
-                {loading ? "Querying…" : `${num(total)} matches · ${effectiveMode || mode}`}
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <span className={p.badge} role="status" aria-live="polite">
+                {loading ? "Querying..." : `${num(total)} matches · ${effectiveMode || mode}`}
               </span>
+              {!semHits && rows.length > 0 && (
+                <button
+                  type="button"
+                  className={s.miniExportBtn}
+                  onClick={() =>
+                    downloadText("boresight-reports.csv", buildReportsCsv(rows), "text/csv;charset=utf-8")
+                  }
+                >
+                  Export .csv
+                </button>
+              )}
               {receipt && <ReceiptChip receipt={receipt} />}
             </div>
           </div>
+
+          {reportsError && (
+            <div className={p.plate} data-hot="" role="alert">
+              <p>
+                <b>Search Error:</b> {reportsError}
+              </p>
+            </div>
+          )}
 
           {loading && !semHits && rows.length === 0 ? (
             <SkeletonRows rows={8} />
@@ -442,25 +645,76 @@ export default function BrowsePage() {
               <b>No reports match the current filter set.</b>
             </div>
           ) : (
-            <ReportList rows={rows} />
+            <>
+              <ReportList rows={rows} />
+              {rows.length < total && (
+                <div style={{ marginTop: 18 }}>
+                  <button
+                    type="button"
+                    className={s.loadMoreBtn}
+                    disabled={loadingMore}
+                    onClick={handleLoadMoreReports}
+                  >
+                    {loadingMore
+                      ? "Loading more..."
+                      : `Load more (${num(rows.length)} of ${num(total)} shown)`}
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </>
       ) : (
         <div className={s.notesGrid}>
           {/* Composer for local private Markdown notes */}
-          <form className={s.noteForm} onSubmit={handleCreateNote}>
-            <h2 style={{ margin: "0 0 4px" }} data-local="">
-              Index Private Research Note
-            </h2>
+          <form
+            className={s.noteForm}
+            data-drag={dragActive ? "" : undefined}
+            onSubmit={handleSaveNote}
+            onDragOver={(e) => {
+              if (readonly) return;
+              e.preventDefault();
+              setDragActive(true);
+            }}
+            onDragLeave={() => setDragActive(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragActive(false);
+              if (!readonly && e.dataTransfer.files?.length) {
+                handleBulkMarkdownImport(e.dataTransfer.files);
+              }
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <h2 style={{ margin: "0 0 4px" }} data-local="">
+                {editingSlug ? `Edit Note (${editingSlug})` : "Index Private Research Note"}
+              </h2>
+              {editingSlug && (
+                <button type="button" className={s.miniExportBtn} onClick={resetNoteForm}>
+                  Cancel Edit
+                </button>
+              )}
+            </div>
+
+            {readonly && (
+              <div className={p.plate} data-amber="" style={{ margin: 0 }}>
+                <p>
+                  <b>Read-Only Mode:</b> Creating, editing, importing, and deleting private notes
+                  is disabled while running with <code>--readonly</code>.
+                </p>
+              </div>
+            )}
+
             <p style={{ fontSize: "0.84rem", color: "var(--dim)", margin: 0 }}>
-              Stored locally in <code>custom_docs</code> + FTS5 + Int8 vector table. Searchable via
-              Hybrid Search, MCP, SDK, and ASMIE Analyst without polluting HackerOne corpus stats.
+              Stored locally in <code>custom_docs</code> + FTS5 + Int8 vector table. Drop one or
+              multiple <code>.md</code> files directly onto this form to import.
             </p>
             <div>
               <label htmlFor="n-title">Title *</label>
               <input
                 id="n-title"
                 required
+                disabled={readonly}
                 value={noteTitle}
                 onChange={(e) => setNoteTitle(e.target.value)}
                 placeholder="e.g. Internal OAuth state fixation bypass note"
@@ -468,9 +722,10 @@ export default function BrowsePage() {
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
               <div>
-                <label htmlFor="n-slug">Slug (optional)</label>
+                <label htmlFor="n-slug">Slug {editingSlug ? "(locked for update)" : "(optional)"}</label>
                 <input
                   id="n-slug"
+                  disabled={readonly || Boolean(editingSlug)}
                   value={noteSlug}
                   onChange={(e) => setNoteSlug(e.target.value)}
                   placeholder="auto-generated if empty"
@@ -480,6 +735,7 @@ export default function BrowsePage() {
                 <label htmlFor="n-prog">Program / Engagement</label>
                 <input
                   id="n-prog"
+                  disabled={readonly}
                   value={noteProgram}
                   onChange={(e) => setNoteProgram(e.target.value)}
                   placeholder="e.g. acme-q1"
@@ -491,6 +747,7 @@ export default function BrowsePage() {
                 <label htmlFor="n-cls">Class</label>
                 <select
                   id="n-cls"
+                  disabled={readonly}
                   value={noteClass}
                   onChange={(e) => setNoteClass(e.target.value)}
                 >
@@ -504,7 +761,7 @@ export default function BrowsePage() {
               </div>
               <div>
                 <label htmlFor="n-sev">Severity</label>
-                <select id="n-sev" value={noteSev} onChange={(e) => setNoteSev(e.target.value)}>
+                <select id="n-sev" disabled={readonly} value={noteSev} onChange={(e) => setNoteSev(e.target.value)}>
                   {SEVERITIES.map((sv) => (
                     <option key={sv} value={sv}>
                       {sv}
@@ -517,57 +774,124 @@ export default function BrowsePage() {
               <label htmlFor="n-tags">Tags (comma-separated)</label>
               <input
                 id="n-tags"
+                disabled={readonly}
                 value={noteTags}
                 onChange={(e) => setNoteTags(e.target.value)}
                 placeholder="oauth, waf, bypass, internal"
               />
             </div>
             <div>
-              <label htmlFor="n-file">Import Markdown File (.md / .txt)</label>
+              <label htmlFor="n-file">Import Markdown File(s) (.md / .txt)</label>
               <input
                 id="n-file"
                 type="file"
-                accept=".md,.txt,text/markdown,text/plain"
-                onChange={(e) => handleFileUpload(e.target.files?.[0])}
+                multiple
+                disabled={readonly}
+                accept=".md,.markdown,.txt,text/markdown,text/plain"
+                onChange={(e) => {
+                  if (e.target.files?.length) handleBulkMarkdownImport(e.target.files);
+                }}
               />
             </div>
             <div>
-              <label htmlFor="n-body">Markdown Content *</label>
-              <textarea
-                id="n-body"
-                required
-                value={noteContent}
-                onChange={(e) => setNoteContent(e.target.value)}
-                placeholder="Write reproduction notes, HTTP requests, bypass observations…"
-              />
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+                <label htmlFor="n-body" style={{ margin: 0 }}>
+                  Markdown Content *
+                </label>
+                <button
+                  type="button"
+                  className={s.miniExportBtn}
+                  aria-pressed={splitPreview}
+                  onClick={() => setSplitPreview((v) => !v)}
+                >
+                  {splitPreview ? "Hide Preview" : "Split Preview"}
+                </button>
+              </div>
+              <div className={splitPreview ? s.splitWrap : undefined}>
+                <textarea
+                  id="n-body"
+                  required
+                  disabled={readonly}
+                  value={noteContent}
+                  onChange={(e) => setNoteContent(e.target.value)}
+                  placeholder="Write reproduction notes, HTTP requests, bypass observations..."
+                />
+                {splitPreview && (
+                  <div className={s.livePreview}>
+                    {noteContent.trim() ? (
+                      <Writeup linkifyCitations>{noteContent}</Writeup>
+                    ) : (
+                      <span style={{ color: "var(--dim)", fontSize: "0.8rem" }}>Live Markdown preview...</span>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
             <button
               type="submit"
-              disabled={noteSaving || !noteTitle.trim() || !noteContent.trim()}
+              disabled={readonly || noteSaving || !noteTitle.trim() || !noteContent.trim()}
+              title={readonly ? "Disabled in --readonly mode" : undefined}
               style={{
                 height: 38,
                 borderRadius: 6,
                 background: "var(--local)",
-                color: "var(--bg)",
-                fontWeight: 500,
+                color: "var(--local-ink)",
+                fontWeight: 600,
                 fontSize: "0.84rem",
                 fontVariationSettings: '"MONO" 0.55',
+                opacity: readonly ? 0.45 : 1,
+                cursor: readonly ? "not-allowed" : "pointer",
               }}
             >
-              {noteSaving ? "Indexing & Embedding…" : "Save Local Note →"}
+              {noteSaving
+                ? "Indexing & Embedding..."
+                : editingSlug
+                  ? "Update Local Note →"
+                  : "Save Local Note →"}
             </button>
             {noteMsg && (
-              <div className={p.plate} data-local="" style={{ margin: "4px 0 0" }}>
+              <div className={p.plate} data-local="" role="status" aria-live="polite" style={{ margin: "4px 0 0" }}>
                 <p>{noteMsg}</p>
+              </div>
+            )}
+            {notesError && (
+              <div className={p.plate} data-hot="" role="alert" style={{ margin: "4px 0 0" }}>
+                <p>
+                  <b>Notes Error:</b> {notesError}
+                </p>
               </div>
             )}
           </form>
 
           {/* Existing custom notes */}
           <div>
-            <h2 style={{ marginTop: 0 }} data-local="">
-              Stored Private Notes ({notes.length})
-            </h2>
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 10 }}>
+              <h2 style={{ margin: 0, flex: 1 }} data-local="">
+                Stored Private Notes ({notes.length})
+              </h2>
+              {notes.length > 0 && (
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    type="button"
+                    className={s.miniExportBtn}
+                    onClick={() =>
+                      downloadText("boresight-notes.md", buildNotesBundleMarkdown(notes))
+                    }
+                  >
+                    Export .md
+                  </button>
+                  <button
+                    type="button"
+                    className={s.miniExportBtn}
+                    onClick={() =>
+                      downloadText("boresight-notes.csv", buildNotesCsv(notes), "text/csv;charset=utf-8")
+                    }
+                  >
+                    Export .csv
+                  </button>
+                </div>
+              )}
+            </div>
             <div style={{ marginBottom: 12 }}>
               <input
                 type="search"
@@ -608,14 +932,38 @@ export default function BrowsePage() {
                       </button>
                       <button
                         type="button"
-                        onClick={async () => {
-                          await deleteCustomDoc(doc.slug).catch(() => {});
-                          if (activeNote?.slug === doc.slug) setActiveNote(null);
-                          loadNotes();
-                        }}
+                        disabled={readonly}
+                        title={readonly ? "Disabled in --readonly mode" : "Edit note"}
+                        onClick={() => handleStartEdit(doc)}
                       >
-                        Delete
+                        Edit
                       </button>
+                      {confirmDeleteSlug === doc.slug ? (
+                        <>
+                          <button
+                            type="button"
+                            className={s.dangerBtn}
+                            onClick={() => handleConfirmDelete(doc.slug)}
+                          >
+                            Confirm Delete
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteSlug(null)}
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={readonly}
+                          title={readonly ? "Disabled in --readonly mode" : "Delete note"}
+                          onClick={() => setConfirmDeleteSlug(doc.slug)}
+                        >
+                          Delete
+                        </button>
+                      )}
                     </div>
                   </div>
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>

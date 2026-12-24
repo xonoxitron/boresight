@@ -1,6 +1,7 @@
 import type { CSSProperties } from "react";
 import { useEffect, useMemo, useState } from "react";
-import { copyText } from "@/lib/export";
+import { authFetch } from "@/lib/api";
+import { copyText, downloadText, safeSlug } from "@/lib/export";
 import { num } from "@/lib/format";
 import s from "./Surface.module.css";
 
@@ -10,7 +11,7 @@ const R1 = 96;
 const R0 = 122;
 const REACH = 132;
 
-/** Standalone rotating SVG SurfaceDial for Chaos subdomains. */
+/** Standalone rotating SVG SurfaceDial for Chaos subdomains with full keyboard parity & token auth. */
 export default function SurfaceDial({
   program,
   logo,
@@ -31,6 +32,7 @@ export default function SurfaceDial({
   const [list, setList] = useState<{ key: string; total: number; rows: string[] } | null>(null);
   const [rot, setRot] = useState(0);
   const [copiedHosts, setCopiedHosts] = useState(false);
+  const [downloading, setDownloading] = useState<string | null>(null);
 
   const spokes = useMemo(() => {
     if (!branches.length) return [];
@@ -58,18 +60,19 @@ export default function SurfaceDial({
   const key = `program=${encodeURIComponent(program)}&suffix=${encodeURIComponent(suffix)}&q=${encodeURIComponent(q)}`;
 
   useEffect(() => {
-    let live = true;
-    fetch(`/api/subdomains?${key}`)
-      .then((r) => r.json())
+    const ctrl = new AbortController();
+    authFetch(`/api/subdomains?${key}`, { signal: ctrl.signal })
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`${r.status}`))))
       .then((j) => {
-        if (live) setList({ key, total: Number(j.total ?? 0), rows: Array.isArray(j.rows) ? j.rows : [] });
+        if (!ctrl.signal.aborted) {
+          setList({ key, total: Number(j.total ?? 0), rows: Array.isArray(j.rows) ? j.rows : [] });
+        }
       })
-      .catch(() => {
-        if (live) setList({ key, total: 0, rows: [] });
+      .catch((err) => {
+        if ((err as Error)?.name === "AbortError") return;
+        if (!ctrl.signal.aborted) setList({ key, total: 0, rows: [] });
       });
-    return () => {
-      live = false;
-    };
+    return () => ctrl.abort();
   }, [key]);
 
   useEffect(() => {
@@ -79,8 +82,8 @@ export default function SurfaceDial({
 
   const more = () => {
     if (!list) return;
-    fetch(`/api/subdomains?${key}&offset=${list.rows.length}`)
-      .then((r) => r.json())
+    authFetch(`/api/subdomains?${key}&offset=${list.rows.length}`)
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`${r.status}`))))
       .then((j) =>
         setList((p) =>
           p && p.key === key && Array.isArray(j.rows) ? { ...p, rows: [...p.rows, ...j.rows] } : p,
@@ -89,11 +92,26 @@ export default function SurfaceDial({
       .catch(() => {});
   };
 
+  const handleAuthDownload = async (sfx: string) => {
+    const url = `/api/subdomains/download?program=${encodeURIComponent(program)}${sfx ? `&suffix=${encodeURIComponent(sfx)}` : ""}`;
+    setDownloading(sfx || "all");
+    try {
+      const res = await authFetch(url);
+      if (!res.ok) return;
+      const txt = await res.text();
+      downloadText(
+        `boresight-subdomains-${safeSlug(program)}${sfx ? `-${safeSlug(sfx)}` : ""}.txt`,
+        txt,
+        "text/plain;charset=utf-8",
+      );
+    } finally {
+      setDownloading(null);
+    }
+  };
+
   const shown = hover >= 0 ? hover : sel;
   const focus = shown >= 0 ? spokes[shown] : null;
   const ready = list?.key === key;
-  const download = (sfx: string) =>
-    `/api/subdomains/download?program=${encodeURIComponent(program)}${sfx ? `&suffix=${encodeURIComponent(sfx)}` : ""}`;
 
   return (
     <div className={s.surface}>
@@ -101,7 +119,7 @@ export default function SurfaceDial({
         <svg
           viewBox="-350 -350 700 700"
           className={s.dial}
-          role="img"
+          role="group"
           aria-label={`${num(total)} subdomains of ${program}, drawn by domain`}
         >
           <circle r="262" className={s.bezel} />
@@ -117,9 +135,21 @@ export default function SurfaceDial({
                   transform={`rotate(${b.mid})`}
                   className={`${s.spoke} ${on ? s.on : ""} ${shown >= 0 && !on ? s.dim : ""}`}
                   style={{ "--i": i } as CSSProperties}
+                  role="button"
+                  tabIndex={0}
+                  aria-pressed={sel === i}
+                  aria-label={`${b.suffix}: ${num(b.count)} subdomains`}
                   onMouseEnter={() => setHover(i)}
                   onMouseLeave={() => setHover(-1)}
+                  onFocus={() => setHover(i)}
+                  onBlur={() => setHover(-1)}
                   onClick={() => choose(sel === i ? -1 : i)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      choose(sel === i ? -1 : i);
+                    }
+                  }}
                 >
                   <path
                     d={`M0 0 C ${R1 * 0.45} 0 ${R1 * 0.55} 0 ${R1} 0`}
@@ -159,14 +189,26 @@ export default function SurfaceDial({
                       textAnchor={flip ? "end" : "start"}
                       dominantBaseline="central"
                     >
-                      {b.name.length > 13 && !on ? b.name.slice(0, 12) + "…" : b.name}
+                      {b.name.length > 13 && !on ? b.name.slice(0, 12) + "..." : b.name}
                     </text>
                   )}
                 </g>
               );
             })}
           </g>
-          <g className={s.hub} onClick={() => choose(-1)}>
+          <g
+            className={s.hub}
+            role="button"
+            tabIndex={0}
+            aria-label={`Reset domain filter to all ${num(total)} subdomains of ${program}`}
+            onClick={() => choose(-1)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                choose(-1);
+              }
+            }}
+          >
             <circle r="50" className={s.hubRing} />
             {logo ? (
               <>
@@ -210,7 +252,7 @@ export default function SurfaceDial({
         <div className={s.head}>
           <div>
             <b>{sel >= 0 && branches[sel] ? branches[sel].suffix : "All subdomains"}</b>
-            <small>{ready ? `${num(list.total)} ${q ? "match" : "hosts"}` : "Loading…"}</small>
+            <small>{ready ? `${num(list.total)} ${q ? "match" : "hosts"}` : "Loading..."}</small>
           </div>
           {sel >= 0 && (
             <button type="button" onClick={() => choose(-1)}>
@@ -251,13 +293,19 @@ export default function SurfaceDial({
               {copiedHosts ? `Copied ${num(list.rows.length)} hosts` : `Copy visible (${num(list.rows.length)})`}
             </button>
           )}
-          <a href={download("")} download>
-            Download all {num(total)} (.txt)
-          </a>
+          <button type="button" onClick={() => handleAuthDownload("")} disabled={downloading === "all"}>
+            {downloading === "all" ? "Downloading..." : `Download all ${num(total)} (.txt)`}
+          </button>
           {sel >= 0 && branches[sel] && (
-            <a href={download(branches[sel].suffix)} download>
-              Download {branches[sel].suffix} ({num(branches[sel].count)})
-            </a>
+            <button
+              type="button"
+              onClick={() => handleAuthDownload(branches[sel].suffix)}
+              disabled={downloading === branches[sel].suffix}
+            >
+              {downloading === branches[sel].suffix
+                ? "Downloading..."
+                : `Download ${branches[sel].suffix} (${num(branches[sel].count)})`}
+            </button>
           )}
         </div>
       </div>

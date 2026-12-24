@@ -1,6 +1,6 @@
-# Boresight Examples: Interactive Use-Case Matrix (64 Files Across 10 Tracks)
+# Boresight Examples: Interactive Use-Case Matrix (65 Files Across 10 Tracks)
 
-Boresight (`v0.3.0`) ships **64 runnable scripts, IDE MCP configs, polyglot C99/Go/Rust/Node.js consumers, OpenAI/Anthropic/Ollama tool-calling & MCP Resources clients, scanner & `xonoxitron` ecosystem bridges, ML training recipes, and bare-metal ASMIE `v0.4.0` benchmarks** across 10 directories (`01_` through `10_`), plus a 1-command offline smoke runner ([`run_all_smoke.sh`](run_all_smoke.sh)).
+Boresight (`v0.4.0`) ships **65 runnable scripts, IDE MCP configs, polyglot C99/Go/Rust/Node.js consumers, OpenAI/Anthropic/Ollama tool-calling & MCP Resources clients, scanner & `xonoxitron` ecosystem bridges, reusable GitHub Action workflow, ML training recipes, and bare-metal ASMIE `v0.4.0` benchmarks** across 10 directories (`01_` through `10_`), plus a 1-command offline smoke runner ([`run_all_smoke.sh`](run_all_smoke.sh)).
 
 Every default smoke script runs **100% offline (`BORESIGHT_OFFLINE=1`)** and leaves `data/boresight.db` completely untouched (`readonly=True` or isolated `/tmp` WAL-safe backups).
 
@@ -75,7 +75,7 @@ Or via the root `Makefile`: `make test-examples`.
 
 ---
 
-## Complete File Index (All 64 Files Across `01_`-`10_`)
+## Complete File Index (All 65 Files Across `01_`-`10_`)
 
 ### `01_quickstart_bootstrap/` (4 files)
 - [`01_quickstart_bootstrap/README.md`](01_quickstart_bootstrap/README.md) : 5-minute walkthrough and runtime path layout
@@ -149,14 +149,15 @@ Or via the root `Makefile`: `make test-examples`.
 - [`09_bare_metal_asmie/02_constrained_json_and_enum.py`](09_bare_metal_asmie/02_constrained_json_and_enum.py) : RFC 8259 JSON (`2/2`) & 18-class `AsmieGrammar.enum` (`6/6` exact match) on H1 reports
 - [`09_bare_metal_asmie/03_swap_onnx_embedders.py`](09_bare_metal_asmie/03_swap_onnx_embedders.py) : Side-by-side `all-MiniLM-L6-v2` vs `bge-small-en-v1.5` INT8 ONNX benchmark (80 triplets + ablation)
 
-### `10_broad_compatibility/` (10 files)
-- [`10_broad_compatibility/README.md`](10_broad_compatibility/README.md) : Full compatibility matrix & copy-paste configs for Open WebUI, Continue.dev, Aider, Obsidian Copilot, LangChain, LlamaIndex, Anthropic SDK, Rust, scanners, Docker/systemd & `v0.3.0` tool calling / MCP resources
+### `10_broad_compatibility/` (11 files)
+- [`10_broad_compatibility/README.md`](10_broad_compatibility/README.md) : Full compatibility matrix & copy-paste configs for Open WebUI, Continue.dev, Aider, Obsidian Copilot, LangChain, LlamaIndex, Anthropic SDK, Rust, scanners, Docker/K8s/systemd, GitHub Action & `v0.3.0` tool calling / MCP resources
 - [`10_broad_compatibility/01_ollama_compat_client.py`](10_broad_compatibility/01_ollama_compat_client.py) : Ollama REST + NDJSON verifier (`/api/version`, `/api/tags`, `/api/show`, `/api/embed`, `/api/generate`, grounded `/api/chat`)
 - [`10_broad_compatibility/02_anthropic_messages_client.py`](10_broad_compatibility/02_anthropic_messages_client.py) : Anthropic `/v1/messages` non-stream JSON + full 6-event SSE lifecycle verifier (`x-api-key` + `anthropic-version`)
 - [`10_broad_compatibility/03_rust_arag_reader/Cargo.toml`](10_broad_compatibility/03_rust_arag_reader/Cargo.toml) : Zero-crate pure Rust `ARAG v1` package manifest (`0` external crates)
 - [`10_broad_compatibility/03_rust_arag_reader/src/main.rs`](10_broad_compatibility/03_rust_arag_reader/src/main.rs) : Zero-crate Rust `ARAG v1` parser + FIPS 180-4 SHA-256 verifier + `2.04 ms` (`7.51M vec/s`) Int8 cosine search
 - [`10_broad_compatibility/03_rust_arag_reader/.gitignore`](10_broad_compatibility/03_rust_arag_reader/.gitignore) : Ignores Rust `target/` & `Cargo.lock` build outputs
-- [`10_broad_compatibility/04_burp_nuclei_sarif_bridge.py`](10_broad_compatibility/04_burp_nuclei_sarif_bridge.py) : Offline Nuclei JSONL, Burp Suite XML & SARIF 2.1.0 enrichment bridge -> Markdown + JSON triage dossier
-- [`10_broad_compatibility/05_xonoxitron_ecosystem_bridge.py`](10_broad_compatibility/05_xonoxitron_ecosystem_bridge.py) : Offline `BoresightKB` bridge generating `metamorph` JSON, `bounty-report-studio` Markdown & `ebpf-sentinel` YAML
-- [`10_broad_compatibility/06_docker_and_ci_quickstart.sh`](10_broad_compatibility/06_docker_and_ci_quickstart.sh) : Audits Dockerfile/Compose/systemd hardening invariants + runs headless offline CLI & SDK smoke checks
+- [`10_broad_compatibility/04_burp_nuclei_sarif_bridge.py`](10_broad_compatibility/04_burp_nuclei_sarif_bridge.py) : Offline Nuclei JSONL, Burp Suite XML, SARIF 2.1.0, Nmap XML & SBOM bridge via `kb.enrich_findings()` + `defusedxml` -> Markdown, JSON & SARIF
+- [`10_broad_compatibility/05_xonoxitron_ecosystem_bridge.py`](10_broad_compatibility/05_xonoxitron_ecosystem_bridge.py) : Offline `kb.hunt_target()` bridge generating schema-validated `metamorph` JSON, `bounty-report-studio` JSON+Markdown & `ebpf-sentinel` YAML (`docs/schemas/*.v1.json`)
+- [`10_broad_compatibility/06_docker_and_ci_quickstart.sh`](10_broad_compatibility/06_docker_and_ci_quickstart.sh) : Audits Dockerfile/Compose/Kubernetes/systemd hardening invariants + runs headless offline CLI & SDK smoke checks
 - [`10_broad_compatibility/07_tool_calling_and_mcp_resources.py`](10_broad_compatibility/07_tool_calling_and_mcp_resources.py) : Verifies `v0.3.0` OpenAI/Anthropic/Ollama tool calling, Anthropic `/v1/messages/count_tokens`, MCP `resources/*`, `/api/v1/hunt`, and `/api/v1/enrich` (5 formats + XXE guard)
+- [`10_broad_compatibility/github_action_enrich_sarif.yml`](10_broad_compatibility/github_action_enrich_sarif.yml) : Reusable GitHub Actions consumer workflow wiring `xonoxitron/boresight@v0.4.0` (`action.yml`) to offline SBOM/scanner enrichment & SARIF Code Scanning upload

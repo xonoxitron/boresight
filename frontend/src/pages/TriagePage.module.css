@@ -63,10 +63,80 @@
   height: 40px;
   border-radius: 6px;
   background: var(--signal);
-  color: var(--bg);
+  color: var(--signal-ink);
   font-size: 0.85rem;
-  font-weight: 500;
+  font-weight: 600;
   font-variation-settings: "MONO" 0.55;
+}
+
+.cvssBox {
+  padding: 12px 14px;
+  background: var(--bg);
+  border: 1px solid var(--line-hi);
+  border-radius: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cvssHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.72rem;
+  font-variation-settings: "MONO" 0.6;
+  color: var(--dim);
+}
+
+.cvssVec {
+  font-size: 0.72rem;
+  font-variation-settings: "MONO" 1;
+  color: var(--ink);
+  background: var(--panel);
+  padding: 4px 8px;
+  border-radius: 4px;
+  overflow-wrap: anywhere;
+}
+
+.cvssGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+}
+
+.cvssMetric {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cvssMetric > span {
+  font-size: 0.66rem;
+  color: var(--dim);
+  font-variation-settings: "MONO" 0.55;
+}
+
+.cvssBtns {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+.cvssBtns button {
+  padding: 3px 7px;
+  border-radius: 4px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  color: var(--dim);
+  font-size: 0.68rem;
+  font-variation-settings: "MONO" 0.5;
+}
+
+.cvssBtns button[aria-pressed="true"] {
+  background: var(--ink);
+  color: var(--bg);
+  border-color: var(--ink);
 }
 
 .submitBtn:disabled {

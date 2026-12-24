@@ -2,11 +2,12 @@ import { Fragment, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import Sheet from "@/components/Sheet";
 import ReceiptChip from "@/components/ReceiptChip";
+import PinToEngagementBtn from "@/components/PinToEngagementBtn";
 import { SkeletonRows } from "@/components/Skeleton";
-import { runEnrich } from "@/lib/api";
-import { copyText, downloadJson, downloadText } from "@/lib/export";
+import { runEnrich, runEnrichDiff } from "@/lib/api";
+import { buildEnrichCsv, copyText, downloadJson, downloadText } from "@/lib/export";
 import { money, num } from "@/lib/format";
-import type { EnrichResponse, EnrichedFinding } from "@/lib/types";
+import type { EnrichDiffBucket, EnrichDiffResponse, EnrichResponse, EnrichedFinding } from "@/lib/types";
 import p from "@/styles/plain.module.css";
 import s from "./EnrichPage.module.css";
 
@@ -75,9 +76,20 @@ const FORMAT_OPTIONS = [
   { id: "sarif", label: "SARIF 2.1.0" },
   { id: "nmap", label: "Nmap XML" },
   { id: "sbom", label: "CycloneDX / SPDX SBOM" },
+  { id: "ebpf-sentinel", label: "eBPF Sentinel" },
+  { id: "metamorph", label: "Metamorph" },
 ] as const;
 
-type SortKey = "priority" | "epss" | "cvss" | "precedents" | "title";
+const POLICY_GATE_OPTIONS = [
+  { id: "none", label: "Gate: None" },
+  { id: "kev", label: "Fail on CISA KEV" },
+  { id: "critical", label: "Fail on Critical" },
+  { id: "high", label: "Fail on High+" },
+  { id: "medium", label: "Fail on Medium+" },
+  { id: "low", label: "Fail on Low+" },
+] as const;
+
+type SortKey = "priority" | "epss" | "cvss" | "bounty" | "precedents" | "title";
 
 function priRank(pri: string): number {
   if (pri === "P0") return 0;
@@ -95,7 +107,7 @@ function buildFallbackSarif(res: EnrichResponse): Record<string, unknown> {
         tool: {
           driver: {
             name: "Boresight Scanner Enricher",
-            version: "0.3.0",
+            version: "0.4.0",
             rules: res.findings.map((f, idx) => ({
               id: f.cve_id || f.cwe_id || `BORESIGHT-${idx + 1}`,
               name: f.title,
@@ -130,13 +142,24 @@ function buildFallbackSarif(res: EnrichResponse): Record<string, unknown> {
 }
 
 export default function EnrichPage() {
+  const [viewMode, setViewMode] = useState<"single" | "diff">("single");
   const [content, setContent] = useState("");
+  const [baselineContent, setBaselineContent] = useState("");
   const [format, setFormat] = useState("auto");
+  const [limitPerFinding, setLimitPerFinding] = useState(3);
+  const [failOn, setFailOn] = useState("none");
+  const [epssThreshold, setEpssThreshold] = useState(50);
+  const [failOnNew, setFailOnNew] = useState(false);
+
   const [filename, setFilename] = useState<string | null>(null);
+  const [baselineFilename, setBaselineFilename] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [statusNote, setStatusNote] = useState("");
   const [result, setResult] = useState<EnrichResponse | null>(null);
+  const [diffResult, setDiffResult] = useState<EnrichDiffResponse | null>(null);
+  const [diffBucket, setDiffBucket] = useState<"ALL" | EnrichDiffBucket>("ALL");
 
   // Table state
   const [priFilter, setPriFilter] = useState<"ALL" | "P0" | "P1" | "P2" | "P3">("ALL");
@@ -149,13 +172,19 @@ export default function EnrichPage() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const baselineInputRef = useRef<HTMLInputElement>(null);
 
-  const loadFile = (file: File) => {
+  const loadFile = (file: File, target: "current" | "baseline" = "current") => {
     const reader = new FileReader();
     reader.onload = () => {
       const txt = typeof reader.result === "string" ? reader.result : "";
-      setContent(txt);
-      setFilename(file.name);
+      if (target === "baseline") {
+        setBaselineContent(txt);
+        setBaselineFilename(file.name);
+      } else {
+        setContent(txt);
+        setFilename(file.name);
+      }
       setError(null);
     };
     reader.onerror = () => {
@@ -169,23 +198,56 @@ export default function EnrichPage() {
     if (!body || loading) return;
     setLoading(true);
     setError(null);
+    setStatusNote("Enriching findings locally...");
     try {
       const res = await runEnrich({
         content: body,
         format: overrideFormat ?? format,
         filename: overrideFile ?? filename ?? undefined,
-        limit: 100,
+        limit: limitPerFinding,
+        fail_on: failOn,
+        epss_threshold_pct: epssThreshold,
       });
       setResult(res);
       setExpandedIdx(res.findings.length > 0 ? (res.findings[0].index ?? 0) : null);
+      setStatusNote(`Enriched ${res.total_enriched} findings (${res.counts.p0_kev} P0 KEV).`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Enrichment request failed");
+      setStatusNote("");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleDiff = async () => {
+    if (!baselineContent.trim() || !content.trim() || loading) return;
+    setLoading(true);
+    setError(null);
+    setStatusNote("Computing scan-to-scan diff locally...");
+    try {
+      const res = await runEnrichDiff({
+        baseline: baselineContent.trim(),
+        current: content.trim(),
+        format,
+        fail_on: failOn,
+        fail_on_new: failOnNew,
+        epss_threshold_pct: epssThreshold,
+        limit: limitPerFinding,
+      });
+      setDiffResult(res);
+      setStatusNote(
+        `Diff complete: ${res.counts.new} new, ${res.counts.escalated} escalated, ${res.counts.fixed} fixed, ${res.counts.persisting} persisting.`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Baseline diff failed");
+      setStatusNote("");
     } finally {
       setLoading(false);
     }
   };
 
   const handleLoadSample = () => {
+    setViewMode("single");
     setContent(SAMPLE_MULTI_SCANNER_JSONL);
     setFormat("nuclei");
     setFilename("sample-multi-scanner.jsonl");
@@ -200,6 +262,11 @@ export default function EnrichPage() {
       setSortBy(key);
       setSortAsc(key === "priority" || key === "title");
     }
+  };
+
+  const ariaSortFor = (key: SortKey): "ascending" | "descending" | "none" => {
+    if (sortBy !== key) return "none";
+    return sortAsc ? "ascending" : "descending";
   };
 
   const visibleFindings = useMemo<EnrichedFinding[]>(() => {
@@ -225,6 +292,8 @@ export default function EnrichPage() {
         cmp = (a.epss ?? -1) - (b.epss ?? -1);
       } else if (sortBy === "cvss") {
         cmp = (a.cvss ?? -1) - (b.cvss ?? -1);
+      } else if (sortBy === "bounty") {
+        cmp = (a.empirical_median_bounty_usd ?? -1) - (b.empirical_median_bounty_usd ?? -1);
       } else if (sortBy === "precedents") {
         cmp = a.h1_precedents.length - b.h1_precedents.length;
       } else {
@@ -234,10 +303,17 @@ export default function EnrichPage() {
     });
   }, [result, priFilter, kevOnly, nucleiOnly, tableQuery, sortBy, sortAsc]);
 
+  const visibleDiffItems = useMemo(() => {
+    if (!diffResult) return [];
+    if (diffBucket === "ALL") return diffResult.items;
+    return diffResult.items.filter((it) => it.status === diffBucket);
+  }, [diffResult, diffBucket]);
+
   const handleCopy = async (text: string, key: string) => {
     const ok = await copyText(text);
     if (ok) {
       setCopiedKey(key);
+      setStatusNote("Copied to clipboard.");
       window.setTimeout(() => setCopiedKey(null), 1500);
     }
   };
@@ -249,26 +325,51 @@ export default function EnrichPage() {
       </p>
       <h1>Offline Scanner &amp; SBOM Enricher</h1>
       <p className={p.lede}>
-        Drop or paste Nuclei JSONL, Burp Suite XML, SARIF 2.1.0, Nmap XML, or CycloneDX/SPDX SBOM
-        output. Enriches every finding locally against CISA KEV, EPSS, Nuclei checks, 15,316
-        HackerOne disclosures, MITRE ATT&amp;CK, OWASP remediation, and SigmaHQ detections with zero
-        cloud calls.
+        Drop or paste Nuclei JSONL, Burp Suite XML, SARIF 2.1.0, Nmap XML, CycloneDX/SPDX SBOM,
+        eBPF Sentinel, or Metamorph output. Enriches locally against CISA KEV, EPSS, Nuclei checks,
+        15,316 HackerOne disclosures, MITRE ATT&amp;CK, OWASP remediation, and SigmaHQ detections
+        with zero cloud calls.
       </p>
 
+      <span className="srOnly" aria-live="polite">
+        {statusNote}
+      </span>
+
       <div className={p.acts}>
+        <div className={s.modeTabs} role="tablist" aria-label="Enricher mode">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === "single"}
+            onClick={() => setViewMode("single")}
+          >
+            Single Scan Enrich
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === "diff"}
+            onClick={() => setViewMode("diff")}
+          >
+            Compare vs Baseline (Diff)
+          </button>
+        </div>
         <button type="button" className={p.primary} onClick={handleLoadSample} disabled={loading}>
           Load Sample Multi-Scanner Payload
         </button>
         <button type="button" onClick={() => fileInputRef.current?.click()}>
           Upload Scanner File (.jsonl / .xml / .sarif / .json)
         </button>
-        {content && (
+        {(content || baselineContent) && (
           <button
             type="button"
             onClick={() => {
               setContent("");
+              setBaselineContent("");
               setFilename(null);
+              setBaselineFilename(null);
               setResult(null);
+              setDiffResult(null);
               setError(null);
             }}
           >
@@ -278,6 +379,40 @@ export default function EnrichPage() {
       </div>
 
       <section className={s.inputPanel}>
+        {viewMode === "diff" && (
+          <div className={s.diffSlot}>
+            <div className={s.diffSlotHead}>
+              <strong>Baseline Scan (Previous Snapshot)</strong>
+              <button
+                type="button"
+                className={s.miniBtn}
+                onClick={() => baselineInputRef.current?.click()}
+              >
+                {baselineFilename ? `Loaded: ${baselineFilename}` : "Upload Baseline File"}
+              </button>
+              <input
+                ref={baselineInputRef}
+                type="file"
+                accept=".jsonl,.json,.xml,.sarif,.txt,.log"
+                style={{ display: "none" }}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) loadFile(file, "baseline");
+                }}
+              />
+            </div>
+            <textarea
+              className={s.textarea}
+              style={{ minHeight: 96 }}
+              value={baselineContent}
+              onChange={(e) => setBaselineContent(e.target.value)}
+              placeholder="Paste previous baseline scan (Nuclei JSONL, SARIF, Burp XML, or prior Boresight enrich JSON)..."
+              aria-label="Baseline scan payload"
+              spellCheck={false}
+            />
+          </div>
+        )}
+
         <div
           className={s.dropZone}
           data-active={dragActive ? "" : undefined}
@@ -290,7 +425,7 @@ export default function EnrichPage() {
             e.preventDefault();
             setDragActive(false);
             const file = e.dataTransfer.files?.[0];
-            if (file) loadFile(file);
+            if (file) loadFile(file, "current");
           }}
           onClick={() => fileInputRef.current?.click()}
           role="button"
@@ -310,11 +445,13 @@ export default function EnrichPage() {
             style={{ display: "none" }}
             onChange={(e) => {
               const file = e.target.files?.[0];
-              if (file) loadFile(file);
+              if (file) loadFile(file, "current");
             }}
           />
           <strong>
-            {filename ? `Loaded: ${filename}` : "Drop Nuclei JSONL, Burp XML, SARIF 2.1.0, Nmap XML, or SBOM here"}
+            {filename
+              ? `Loaded${viewMode === "diff" ? " (Current)" : ""}: ${filename}`
+              : `Drop ${viewMode === "diff" ? "Current " : ""}Nuclei JSONL, Burp XML, SARIF 2.1.0, Nmap XML, or SBOM here`}
           </strong>
           <span>Processed 100% locally in memory · Zero external transmission</span>
         </div>
@@ -327,6 +464,64 @@ export default function EnrichPage() {
           aria-label="Scanner payload content"
           spellCheck={false}
         />
+
+        {/* Policy Gate + Precedents/Finding + Format Controls */}
+        <div className={s.policyRow}>
+          <label className={s.policyCtrl}>
+            <span>Policy Gate</span>
+            <select
+              value={failOn}
+              onChange={(e) => setFailOn(e.target.value)}
+              aria-label="CI Policy Gate threshold"
+            >
+              {POLICY_GATE_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className={s.policyCtrl}>
+            <span>EPSS Threshold (%)</span>
+            <input
+              type="number"
+              min={0}
+              max={100}
+              step={5}
+              value={epssThreshold}
+              onChange={(e) => setEpssThreshold(Math.max(0, Math.min(100, Number(e.target.value) || 0)))}
+              aria-label="EPSS threshold percentage"
+              style={{ width: 76 }}
+            />
+          </label>
+
+          <label className={s.policyCtrl}>
+            <span>Precedents / finding</span>
+            <select
+              value={limitPerFinding}
+              onChange={(e) => setLimitPerFinding(Number(e.target.value))}
+              aria-label="Precedents per finding"
+            >
+              {[1, 2, 3, 5, 8, 10].map((n) => (
+                <option key={n} value={n}>
+                  {n} {n === 3 ? "(default)" : ""}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          {viewMode === "diff" && (
+            <label className={s.checkInline}>
+              <input
+                type="checkbox"
+                checked={failOnNew}
+                onChange={(e) => setFailOnNew(e.target.checked)}
+              />
+              <span>Fail only on net-new / escalated</span>
+            </label>
+          )}
+        </div>
 
         <div className={s.controlsBar}>
           <div className={s.formatGroup} role="group" aria-label="Scanner format">
@@ -342,18 +537,29 @@ export default function EnrichPage() {
             ))}
           </div>
 
-          <button
-            type="button"
-            className={s.runBtn}
-            disabled={loading || !content.trim()}
-            onClick={() => handleEnrich()}
-          >
-            {loading ? "Enriching Locally..." : "Enrich & Prioritize Findings →"}
-          </button>
+          {viewMode === "diff" ? (
+            <button
+              type="button"
+              className={s.runBtn}
+              disabled={loading || !content.trim() || !baselineContent.trim()}
+              onClick={handleDiff}
+            >
+              {loading ? "Diffing Scans Locally..." : "Compare vs Baseline →"}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className={s.runBtn}
+              disabled={loading || !content.trim()}
+              onClick={() => handleEnrich()}
+            >
+              {loading ? "Enriching Locally..." : "Enrich & Prioritize Findings →"}
+            </button>
+          )}
         </div>
 
         {error && (
-          <div className={p.plate} data-hot="">
+          <div className={p.plate} data-hot="" role="alert">
             <p>
               <b>Enrich Error:</b> {error}
             </p>
@@ -367,8 +573,161 @@ export default function EnrichPage() {
         </section>
       )}
 
-      {result && !loading && (
+      {/* DIFF RESULTS VIEW */}
+      {viewMode === "diff" && diffResult && !loading && (
+        <section className={s.resultsWrap} aria-label="Scan Baseline Diff Results">
+          <div className={s.policyBanner} data-pass={diffResult.policy_passed ? "true" : "false"} role="status">
+            <strong>POLICY GATE: {diffResult.policy_passed ? "PASS" : "FAIL"}</strong>
+            <span>
+              {diffResult.counts.new} New · {diffResult.counts.escalated} Escalated ·{" "}
+              {diffResult.counts.fixed} Fixed · {diffResult.counts.persisting} Persisting
+            </span>
+          </div>
+
+          <div className={s.tableBar}>
+            <div className={s.priSeg} role="group" aria-label="Filter diff bucket">
+              {(
+                [
+                  ["ALL", `All (${diffResult.items.length})`],
+                  ["NEW", `New (${diffResult.counts.new})`],
+                  ["ESCALATED", `Escalated (${diffResult.counts.escalated})`],
+                  ["FIXED", `Fixed (${diffResult.counts.fixed})`],
+                  ["PERSISTING", `Persisting (${diffResult.counts.persisting})`],
+                ] as const
+              ).map(([bucket, lbl]) => (
+                <button
+                  key={bucket}
+                  type="button"
+                  aria-pressed={diffBucket === bucket}
+                  onClick={() => setDiffBucket(bucket)}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+
+            <div className={s.exportGroup}>
+              {diffResult.receipt && <ReceiptChip receipt={diffResult.receipt} />}
+              {diffResult.markdown && (
+                <button
+                  type="button"
+                  className={s.exportBtn}
+                  onClick={() => downloadText("boresight-scan-diff.md", diffResult.markdown)}
+                >
+                  Download Diff .md
+                </button>
+              )}
+              <button
+                type="button"
+                className={s.exportBtn}
+                onClick={() => downloadJson("boresight-scan-diff.json", diffResult)}
+              >
+                Download Diff .json
+              </button>
+            </div>
+          </div>
+
+          <div className={s.tableWrap}>
+            <table className={s.table}>
+              <thead>
+                <tr>
+                  <th>Status</th>
+                  <th>Priority</th>
+                  <th>Finding &amp; Target</th>
+                  <th>Identifiers</th>
+                  <th>EPSS</th>
+                  <th>Delta / Reason</th>
+                </tr>
+              </thead>
+              <tbody>
+                {visibleDiffItems.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} style={{ textAlign: "center", color: "var(--dim)", padding: 24 }}>
+                      No diff items in this bucket.
+                    </td>
+                  </tr>
+                ) : (
+                  visibleDiffItems.map((item) => {
+                    const tone =
+                      item.status === "NEW"
+                        ? "kev"
+                        : item.status === "ESCALATED"
+                          ? "signal"
+                          : item.status === "FIXED"
+                            ? "local"
+                            : undefined;
+                    return (
+                      <tr key={`${item.status}-${item.fingerprint}`} className={s.dataRow}>
+                        <td>
+                          <span className={p.badge} data-tone={tone}>
+                            {item.status}
+                          </span>
+                        </td>
+                        <td className="mono">{item.finding.priority}</td>
+                        <td>
+                          <div className={s.findingTitle}>{item.finding.title}</div>
+                          {item.finding.target && <div className={s.findingTarget}>{item.finding.target}</div>}
+                        </td>
+                        <td>
+                          <div className={s.idStack}>
+                            {item.finding.cve_id && <span className={p.badge}>{item.finding.cve_id}</span>}
+                            {item.finding.kev && <span className={p.badge} data-tone="kev">KEV</span>}
+                          </div>
+                        </td>
+                        <td className="mono">
+                          {item.finding.epss != null ? `${(item.finding.epss * 100).toFixed(1)}%` : "-"}
+                        </td>
+                        <td className="mono" style={{ color: "var(--dim)", fontSize: "0.75rem" }}>
+                          {item.reason ||
+                            (item.epss_delta != null
+                              ? `EPSS ${item.epss_delta >= 0 ? "+" : ""}${(item.epss_delta * 100).toFixed(1)}%`
+                              : item.prev_priority
+                                ? `was ${item.prev_priority}`
+                                : "-")}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* SINGLE SCAN ENRICH RESULTS */}
+      {viewMode === "single" && result && !loading && (
         <section className={s.resultsWrap}>
+          {/* Truncation warning banner (> 250 findings) */}
+          {result.truncated && (
+            <div className={p.plate} data-amber="" role="alert">
+              <p>
+                <b>Scan Truncated to 250 Findings:</b> Input contained{" "}
+                <b>{num(result.raw_input_findings)}</b> findings; Boresight enriched the highest-signal{" "}
+                <b>{num(result.total_enriched)}</b> findings. Split large scans or filter by target
+                for complete coverage.
+              </p>
+            </div>
+          )}
+
+          {/* Policy Gate PASS/FAIL banner */}
+          {failOn !== "none" && (
+            <div
+              className={s.policyBanner}
+              data-pass={result.policy_passed ? "true" : "false"}
+              role="status"
+            >
+              <strong>
+                POLICY GATE ({failOn.toUpperCase()}): {result.policy_passed ? "PASS" : "FAIL"}
+              </strong>
+              <span>
+                {result.policy_passed
+                  ? "Zero findings violated the configured gate."
+                  : `${result.policy_violations.length || 1} policy violation(s): ${result.policy_violations.slice(0, 3).join("; ")}`}
+              </span>
+            </div>
+          )}
+
           {/* Summary KPI Strip */}
           <div className={s.kpiStrip}>
             <div className={s.kpiCard} data-tone="kev">
@@ -436,6 +795,13 @@ export default function EnrichPage() {
 
             <div className={s.exportGroup}>
               {result.receipt && <ReceiptChip receipt={result.receipt} />}
+              <PinToEngagementBtn
+                compact
+                kind="enrich"
+                title={`Enrich (${result.format.toUpperCase()}): ${result.total_enriched} findings (${result.counts.p0_kev} KEV)`}
+                contentMd={result.markdown}
+                payload={result}
+              />
               <button
                 type="button"
                 className={s.exportBtn}
@@ -449,6 +815,19 @@ export default function EnrichPage() {
                 onClick={() => downloadText("boresight-enriched-findings.md", result.markdown)}
               >
                 Download .md
+              </button>
+              <button
+                type="button"
+                className={s.exportBtn}
+                onClick={() =>
+                  downloadText(
+                    "boresight-enriched-findings.csv",
+                    buildEnrichCsv(visibleFindings),
+                    "text/csv;charset=utf-8",
+                  )
+                }
+              >
+                Download .csv
               </button>
               <button
                 type="button"
@@ -472,33 +851,38 @@ export default function EnrichPage() {
             </div>
           </div>
 
-          {/* Sortable Enriched Findings Table */}
+          {/* Sortable Enriched Findings Table with aria-sort & Est. Median Bounty */}
           <div className={s.tableWrap}>
             <table className={s.table}>
               <thead>
                 <tr>
-                  <th>
+                  <th aria-sort={ariaSortFor("priority")}>
                     <button type="button" onClick={() => toggleSort("priority")}>
                       Priority {sortBy === "priority" ? (sortAsc ? "↑" : "↓") : ""}
                     </button>
                   </th>
-                  <th>
+                  <th aria-sort={ariaSortFor("title")}>
                     <button type="button" onClick={() => toggleSort("title")}>
                       Finding &amp; Target {sortBy === "title" ? (sortAsc ? "↑" : "↓") : ""}
                     </button>
                   </th>
                   <th>Identifiers</th>
-                  <th>
+                  <th aria-sort={ariaSortFor("epss")}>
                     <button type="button" onClick={() => toggleSort("epss")}>
                       EPSS {sortBy === "epss" ? (sortAsc ? "↑" : "↓") : ""}
                     </button>
                   </th>
-                  <th>
+                  <th aria-sort={ariaSortFor("cvss")}>
                     <button type="button" onClick={() => toggleSort("cvss")}>
                       CVSS {sortBy === "cvss" ? (sortAsc ? "↑" : "↓") : ""}
                     </button>
                   </th>
-                  <th>
+                  <th aria-sort={ariaSortFor("bounty")}>
+                    <button type="button" onClick={() => toggleSort("bounty")}>
+                      Est. Median Bounty {sortBy === "bounty" ? (sortAsc ? "↑" : "↓") : ""}
+                    </button>
+                  </th>
+                  <th aria-sort={ariaSortFor("precedents")}>
                     <button type="button" onClick={() => toggleSort("precedents")}>
                       H1 Precedents {sortBy === "precedents" ? (sortAsc ? "↑" : "↓") : ""}
                     </button>
@@ -509,7 +893,7 @@ export default function EnrichPage() {
               <tbody>
                 {visibleFindings.length === 0 ? (
                   <tr>
-                    <td colSpan={7} style={{ textAlign: "center", color: "var(--dim)", padding: 24 }}>
+                    <td colSpan={8} style={{ textAlign: "center", color: "var(--dim)", padding: 24 }}>
                       No findings match the current table filters.
                     </td>
                   </tr>
@@ -577,6 +961,9 @@ export default function EnrichPage() {
                             {f.epss != null ? `${(f.epss * 100).toFixed(1)}%` : "-"}
                           </td>
                           <td className="mono">{f.cvss != null ? f.cvss.toFixed(1) : "-"}</td>
+                          <td className="mono" style={{ color: f.empirical_median_bounty_usd ? "var(--signal)" : "var(--dim)" }}>
+                            {money(f.empirical_median_bounty_usd) || "-"}
+                          </td>
                           <td className="mono">{num(f.h1_precedents.length)}</td>
                           <td>
                             <button
@@ -594,7 +981,7 @@ export default function EnrichPage() {
                         </tr>
                         {isOpen && (
                           <tr className={s.drawerRow}>
-                            <td colSpan={7}>
+                            <td colSpan={8}>
                               <div className={s.drawerGrid}>
                                 <div className={s.drawerCol}>
                                   {f.description && (

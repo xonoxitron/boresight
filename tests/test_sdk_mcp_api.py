@@ -167,7 +167,12 @@ def test_mcp_stdio_all_14_tools_aliases_and_prompts(snapshot_db_path: Path) -> N
     tool_names_stdio = {t["name"] for t in tools}
     assert {"boresight_hunt_target", "boresight_enrich_findings"} <= tool_names_stdio
     assert all(t["annotations"]["readOnlyHint"] is True for t in tools)
-    assert {p["name"] for p in replies[4]["result"]["prompts"]} == {"hunt_program", "check_finding"}
+    assert {p["name"] for p in replies[4]["result"]["prompts"]} == {
+        "hunt_program",
+        "check_finding",
+        "triage_scanner_output",
+        "analyze_cve",
+    }
     assert "Shopify" in replies[5]["result"]["messages"][0]["content"]["text"]
     assert "SSRF via webhook" in replies[6]["result"]["messages"][0]["content"]["text"]
     assert replies[10]["result"]["isError"] is False
@@ -180,9 +185,19 @@ def test_mcp_stdio_all_14_tools_aliases_and_prompts(snapshot_db_path: Path) -> N
 
 
 def test_mcp_http_guards_and_all_14_tools(api_client: TestClient) -> None:
-    # Security guards
+    # Security guards & MCP 2025-06-18 session teardown
     assert api_client.get("/api/mcp").status_code == 405
-    assert api_client.delete("/api/mcp").status_code == 405
+    assert api_client.delete("/api/mcp").status_code == 400
+    assert api_client.delete("/api/mcp", headers={"Mcp-Session-Id": "missing-session-id"}).status_code == 404
+    r_init = api_client.post(
+        "/api/mcp",
+        json={"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+    )
+    assert r_init.status_code == 200
+    sid = r_init.headers.get("mcp-session-id")
+    assert sid
+    assert api_client.delete("/api/mcp", headers={"Mcp-Session-Id": sid}).status_code == 204
+    assert api_client.delete("/api/mcp", headers={"Mcp-Session-Id": sid}).status_code == 404
     assert (
         api_client.post(
             "/api/mcp",

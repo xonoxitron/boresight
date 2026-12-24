@@ -1,9 +1,9 @@
 ---
 name: boresight
-description: Query and operate Boresight v0.3.0 (100% local, zero-cloud offensive-security intelligence engine powered by ASMIE v0.4.0) via 16-tool Stdio/HTTP MCP + 5 boresight://* Resources, zero-server Python SDK (BoresightKB), OpenAI/Ollama/Anthropic native tool calling, 1-command hunt/enrich/init CLI workflows, Command Deck /api/semantic-map, or Rust/C99/Go/Node ARAG v1 for bug bounty recon dossiers, multi-scanner/SBOM enrichment, pre-report triage & drafts, WAF/SSRF/2FA bypasses, CVE/KEV/EPSS/Nuclei auditing, and MITRE ATT&CK/OWASP/SigmaHQ purple-teaming.
+description: Query and operate Boresight v0.4.0 (100% local, zero-cloud offensive-security intelligence engine powered by ASMIE v0.4.0 & C99 AVX2/NEON Int8 SIMD) via 16-tool MCP 2025-06-18 + 5 boresight://* Resources, zero-server Python SDK (BoresightKB & AsyncBoresightKB), streaming OpenAI/Ollama/Anthropic tool calling, 1-command hunt/enrich/diff/triage/engagement/init CLI workflows, WCAG 2.1 AA Command Deck /api/semantic-map, or Rust/C99/Go/Node ARAG v1 for bug bounty recon dossiers, multi-scanner/SBOM enrichment, pre-report triage & drafts, WAF/SSRF/2FA bypasses, CVE/KEV/EPSS/OSV/Nuclei auditing, and MITRE ATT&CK/OWASP/SigmaHQ purple-teaming.
 ---
 
-# Boresight: Agent Skill Reference (`v0.3.0`)
+# Boresight: Agent Skill Reference (`v0.4.0`)
 
 Use this skill when performing **authorized** bug bounty reconnaissance, pre-submission finding triage, feature test planning, defense-bypass research, software-stack CVE auditing, purple-team threat modeling and SIEM detection design, private pentest note indexing, or air-gapped security intelligence backed by **Boresight** (`15,316` HackerOne reports, `43,082` passages, `10,088` entries across `11` lateral infosec feeds, `6,354` CVEs with CISA KEV/FIRST EPSS/Nuclei YAML, `2,006,593` Chaos subdomains, and `74,840` 384d Int8 vectors).
 
@@ -45,7 +45,7 @@ Always set `BORESIGHT_OFFLINE=1` during runtime operations.
 }
 ```
 
-Generate validated configs for Claude Code, Claude Desktop, Cursor, Antigravity, Windsurf, Zed, or HTTP and test the live handshake:
+Generate validated configs for Claude Code, Claude Desktop, Cursor, Antigravity, Windsurf, Zed, Codex CLI (TOML), VS Code, Hermes, or HTTP and test the live handshake across all 16 tools + 5 resources:
 
 ```bash
 ./examples/04_mcp_clients/bootstrap_mcp.sh --client all --out-dir /tmp/boresight-mcp --test
@@ -74,8 +74,9 @@ Every `tools/call` returns `structuredContent` with an `HMAC-SHA256` verificatio
 | **15. 1-command Target Attack Dossier** | `boresight_hunt_target` | `{"target": "Shopify", "focus": "SSRF", "technologies": ["nginx 1.24"], "limit": 8}` |
 | **16. Enrich multi-scanner / SBOM findings** | `boresight_enrich_findings` | `{"content": "<nuclei/burp/sarif/nmap/sbom>", "format": "auto", "fail_on": "kev", "limit": 5}` |
 
-- **Built-in MCP Prompts**: `prompts/get` with `name: "hunt_program"` or `name: "check_finding"`.
+- **Built-in MCP Prompts**: `prompts/get` with `name: "hunt_program"`, `"check_finding"`, `"triage_scanner_output"`, or `"analyze_cve"`.
 - **MCP Resources (`resources/list`, `resources/templates/list`, `resources/read`)**: `boresight://stats`, `boresight://classes`, `boresight://report/{id}`, `boresight://cve/{id}`, `boresight://program/{name}`.
+- **Production Guides**: [`docs/API_REFERENCE.md`](../../docs/API_REFERENCE.md), [`docs/THREAT_MODEL.md`](../../docs/THREAT_MODEL.md), [`docs/AIRGAPPED_OPERATIONS.md`](../../docs/AIRGAPPED_OPERATIONS.md), [`docs/LORA_COOKBOOK.md`](../../docs/LORA_COOKBOOK.md), [`docs/TROUBLESHOOTING.md`](../../docs/TROUBLESHOOTING.md).
 
 ### Valid `source` Filters (11 Lateral Infosec Corpora)
 

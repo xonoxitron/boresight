@@ -16,14 +16,22 @@
  *   ./c_arag_vector_search [arag_path] [scope] [query_id] [top_k] [bench_iters]
  */
 
+#ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <malloc.h>
+#include <windows.h>
+#else
 #include <time.h>
+#endif
 
 #define ARAG_HEADER_SIZE     64u
 #define ARAG_DIR_ENTRY_SIZE  64u
@@ -176,9 +184,39 @@ typedef struct {
 } topk_hit_t;
 
 static double now_us(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER freq = {0};
+    LARGE_INTEGER counter;
+    if (freq.QuadPart == 0) {
+        QueryPerformanceFrequency(&freq);
+    }
+    QueryPerformanceCounter(&counter);
+    return (double)counter.QuadPart * 1e6 / (double)freq.QuadPart;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
+#endif
+}
+
+static void *alloc_aligned_64(size_t size) {
+#ifdef _WIN32
+    return _aligned_malloc(size, 64);
+#else
+    void *ptr = NULL;
+    if (posix_memalign(&ptr, 64, size) != 0) {
+        return NULL;
+    }
+    return ptr;
+#endif
+}
+
+static void free_aligned_64(void *ptr) {
+#ifdef _WIN32
+    _aligned_free(ptr);
+#else
+    free(ptr);
+#endif
 }
 
 static int file_exists(const char *path) {
@@ -275,16 +313,16 @@ int main(int argc, char **argv) {
     size_t fsize = (size_t)fsize_l;
     rewind(fp);
 
-    void *raw_ptr = NULL;
-    if (posix_memalign(&raw_ptr, 64, fsize) != 0 || !raw_ptr) {
-        fprintf(stderr, "Error: posix_memalign failed for %zu bytes\n", fsize);
+    void *raw_ptr = alloc_aligned_64(fsize);
+    if (!raw_ptr) {
+        fprintf(stderr, "Error: 64-byte aligned allocation failed for %zu bytes\n", fsize);
         fclose(fp);
         return 1;
     }
     uint8_t *buf = (uint8_t *)raw_ptr;
     if (fread(buf, 1, fsize, fp) != fsize) {
         fprintf(stderr, "Error: short read on %s\n", arag_path);
-        free(buf);
+        free_aligned_64(buf);
         fclose(fp);
         return 1;
     }
@@ -310,12 +348,12 @@ int main(int argc, char **argv) {
     if (memcmp(hdr.magic, "ARAG", 4) != 0 || hdr.version != 1 || hdr.header_size != ARAG_HEADER_SIZE) {
         fprintf(stderr, "Error: invalid ARAG header (magic=%s ver=%u hdr_sz=%u)\n",
                 hdr.magic, hdr.version, hdr.header_size);
-        free(buf);
+        free_aligned_64(buf);
         return 1;
     }
     if (hdr.n_scopes == 0 || hdr.n_scopes > MAX_SCOPES) {
         fprintf(stderr, "Error: unsupported n_scopes=%u\n", hdr.n_scopes);
-        free(buf);
+        free_aligned_64(buf);
         return 1;
     }
 
@@ -339,7 +377,7 @@ int main(int argc, char **argv) {
         double sha_ms = (now_us() - t_sha0) / 1000.0;
         if (memcmp(calc, buf + end_payload, 32) != 0) {
             fprintf(stderr, "Error: trailing SHA-256 mismatch!\n");
-            free(buf);
+            free_aligned_64(buf);
             return 1;
         }
         printf("SHA-256 check : PASS (");
@@ -380,12 +418,12 @@ int main(int argc, char **argv) {
             if ((offs[k] & 63ULL) != 0ULL) {
                 fprintf(stderr, "Error: scope %s array %d offset %llu not 64B aligned!\n",
                         scopes[i].scope_name, k, (unsigned long long)offs[k]);
-                free(buf);
+                free_aligned_64(buf);
                 return 1;
             }
             if (offs[k] < hdr.data_offset || offs[k] + lens[k] > (uint64_t)end_payload) {
                 fprintf(stderr, "Error: scope %s array %d out of bounds!\n", scopes[i].scope_name, k);
-                free(buf);
+                free_aligned_64(buf);
                 return 1;
             }
         }
@@ -405,12 +443,12 @@ int main(int argc, char **argv) {
     if (sum_vecs != hdr.total_vectors) {
         fprintf(stderr, "Error: sum(scope.count)=%llu != total_vectors=%llu\n",
                 (unsigned long long)sum_vecs, (unsigned long long)hdr.total_vectors);
-        free(buf);
+        free_aligned_64(buf);
         return 1;
     }
     if (chosen_idx < 0) {
         fprintf(stderr, "Error: scope '%s' not found in ARAG directory.\n", target_scope);
-        free(buf);
+        free_aligned_64(buf);
         return 1;
     }
 
@@ -488,6 +526,6 @@ int main(int argc, char **argv) {
                delta);
     }
 
-    free(buf);
+    free_aligned_64(buf);
     return 0;
 }

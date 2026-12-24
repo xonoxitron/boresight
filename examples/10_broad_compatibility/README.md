@@ -1,6 +1,6 @@
-# 10 - Broad Ecosystem Compatibility & Integrations (`v0.3.0`)
+# 10 - Broad Ecosystem Compatibility & Integrations (`v0.4.0`)
 
-Boresight (`v0.3.0`) speaks every major local AI protocol (including native function/tool calling across OpenAI, Anthropic, and Ollama, Anthropic `/v1/messages/count_tokens`, and MCP `boresight://*` resources), native binary vector formats, and pentest/SBOM enrichment pipelines out of the box while maintaining a **100% offline runtime boundary (`BORESIGHT_OFFLINE=1`, zero outbound sockets)**.
+Boresight (`v0.4.0`) speaks every major local AI protocol (including incremental streaming function/tool calling across OpenAI, Anthropic, and Ollama, Anthropic `/v1/messages/count_tokens`, and MCP `2025-06-18` `boresight://*` resources), native binary vector formats, and pentest/SBOM enrichment pipelines out of the box while maintaining a **100% offline runtime boundary (`BORESIGHT_OFFLINE=1`, zero outbound sockets)**.
 
 Point your existing chat UI, coding assistant, agent framework, Rust binary, vulnerability scanner, or CI runner at `http://127.0.0.1:8787` (or directly at `data/boresight.db` / `data/portable/latest/vectors/asmie_rag_v1.bin` with zero server) in seconds.
 
@@ -18,6 +18,7 @@ Point your existing chat UI, coding assistant, agent framework, Rust binary, vul
 | **`xonoxitron` Ecosystem** (`metamorph`, `bounty-report-studio`, `ebpf-sentinel`) | Prior-art JSON, disclosure draft Markdown, ATT&CK + SigmaHQ YAML | `BoresightKB("data/boresight.db", readonly=True)` | **No** (in-process) | [`05_xonoxitron_ecosystem_bridge.py`](05_xonoxitron_ecosystem_bridge.py) |
 | **Docker / Compose & systemd CI** | Hardened non-root container (`65532:65532`), `BORESIGHT_READONLY=1`, loopback `127.0.0.1`, seccomp units | [`deploy/Dockerfile`](../../deploy/Dockerfile) & [`deploy/docker-compose.yml`](../../deploy/docker-compose.yml) | **No** (default audit) | [`06_docker_and_ci_quickstart.sh`](06_docker_and_ci_quickstart.sh) |
 | **`v0.3.0` Tool Calling, MCP Resources & Hunt/Enrich APIs** | OpenAI/Anthropic/Ollama `tools`, `/v1/messages/count_tokens`, MCP `resources/*`, `/api/v1/hunt`, `/api/v1/enrich` (5 formats + XXE guard) | `http://127.0.0.1:8787` | Yes (`boresight serve`) | [`07_tool_calling_and_mcp_resources.py`](07_tool_calling_and_mcp_resources.py) |
+| **GitHub Action CI Enrichment** | Composite Action (`action.yml`) -> `boresight enrich` offline + Job Summary + SARIF upload | `uses: xonoxitron/boresight@v0.4.0` | **No** (CI runner) | [`github_action_enrich_sarif.yml`](github_action_enrich_sarif.yml) |
 
 ---
 
@@ -68,7 +69,7 @@ docker run --rm --network host \
 #### Continue.dev (`~/.continue/config.yaml`)
 ```yaml
 name: Boresight Local Security Analyst
-version: 0.3.0
+version: 0.4.0
 schema: v1
 models:
   - name: Boresight Analyst (Local RAG)
@@ -226,7 +227,7 @@ cargo run --release --offline \
 | :--- | :---: | ---: | ---: | ---: |
 | **Rust 1.96 (`03_rust_arag_reader`, `--release` LTO)** | `0` crates | **`2.04 ms`** (`2,038.8 us`) | **`7.51 M vec/s`** | **`0.000000`** (`< 1e-6`) |
 | **ISO C99 (`../07_portable_360_embed/c_arag_vector_search.c`)** | `0` libs (`-lm`) | `3.43 ms` (`3,428.0 us`) | `4.47 M vec/s` | Baseline |
-| **Go (`../07_portable_360_embed/go_arag_reader.go`)** | `0` modules | `7.98 ms` (`7,977.2 us`) | `1.92 M vec/s` | `0.000000`** (`< 1e-6`) |
+| **Go (`../07_portable_360_embed/go_arag_reader.go`)** | `0` modules | `7.98 ms` (`7,977.2 us`) | `1.92 M vec/s` | `0.000000` (`< 1e-6`) |
 | **Node.js 25 (`../07_portable_360_embed/node_sqlite_and_vectors.mjs`)** | `0` npm pkgs | `14.47 ms` | `1.06 M vec/s` | `0.000000` (`< 1e-6`) |
 
 ---
@@ -250,10 +251,10 @@ BORESIGHT_OFFLINE=1 .venv/bin/python examples/10_broad_compatibility/04_burp_nuc
 
 ## 5. `xonoxitron` Ecosystem Interoperability Bridge (`05_xonoxitron_ecosystem_bridge.py`)
 
-Generates ready-to-consume offline artifacts for three sibling repositories from a single `BoresightKB(readonly=True)` handle:
-1. **`xonoxitron/metamorph`** -> Prior-art & KEV variant JSON (`metamorph_intel.json`)
-2. **`xonoxitron/bounty-report-studio`** -> Pre-filled disclosure draft Markdown (`bounty_report_draft.md`) with H1 payout benchmarks, duplicate radar, CWE/CVSS baseline, and OWASP remediation
-3. **`xonoxitron/ebpf-sentinel`** -> ATT&CK + SigmaHQ + GTFOBins detection-as-code YAML (`ebpf_sentinel_rules.yaml`) with Linux eBPF sensor watchpoints
+Generates schema-validated offline artifacts backed by `kb.hunt_target()` and empirical corpus CVSS for three sibling repositories from a single `BoresightKB(readonly=True)` handle (validated against [`docs/schemas/*.v1.json`](../../docs/schemas/metamorph.prior-art.v1.json)):
+1. **`xonoxitron/metamorph`** -> Prior-art & KEV variant JSON (`metamorph_intel.json`, schema: [`metamorph.prior-art.v1.json`](../../docs/schemas/metamorph.prior-art.v1.json))
+2. **`xonoxitron/bounty-report-studio`** -> Structured JSON + Markdown disclosure draft (`bounty_report_draft.{json,md}`, schema: [`bounty-report-studio.draft.v1.json`](../../docs/schemas/bounty-report-studio.draft.v1.json)) with empirical payout quartiles, empirical CVSS, duplicate radar, and OWASP remediation
+3. **`xonoxitron/ebpf-sentinel`** -> ATT&CK + SigmaHQ + GTFOBins detection-as-code YAML (`ebpf_sentinel_rules.yaml`, schema: [`ebpf-sentinel.detection-bundle.v1.json`](../../docs/schemas/ebpf-sentinel.detection-bundle.v1.json)) with Linux eBPF sensor watchpoints
 
 ```bash
 # Print all three ecosystem bundles to stdout (zero files created)
@@ -302,3 +303,9 @@ End-to-end live verifier covering all new `v0.3.0` protocol parity and operator 
 # Embedder-only verification (MCP resources, /api/v1/hunt, /api/v1/enrich + XXE guard)
 .venv/bin/python examples/10_broad_compatibility/07_tool_calling_and_mcp_resources.py --skip-llm
 ```
+
+---
+
+## 8. Reusable GitHub Action Workflow (`github_action_enrich_sarif.yml`)
+
+Copy [`github_action_enrich_sarif.yml`](github_action_enrich_sarif.yml) into `.github/workflows/` to run Boresight's root [`action.yml`](../../action.yml) composite action on Nuclei scans or CycloneDX SBOMs, append the Markdown dossier to `$GITHUB_STEP_SUMMARY`, upload enriched SARIF 2.1.0 to GitHub Code Scanning, and fail builds (`exit 2`) on active CISA KEV matches.

@@ -40,7 +40,7 @@
   <rect x="1004" y="50" width="204" height="38" rx="8" fill="#171612" stroke="#4D4839" stroke-width="1.2"/>
   <text x="1106" y="74" text-anchor="middle"
         font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
-        font-size="13.5" font-weight="600" letter-spacing="1.4" fill="#EFE6D0">v0.3.0 · MIT LICENSE</text>
+        font-size="13.5" font-weight="600" letter-spacing="1.4" fill="#EFE6D0">v0.4.0 · MIT LICENSE</text>
 
   <!-- CENTER STAGE: LEFT RETICLE + RIGHT HERO LOCKUP -->
 <g transform="translate(210.00, 274.00) scale(0.71000)">

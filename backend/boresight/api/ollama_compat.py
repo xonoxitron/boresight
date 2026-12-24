@@ -2,20 +2,25 @@
 
 Allows Ollama clients (Open WebUI, Continue.dev, Aider, Obsidian Copilot, LangChain
 `ChatOllama`, LlamaIndex) to connect directly to Boresight on `http://127.0.0.1:8787`
-with zero outbound network calls (`BORESIGHT_OFFLINE=1`), including `/api/chat` `tools`,
-`options.stop`, `options.repeat_penalty`, and clean disconnect cancellation.
+with zero outbound network calls (`BORESIGHT_OFFLINE=1`), including two-frame streaming
+tool calls (`done: False` tool_calls + final `done: True` telemetry), `truncate=False`
+context checks, real WordPiece token counts & `load_duration` ns, strict 404 on unknown
+embedder models, bounded tool/message schemas, thread-safe embedder cache, event-loop
+offloading, and clean disconnect cancellation.
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, Union
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
+import numpy as np
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
@@ -29,11 +34,20 @@ from ..engine.embeddings import HybridSearchEngine, OnnxEmbedder
 _MAX_PROMPT_CHARS = 32_768
 _MAX_EMBED_ITEMS = 256
 _MAX_EMBED_CHARS = 8_192
+_MAX_MESSAGES = 64
+_MAX_TOOLS = 32
+_MAX_TOOLS_BYTES = 32 * 1024
 
 _QWEN_CHATML_TEMPLATE = (
     "{{- if .System }}<|im_start|>system\n{{ .System }}<|im_end|>\n{{- end }}"
     "<|im_start|>user\n{{ .Prompt }}<|im_end|>\n<|im_start|>assistant\n"
 )
+
+
+async def _run_read(request: Request, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    loop = asyncio.get_running_loop()
+    executor = getattr(request.app.state, "read_executor", None)
+    return await loop.run_in_executor(executor, functools.partial(fn, *args, **kwargs))
 
 
 def _iso_mtime(path: Optional[Path]) -> str:
@@ -68,6 +82,90 @@ async def _watch_disconnect(request: Request, cancel: threading.Event) -> None:
         return
     except Exception:
         return
+
+
+def _validate_tools_bound(tools: Optional[List[Dict[str, Any]]]) -> None:
+    if not tools:
+        return
+    if len(tools) > _MAX_TOOLS:
+        raise HTTPException(status_code=400, detail=f"tools exceeds maximum of {_MAX_TOOLS} items.")
+    raw_sz = len(json.dumps(tools, ensure_ascii=False).encode("utf-8"))
+    if raw_sz > _MAX_TOOLS_BYTES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"tools serialized payload ({raw_sz} bytes) exceeds maximum of {_MAX_TOOLS_BYTES} bytes.",
+        )
+
+
+def _apply_format_schema(
+    msgs: List[Dict[str, str]],
+    fmt: Optional[Union[str, Dict[str, Any]]],
+) -> Tuple[List[Dict[str, str]], bool]:
+    if fmt == "json":
+        return msgs, True
+    if isinstance(fmt, dict):
+        schema_str = json.dumps(fmt, ensure_ascii=False)[:4096]
+        note = f"Output ONLY a valid JSON object matching this JSON Schema (no markdown fences):\n{schema_str}"
+        patched = list(msgs)
+        if patched and patched[0]["role"] == "system":
+            patched[0] = {"role": "system", "content": f"{patched[0]['content']}\n\n{note}"}
+        else:
+            patched.insert(0, {"role": "system", "content": note})
+        return patched, True
+    return msgs, False
+
+
+def _encode_ollama_embeddings(
+    embedder: OnnxEmbedder,
+    texts: Sequence[str],
+    *,
+    truncate: bool,
+) -> Tuple[np.ndarray, int, int]:
+    """Encode texts, enforcing `truncate=False`, returning `(vectors, token_count, load_duration_ns)`."""
+    was_loaded = embedder.loaded
+    t_load0 = time.perf_counter_ns()
+    embedder._ensure_loaded()
+    load_ns = (time.perf_counter_ns() - t_load0) if not was_loaded else 0
+
+    ewc = getattr(embedder, "encode_with_counts", None)
+    if callable(ewc):
+        try:
+            res = ewc(texts, is_query=False, truncate=truncate)
+            if isinstance(res, tuple) and len(res) >= 2:
+                vecs, counts = res[0], res[1]
+                total_toks = int(sum(counts)) if isinstance(counts, (list, tuple)) else int(counts)
+                return np.asarray(vecs, dtype=np.float32), max(1, total_toks), load_ns
+        except TypeError:
+            pass
+
+    tok = getattr(embedder, "_tokenizer", None)
+    exact_tokens: Optional[int] = None
+    if tok is not None:
+        if not truncate:
+            # Check raw un-truncated token length against embedder.max_length
+            with embedder._lock:
+                tok.no_truncation()
+                try:
+                    raw_encs = tok.encode_batch(list(texts))
+                    for e in raw_encs:
+                        real_len = int(sum(e.attention_mask))
+                        if real_len > embedder.max_length:
+                            raise ValueError(
+                                f"input length ({real_len} tokens) exceeds context length "
+                                f"({embedder.max_length}) and truncate is false"
+                            )
+                    exact_tokens = sum(int(sum(e.attention_mask)) for e in raw_encs)
+                finally:
+                    tok.enable_truncation(max_length=embedder.max_length)
+        else:
+            with embedder._lock:
+                encs = tok.encode_batch(list(texts))
+                exact_tokens = sum(int(sum(e.attention_mask)) for e in encs)
+
+    vecs = embedder.encode(texts, is_query=False)
+    if exact_tokens is None:
+        exact_tokens = sum(max(1, len((t or "").split())) for t in texts)
+    return vecs, max(1, exact_tokens), load_ns
 
 
 def _catalog_entries(settings: Any) -> List[Dict[str, Any]]:
@@ -304,15 +402,18 @@ class OllamaChatRequest(BaseModel):
 def build_ollama_router() -> APIRouter:
     router = APIRouter(prefix="/api", tags=["ollama-compat"])
     _extra_embedders: Dict[str, OnnxEmbedder] = {}
+    _extra_embedders_lock = threading.Lock()
 
     def _get_embedder(request: Request, req_model: str) -> Tuple[OnnxEmbedder, str]:
         search_engine: HybridSearchEngine = request.app.state.search_engine
         settings = request.app.state.settings
-        preset_name = _resolve_embedder_preset(req_model)
+        clean_req = (req_model or "").strip()
+        if any(bad in clean_req for bad in ("..", "/", "\\", "\x00")):
+            raise HTTPException(status_code=400, detail="Invalid embedding model name.")
+
+        preset_name = _resolve_embedder_preset(clean_req)
         if preset_name is None:
-            if any(bad in (req_model or "") for bad in ("..", "/", "\\", "\x00")):
-                raise HTTPException(status_code=400, detail="Invalid embedding model name.")
-            preset_name = search_engine.embedder.name
+            raise HTTPException(status_code=404, detail=f"model '{clean_req}' not found")
 
         embedder = search_engine.embedder
         if preset_name != embedder.name:
@@ -322,10 +423,15 @@ def build_ollama_router() -> APIRouter:
                 alt_dir.relative_to(embedders_root)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail="Invalid embedding model name.") from exc
-            if alt_dir.exists():
-                if preset_name not in _extra_embedders:
-                    _extra_embedders[preset_name] = OnnxEmbedder(alt_dir, threads=min(6, settings.threads))
-                embedder = _extra_embedders[preset_name]
+            if not alt_dir.exists():
+                raise HTTPException(status_code=404, detail=f"model '{clean_req}' not found")
+            with _extra_embedders_lock:
+                cached = _extra_embedders.get(preset_name)
+                if cached is None:
+                    cached = OnnxEmbedder(alt_dir, threads=min(6, settings.threads))
+                    _extra_embedders[preset_name] = cached
+                embedder = cached
+
         if not embedder.available:
             raise HTTPException(
                 status_code=503,
@@ -436,16 +542,25 @@ def build_ollama_router() -> APIRouter:
             raise HTTPException(status_code=400, detail=f"input text exceeds maximum of {_MAX_EMBED_CHARS} characters.")
 
         embedder, model_tag = _get_embedder(request, body.model)
-        vecs = embedder.encode(texts, is_query=False)
+        try:
+            vecs, exact_tokens, load_ns = await _run_read(
+                request,
+                _encode_ollama_embeddings,
+                embedder,
+                texts,
+                truncate=body.truncate,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         embeddings = [[float(x) for x in vecs[i].tolist()] for i in range(len(texts))]
         total_ns = max(1, time.perf_counter_ns() - t0)
-        approx_tokens = sum(max(1, len((t or "").split())) for t in texts)
         return {
             "model": model_tag,
             "embeddings": embeddings,
             "total_duration": total_ns,
-            "load_duration": 0,
-            "prompt_eval_count": approx_tokens,
+            "load_duration": int(load_ns),
+            "prompt_eval_count": int(exact_tokens),
         }
 
     @router.post("/embeddings")
@@ -455,8 +570,14 @@ def build_ollama_router() -> APIRouter:
         if len(body.prompt) > _MAX_EMBED_CHARS:
             raise HTTPException(status_code=400, detail=f"prompt exceeds maximum of {_MAX_EMBED_CHARS} characters.")
         embedder, _tag = _get_embedder(request, body.model)
-        vec = embedder.encode([body.prompt], is_query=False)[0]
-        return {"embedding": [float(x) for x in vec.tolist()]}
+        vecs, _toks, _load_ns = await _run_read(
+            request,
+            _encode_ollama_embeddings,
+            embedder,
+            [body.prompt],
+            truncate=True,
+        )
+        return {"embedding": [float(x) for x in vecs[0].tolist()]}
 
     @router.post("/generate")
     async def ollama_generate(body: OllamaGenerateRequest, request: Request) -> Any:
@@ -470,9 +591,10 @@ def build_ollama_router() -> APIRouter:
         if len(prompt_text) > _MAX_PROMPT_CHARS:
             raise HTTPException(status_code=400, detail=f"prompt exceeds maximum length of {_MAX_PROMPT_CHARS} characters.")
 
-        msgs = prepare_prompt_messages(rt, body.model, prompt_text, system=body.system)
+        msgs = await _run_read(request, prepare_prompt_messages, rt, body.model, prompt_text, system=body.system)
+        msgs, json_mode = _apply_format_schema(msgs, body.format)
         max_tokens, temperature, top_p, top_k, seed, repeat_penalty, stop_seqs = _extract_options(body.options)
-        json_mode = body.format == "json" or isinstance(body.format, dict)
+        was_loaded = llm.loaded
 
         if body.stream:
             async def _ndjson() -> AsyncIterator[str]:
@@ -505,6 +627,7 @@ def build_ollama_router() -> APIRouter:
                         elif ev["type"] == "done":
                             gen: GenerationResult = ev["result"]
                             total_ns = max(1, time.perf_counter_ns() - t0)
+                            load_ns = int(getattr(llm, "_load_time_s", 0.0) * 1e9) if not was_loaded else 0
                             end = {
                                 "model": body.model,
                                 "created_at": _now_iso(),
@@ -513,7 +636,7 @@ def build_ollama_router() -> APIRouter:
                                 "done_reason": _done_reason(gen.finish_reason),
                                 "context": [],
                                 "total_duration": total_ns,
-                                "load_duration": 0,
+                                "load_duration": load_ns,
                                 "prompt_eval_count": gen.prompt_tokens,
                                 "prompt_eval_duration": int(gen.prompt_tokens / max(gen.prefill_tok_per_sec, 0.1) * 1e9) if gen.prefill_tok_per_sec > 0 else 0,
                                 "eval_count": gen.completion_tokens,
@@ -528,6 +651,8 @@ def build_ollama_router() -> APIRouter:
 
             return StreamingResponse(_ndjson(), media_type="application/x-ndjson")
 
+        cancel = threading.Event()
+        watcher = asyncio.create_task(_watch_disconnect(request, cancel))
         t0 = time.perf_counter_ns()
         try:
             gen = await llm.generate_async(
@@ -540,10 +665,16 @@ def build_ollama_router() -> APIRouter:
                 seed=seed,
                 json_mode=json_mode,
                 stop_sequences=stop_seqs,
+                cancel_event=cancel,
             )
         except AsmiePoolTimeoutError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+        finally:
+            cancel.set()
+            watcher.cancel()
+
         total_ns = max(1, time.perf_counter_ns() - t0)
+        load_ns = int(getattr(llm, "_load_time_s", 0.0) * 1e9) if not was_loaded else 0
         return JSONResponse(
             {
                 "model": body.model,
@@ -553,7 +684,7 @@ def build_ollama_router() -> APIRouter:
                 "done_reason": _done_reason(gen.finish_reason),
                 "context": [],
                 "total_duration": total_ns,
-                "load_duration": 0,
+                "load_duration": load_ns,
                 "prompt_eval_count": gen.prompt_tokens,
                 "prompt_eval_duration": int(gen.prompt_tokens / max(gen.prefill_tok_per_sec, 0.1) * 1e9) if gen.prefill_tok_per_sec > 0 else 0,
                 "eval_count": gen.completion_tokens,
@@ -569,18 +700,96 @@ def build_ollama_router() -> APIRouter:
             raise HTTPException(status_code=503, detail="Local ASMIE LLM model files are not available.")
         if not body.messages:
             raise HTTPException(status_code=400, detail="messages must be non-empty.")
+        if len(body.messages) > _MAX_MESSAGES:
+            raise HTTPException(status_code=400, detail=f"messages exceeds maximum of {_MAX_MESSAGES} items.")
+        _validate_tools_bound(body.tools)
 
         raw_msgs = [m.model_dump() for m in body.messages]
-        msgs = prepare_openai_messages(rt, body.model, raw_msgs)
+        msgs = await _run_read(request, prepare_openai_messages, rt, body.model, raw_msgs)
         if not any(m["content"].strip() for m in msgs):
             raise HTTPException(status_code=400, detail="messages must contain non-empty content.")
         if sum(len(m["content"]) for m in msgs) > _MAX_PROMPT_CHARS:
             raise HTTPException(status_code=400, detail=f"messages exceed maximum length of {_MAX_PROMPT_CHARS} characters.")
 
+        msgs, json_mode = _apply_format_schema(msgs, body.format)
         max_tokens, temperature, top_p, top_k, seed, repeat_penalty, stop_seqs = _extract_options(body.options)
-        json_mode = body.format == "json" or isinstance(body.format, dict)
+        was_loaded = llm.loaded
 
         if body.tools:
+            if body.stream:
+                async def _ndjson_tc() -> AsyncIterator[str]:
+                    cancel = threading.Event()
+                    watcher = asyncio.create_task(_watch_disconnect(request, cancel))
+                    t0 = time.perf_counter_ns()
+                    loop = asyncio.get_running_loop()
+                    try:
+                        tc_res = await loop.run_in_executor(
+                            None,
+                            lambda: llm.generate_tool_call_sync(
+                                msgs,
+                                body.tools or [],
+                                tool_choice="auto",
+                                max_tokens=max_tokens,
+                                temperature=temperature,
+                                top_p=top_p,
+                                top_k=top_k,
+                                repeat_penalty=repeat_penalty,
+                                seed=seed,
+                                stop_sequences=stop_seqs,
+                                cancel_event=cancel,
+                            ),
+                        )
+                        if cancel.is_set():
+                            return
+                        gen_tc: GenerationResult = tc_res["gen"]
+                        total_ns = max(1, time.perf_counter_ns() - t0)
+                        load_ns = int(getattr(llm, "_load_time_s", 0.0) * 1e9) if not was_loaded else 0
+
+                        if tc_res["kind"] == "tool_calls" and tc_res["tool_calls"]:
+                            msg_obj: Dict[str, Any] = {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {"function": {"name": tc["name"], "arguments": tc.get("arguments") or {}}}
+                                    for tc in tc_res["tool_calls"]
+                                ],
+                            }
+                        else:
+                            msg_obj = {"role": "assistant", "content": tc_res.get("content") or gen_tc.text}
+
+                        # Spec-compliant two-frame Ollama streaming: done:False with tool_calls/content, then done:True telemetry
+                        frame1 = {
+                            "model": body.model,
+                            "created_at": _now_iso(),
+                            "message": msg_obj,
+                            "done": False,
+                        }
+                        yield json.dumps(frame1, ensure_ascii=False) + "\n"
+
+                        frame2 = {
+                            "model": body.model,
+                            "created_at": _now_iso(),
+                            "message": {"role": "assistant", "content": ""},
+                            "done": True,
+                            "done_reason": _done_reason(gen_tc.finish_reason),
+                            "total_duration": total_ns,
+                            "load_duration": load_ns,
+                            "prompt_eval_count": gen_tc.prompt_tokens,
+                            "prompt_eval_duration": int(gen_tc.prompt_tokens / max(gen_tc.prefill_tok_per_sec, 0.1) * 1e9) if gen_tc.prefill_tok_per_sec > 0 else 0,
+                            "eval_count": gen_tc.completion_tokens,
+                            "eval_duration": int(gen_tc.completion_tokens / max(gen_tc.decode_tok_per_sec, 0.1) * 1e9) if gen_tc.decode_tok_per_sec > 0 else total_ns,
+                        }
+                        yield json.dumps(frame2, ensure_ascii=False) + "\n"
+                    except AsmiePoolTimeoutError as exc:
+                        yield json.dumps({"error": str(exc)}, ensure_ascii=False) + "\n"
+                    finally:
+                        cancel.set()
+                        watcher.cancel()
+
+                return StreamingResponse(_ndjson_tc(), media_type="application/x-ndjson")
+
+            cancel = threading.Event()
+            watcher = asyncio.create_task(_watch_disconnect(request, cancel))
             t0 = time.perf_counter_ns()
             loop = asyncio.get_running_loop()
             try:
@@ -596,15 +805,21 @@ def build_ollama_router() -> APIRouter:
                         top_k=top_k,
                         repeat_penalty=repeat_penalty,
                         seed=seed,
+                        stop_sequences=stop_seqs,
+                        cancel_event=cancel,
                     ),
                 )
             except AsmiePoolTimeoutError as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
+            finally:
+                cancel.set()
+                watcher.cancel()
 
-            gen_tc: GenerationResult = tc_res["gen"]
+            gen_tc = tc_res["gen"]
             total_ns = max(1, time.perf_counter_ns() - t0)
+            load_ns = int(getattr(llm, "_load_time_s", 0.0) * 1e9) if not was_loaded else 0
             if tc_res["kind"] == "tool_calls" and tc_res["tool_calls"]:
-                msg_obj: Dict[str, Any] = {
+                msg_obj = {
                     "role": "assistant",
                     "content": "",
                     "tool_calls": [
@@ -615,25 +830,21 @@ def build_ollama_router() -> APIRouter:
             else:
                 msg_obj = {"role": "assistant", "content": tc_res.get("content") or gen_tc.text}
 
-            payload = {
-                "model": body.model,
-                "created_at": _now_iso(),
-                "message": msg_obj,
-                "done": True,
-                "done_reason": _done_reason(gen_tc.finish_reason),
-                "total_duration": total_ns,
-                "load_duration": 0,
-                "prompt_eval_count": gen_tc.prompt_tokens,
-                "prompt_eval_duration": int(gen_tc.prompt_tokens / max(gen_tc.prefill_tok_per_sec, 0.1) * 1e9) if gen_tc.prefill_tok_per_sec > 0 else 0,
-                "eval_count": gen_tc.completion_tokens,
-                "eval_duration": int(gen_tc.completion_tokens / max(gen_tc.decode_tok_per_sec, 0.1) * 1e9) if gen_tc.decode_tok_per_sec > 0 else total_ns,
-            }
-            if body.stream:
-                async def _ndjson_tc() -> AsyncIterator[str]:
-                    yield json.dumps(payload, ensure_ascii=False) + "\n"
-
-                return StreamingResponse(_ndjson_tc(), media_type="application/x-ndjson")
-            return JSONResponse(payload)
+            return JSONResponse(
+                {
+                    "model": body.model,
+                    "created_at": _now_iso(),
+                    "message": msg_obj,
+                    "done": True,
+                    "done_reason": _done_reason(gen_tc.finish_reason),
+                    "total_duration": total_ns,
+                    "load_duration": load_ns,
+                    "prompt_eval_count": gen_tc.prompt_tokens,
+                    "prompt_eval_duration": int(gen_tc.prompt_tokens / max(gen_tc.prefill_tok_per_sec, 0.1) * 1e9) if gen_tc.prefill_tok_per_sec > 0 else 0,
+                    "eval_count": gen_tc.completion_tokens,
+                    "eval_duration": int(gen_tc.completion_tokens / max(gen_tc.decode_tok_per_sec, 0.1) * 1e9) if gen_tc.decode_tok_per_sec > 0 else total_ns,
+                }
+            )
 
         if body.stream:
             async def _ndjson() -> AsyncIterator[str]:
@@ -666,6 +877,7 @@ def build_ollama_router() -> APIRouter:
                         elif ev["type"] == "done":
                             gen: GenerationResult = ev["result"]
                             total_ns = max(1, time.perf_counter_ns() - t0)
+                            load_ns = int(getattr(llm, "_load_time_s", 0.0) * 1e9) if not was_loaded else 0
                             end = {
                                 "model": body.model,
                                 "created_at": _now_iso(),
@@ -673,7 +885,7 @@ def build_ollama_router() -> APIRouter:
                                 "done": True,
                                 "done_reason": _done_reason(gen.finish_reason),
                                 "total_duration": total_ns,
-                                "load_duration": 0,
+                                "load_duration": load_ns,
                                 "prompt_eval_count": gen.prompt_tokens,
                                 "prompt_eval_duration": int(gen.prompt_tokens / max(gen.prefill_tok_per_sec, 0.1) * 1e9) if gen.prefill_tok_per_sec > 0 else 0,
                                 "eval_count": gen.completion_tokens,
@@ -688,6 +900,8 @@ def build_ollama_router() -> APIRouter:
 
             return StreamingResponse(_ndjson(), media_type="application/x-ndjson")
 
+        cancel = threading.Event()
+        watcher = asyncio.create_task(_watch_disconnect(request, cancel))
         t0 = time.perf_counter_ns()
         try:
             gen = await llm.generate_async(
@@ -700,10 +914,16 @@ def build_ollama_router() -> APIRouter:
                 seed=seed,
                 json_mode=json_mode,
                 stop_sequences=stop_seqs,
+                cancel_event=cancel,
             )
         except AsmiePoolTimeoutError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+        finally:
+            cancel.set()
+            watcher.cancel()
+
         total_ns = max(1, time.perf_counter_ns() - t0)
+        load_ns = int(getattr(llm, "_load_time_s", 0.0) * 1e9) if not was_loaded else 0
         return JSONResponse(
             {
                 "model": body.model,
@@ -712,7 +932,7 @@ def build_ollama_router() -> APIRouter:
                 "done": True,
                 "done_reason": _done_reason(gen.finish_reason),
                 "total_duration": total_ns,
-                "load_duration": 0,
+                "load_duration": load_ns,
                 "prompt_eval_count": gen.prompt_tokens,
                 "prompt_eval_duration": int(gen.prompt_tokens / max(gen.prefill_tok_per_sec, 0.1) * 1e9) if gen.prefill_tok_per_sec > 0 else 0,
                 "eval_count": gen.completion_tokens,

@@ -52,7 +52,7 @@ const PRESETS: { id: string; tag: string; label: string; template: (program: str
 
 export default function AnalystPage() {
   const [searchParams] = useSearchParams();
-  const { health } = useSystemHealth();
+  const { health, readonly } = useSystemHealth();
 
   const [sessions, setSessions] = useState<AgentSessionSummary[]>([]);
   const [sessionId, setSessionId] = useState<string | null>(searchParams.get("session"));
@@ -71,17 +71,25 @@ export default function AnalystPage() {
   const abortRef = useRef<AbortController | null>(null);
   const streamRef = useRef<HTMLDivElement>(null);
 
-  const loadSessions = useCallback(() => {
-    getAgentSessions().then(setSessions).catch(() => {});
+  const loadSessions = useCallback((signal?: AbortSignal) => {
+    getAgentSessions(signal)
+      .then(setSessions)
+      .catch((err) => {
+        if ((err as Error)?.name !== "AbortError") {
+          setError(err instanceof Error ? err.message : "Failed to load saved sessions");
+        }
+      });
   }, []);
 
   useEffect(() => {
-    loadSessions();
+    const ctrl = new AbortController();
+    loadSessions(ctrl.signal);
+    return () => ctrl.abort();
   }, [loadSessions]);
 
-  const openSession = useCallback(async (id: string) => {
+  const openSession = useCallback(async (id: string, signal?: AbortSignal) => {
     try {
-      const detail = await getAgentSession(id);
+      const detail = await getAgentSession(id, signal);
       setSessionId(detail.session.id);
       setProgram(detail.session.program || "");
       setSessionReceipts(detail.receipts);
@@ -119,13 +127,17 @@ export default function AnalystPage() {
       setMessages(rendered);
       setError(null);
     } catch (err) {
+      if ((err as Error)?.name === "AbortError") return;
       setError(err instanceof Error ? err.message : "Could not load session");
     }
   }, []);
 
   useEffect(() => {
     const sid = searchParams.get("session");
-    if (sid) openSession(sid);
+    if (!sid) return;
+    const ctrl = new AbortController();
+    openSession(sid, ctrl.signal);
+    return () => ctrl.abort();
   }, [searchParams, openSession]);
 
   useEffect(() => {
@@ -143,12 +155,13 @@ export default function AnalystPage() {
   };
 
   const handleDelete = async (id: string) => {
+    if (readonly) return;
     try {
       await deleteAgentSession(id);
       if (sessionId === id) startNew();
       loadSessions();
-    } catch {
-      /* ignore */
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to delete session");
     }
   };
 
@@ -403,7 +416,9 @@ export default function AnalystPage() {
                   type="button"
                   className={s.delBtn}
                   onClick={() => handleDelete(sess.id)}
-                  title="Delete session"
+                  disabled={readonly}
+                  title={readonly ? "Disabled in --readonly mode" : "Delete session"}
+                  aria-label={`Delete session ${sess.title || sess.id}`}
                 >
                   ✕
                 </button>
@@ -439,6 +454,11 @@ export default function AnalystPage() {
               {embedderOnly && (
                 <span className={s.hudChip} data-amber="">
                   Embedder-Only Mode (LLM GGUF optional)
+                </span>
+              )}
+              {readonly && (
+                <span className={s.hudChip} data-amber="" title="SQLite opened in --readonly mode; session deletion disabled">
+                  READ-ONLY
                 </span>
               )}
             </div>
@@ -479,6 +499,14 @@ export default function AnalystPage() {
 
           {/* Conversation Stream */}
           <div className={s.stream} ref={streamRef}>
+            {embedderOnly && (
+              <div className={s.embedderNotice} role="status">
+                <strong>Embedder-Only Mode:</strong> Local ASMIE LLM weights are not installed, so
+                generative ReAct synthesis is unavailable. Deterministic Triage, Scanner Enricher,
+                Hybrid Int8+BM25 Search, and the 5-Lens Command Deck remain 100% functional. Run{" "}
+                <code>boresight models pull</code> to enable bare-metal LLM runs.
+              </div>
+            )}
             {messages.length === 0 && (
               <div className={s.welcome}>
                 <h1>Local Intelligence Workbench</h1>
@@ -559,8 +587,16 @@ export default function AnalystPage() {
               </div>
             ))}
 
-            {statusText && <div className={s.statusBar}>▸ {statusText}</div>}
-            {error && <div className={s.errBox}>{error}</div>}
+            {statusText && (
+              <div className={s.statusBar} role="status" aria-live="polite">
+                ▸ {statusText}
+              </div>
+            )}
+            {error && (
+              <div className={s.errBox} role="alert">
+                {error}
+              </div>
+            )}
           </div>
 
           {/* Prompt Composer */}
@@ -612,7 +648,12 @@ export default function AnalystPage() {
                   Abort Stream
                 </button>
               ) : (
-                <button type="submit" className={s.runBtn} disabled={!input.trim()}>
+                <button
+                  type="submit"
+                  className={s.runBtn}
+                  disabled={!input.trim() || embedderOnly}
+                  title={embedderOnly ? "Install local LLM weights via `boresight models pull` to run" : undefined}
+                >
                   Execute Local Run →
                 </button>
               )}

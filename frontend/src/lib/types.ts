@@ -26,6 +26,7 @@ export type GraphClass = {
 
 export type GraphProgram = {
   name: string;
+  handle?: string;
   count: number;
   bounty: number;
   logo: string | null;
@@ -57,6 +58,19 @@ export type Graph = {
   classes: GraphClass[];
   links: [string, string, number][];
   topPrograms: GraphProgram[];
+};
+
+export type ProgramDetailResponse = {
+  name: string;
+  handle: string;
+  count: number;
+  bounty: number;
+  median_bounty?: number;
+  max_bounty?: number;
+  valid_rate?: number;
+  logo: string | null;
+  classes: [string, number][];
+  surface: GraphSurface | null;
 };
 
 export type ReportListItem = {
@@ -233,7 +247,11 @@ export type CustomDoc = {
   updated_at?: string;
 };
 
+export type TriageTemplate = "h1" | "bugcrowd" | "intigriti" | "jira" | "ghsa";
+
 export type TriageResponse = {
+  mode?: "llm" | "deterministic" | string;
+  template?: TriageTemplate | string;
   duplicate_risk: number;
   informative_risk: number;
   predicted_class: string;
@@ -292,6 +310,7 @@ export type HuntResponse = {
 
 export type EnrichedFinding = {
   index?: number;
+  fingerprint?: string;
   scanner?: string;
   priority: "P0" | "P1" | "P2" | "P3" | string;
   priority_score?: number;
@@ -304,6 +323,7 @@ export type EnrichedFinding = {
   kev?: boolean;
   epss?: number | null;
   cvss?: number | null;
+  empirical_median_bounty_usd?: number | null;
   nuclei_template?: string | null;
   nuclei_cmd?: string | null;
   description?: string | null;
@@ -325,7 +345,13 @@ export type EnrichedFinding = {
 export type EnrichResponse = {
   format: string;
   total_input: number;
+  raw_input_findings: number;
+  truncated: boolean;
   total_enriched: number;
+  fail_on?: string;
+  epss_threshold_pct?: number;
+  policy_passed: boolean;
+  policy_violations: string[];
   counts: {
     p0_kev: number;
     p1_high: number;
@@ -336,6 +362,31 @@ export type EnrichResponse = {
   findings: EnrichedFinding[];
   markdown: string;
   sarif?: Record<string, unknown> | null;
+  receipt?: ReceiptRecord | null;
+};
+
+export type EnrichDiffBucket = "NEW" | "ESCALATED" | "FIXED" | "PERSISTING";
+
+export type EnrichDiffItem = {
+  status: EnrichDiffBucket;
+  fingerprint: string;
+  finding: EnrichedFinding;
+  reason?: string | null;
+  epss_delta?: number | null;
+  prev_priority?: string | null;
+};
+
+export type EnrichDiffResponse = {
+  policy_passed: boolean;
+  policy_violations: string[];
+  counts: {
+    new: number;
+    escalated: number;
+    fixed: number;
+    persisting: number;
+  };
+  items: EnrichDiffItem[];
+  markdown: string;
   receipt?: ReceiptRecord | null;
 };
 
@@ -404,6 +455,7 @@ export type SystemHealth = {
     aspx_prefix_cached?: boolean;
     lora_id?: string | null;
     lora_path?: string | null;
+    sandbox_layers?: string[];
   };
   embedder?: {
     available: boolean;
@@ -419,9 +471,88 @@ export type SystemHealth = {
     size_mb?: number;
     journal_mode?: string;
     fts_ok?: boolean;
+    readonly?: boolean;
     reports_total?: number;
+    custom_docs_count?: number;
     data_at?: string | null;
   };
+};
+
+export type SystemDoctorCheck = {
+  name: string;
+  ok: boolean;
+  detail: string;
+  severity?: "ok" | "warn" | "error";
+};
+
+export type SystemDoctorResponse = {
+  ok: boolean;
+  checks: SystemDoctorCheck[];
+  summary?: string;
+  raw?: Record<string, unknown>;
+};
+
+export type VerifyPackResponse = {
+  ok: boolean;
+  pack_dir?: string;
+  files_checked?: number;
+  errors: string[];
+  warnings?: string[];
+  summary?: string;
+  raw?: Record<string, unknown>;
+};
+
+export type SystemModelEntry = {
+  id: string;
+  kind: string;
+  path?: string;
+  exists: boolean;
+  active?: boolean;
+  size_mb?: number | null;
+  sha256_prefix?: string | null;
+};
+
+export type SystemModelsResponse = {
+  models: SystemModelEntry[];
+  active_llm?: string | null;
+  active_embedder?: string | null;
+  active_lora?: string | null;
+  sandbox_layers?: string[];
+};
+
+export type ReceiptVerifyResponse = {
+  ok: boolean;
+  checked: number;
+  broken_ids: string[];
+  key_ids?: string[];
+};
+
+export type EngagementSummary = {
+  slug: string;
+  name: string;
+  program?: string | null;
+  scope?: string | null;
+  status?: string;
+  notes?: string | null;
+  artifact_count?: number;
+  created_at?: string;
+  updated_at?: string;
+};
+
+export type EngagementArtifact = {
+  id: number | string;
+  engagement_slug?: string;
+  kind: string;
+  title: string;
+  content_md?: string | null;
+  payload_json?: unknown;
+  receipt_id?: string | null;
+  created_at?: string;
+};
+
+export type EngagementDetail = {
+  engagement: EngagementSummary;
+  artifacts: EngagementArtifact[];
 };
 
 export type IngestStatus = {
@@ -553,7 +684,7 @@ export type PayloadPassage = {
   url: string;
 };
 
-/* --- Boresight v0.2.0 Precision Optical Command Deck Types --- */
+/* --- Boresight Precision Optical Command Deck Types --- */
 
 export type DeckLens = "semantic" | "polar" | "chains" | "programs" | "cves";
 
@@ -687,4 +818,5 @@ export type DeckSelection =
   | { kind: "program"; name: string; row?: ProgramMatrixRow }
   | { kind: "cve"; id: string; point?: CveMatrixPoint }
   | { kind: "lateral"; id: number | string; title: string; source: string; topic?: string; classId?: string | null }
+  | { kind: "lasso"; points: SemanticMapPoint[] }
   | null;

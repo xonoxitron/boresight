@@ -18,22 +18,22 @@ export default function CveDetailPage() {
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
-    let live = true;
+    const ctrl = new AbortController();
     setLoading(true);
     setError(null);
-    getCveDetail(cveId)
+    getCveDetail(cveId, ctrl.signal)
       .then((res) => {
-        if (live) setCve(res);
+        if (!ctrl.signal.aborted) setCve(res);
       })
       .catch((err) => {
-        if (live) setError(err instanceof Error ? err.message : "CVE not found");
+        if (!ctrl.signal.aborted && (err as Error)?.name !== "AbortError") {
+          setError(err instanceof Error ? err.message : "CVE not found");
+        }
       })
       .finally(() => {
-        if (live) setLoading(false);
+        if (!ctrl.signal.aborted) setLoading(false);
       });
-    return () => {
-      live = false;
-    };
+    return () => ctrl.abort();
   }, [cveId]);
 
   if (loading) {

@@ -45,6 +45,7 @@
 
 .newBtn:hover {
   background: var(--signal);
+  color: var(--signal-ink);
 }
 
 .programBind {
@@ -135,9 +136,35 @@
   border-radius: 4px;
 }
 
-.delBtn:hover {
+.delBtn:hover:not(:disabled) {
   color: var(--kev);
   background: rgba(var(--kev-rgb), 0.12);
+}
+
+.delBtn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.embedderNotice {
+  padding: 11px 14px;
+  border-radius: 6px;
+  border: 1px solid rgba(var(--amber-rgb), 0.45);
+  background: rgba(var(--amber-rgb), 0.08);
+  color: var(--ink);
+  font-size: 0.84rem;
+  line-height: 1.5;
+}
+
+.embedderNotice strong {
+  color: var(--amber);
+}
+
+.embedderNotice code {
+  font-variation-settings: "MONO" 1;
+  background: var(--raise);
+  padding: 1px 5px;
+  border-radius: 3px;
 }
 
 .main {
@@ -490,7 +517,7 @@
   padding: 8px 18px;
   border-radius: 6px;
   background: var(--signal);
-  color: var(--bg);
+  color: var(--signal-ink);
   font-size: 0.8125rem;
   font-weight: 500;
   font-variation-settings: "MONO" 0.55;

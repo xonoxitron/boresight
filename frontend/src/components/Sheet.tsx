@@ -16,6 +16,7 @@ export type NavSection =
   | "analyst"
   | "triage"
   | "enrich"
+  | "workspace"
   | "browse"
   | "bypasses"
   | "payloads"
@@ -28,6 +29,7 @@ const NAV: [NavSection, string, string][] = [
   ["analyst", "/analyst", "Analyst"],
   ["triage", "/triage", "Triage"],
   ["enrich", "/enrich", "Enrich"],
+  ["workspace", "/workspace", "Workspace"],
   ["browse", "/browse", "Browse"],
   ["bypasses", "/bypasses", "Bypasses"],
   ["payloads", "/payloads", "Payloads"],
@@ -43,8 +45,6 @@ const TICKS = Array.from({ length: 120 }, (_, i) => {
   return `M${(400 + x * r0).toFixed(1)} ${(400 + y * r0).toFixed(1)}L${(400 + x * 380).toFixed(1)} ${(400 + y * 380).toFixed(1)}`;
 }).join("");
 
-let cachedSheetGraph: Graph | null = null;
-
 export default function Sheet({
   here = "",
   className = "",
@@ -57,28 +57,23 @@ export default function Sheet({
   children: ReactNode;
 }) {
   const navigate = useNavigate();
-  const { health } = useSystemHealth();
+  const { health, readonly } = useSystemHealth();
   const { theme, toggleTheme } = useTheme();
   const [findOpen, setFindOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
-  const [graph, setGraph] = useState<Graph>(() => cachedSheetGraph ?? EMPTY_GRAPH);
+  const [graph, setGraph] = useState<Graph>(EMPTY_GRAPH);
 
   const isa = health?.asmie?.isa?.replace(/^x86_64-/, "").toUpperCase() || "AVX2-FMA";
   const asmieVer = health?.asmie?.version || "v0.4.0";
-  const version = health?.version || "0.3.0";
+  const version = health?.version || "0.4.0";
   const embedderOnly = Boolean(health && health.asmie && !health.asmie.available);
 
   const openFind = useCallback(() => {
     setShortcutsOpen(false);
     setFindOpen(true);
-    if (!cachedSheetGraph) {
-      getGraph()
-        .then((g) => {
-          cachedSheetGraph = g;
-          setGraph(g);
-        })
-        .catch(() => {});
-    }
+    getGraph()
+      .then((g) => setGraph(g))
+      .catch(() => {});
   }, []);
 
   const handleFindPick = useCallback(
@@ -98,6 +93,13 @@ export default function Sheet({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // Global Cmd+K / Ctrl+K opens FindModal even when focused inside inputs
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        openFind();
+        return;
+      }
+
       const target = e.target as HTMLElement | null;
       const inInput =
         target &&
@@ -140,6 +142,10 @@ export default function Sheet({
 
   return (
     <div className={s.sheet}>
+      <a href="#main-content" className="skipLink">
+        Skip to main content
+      </a>
+
       <svg className={s.dial} viewBox="0 0 800 800" aria-hidden="true" focusable="false">
         <g className={s.turn}>
           <path d={TICKS} />
@@ -170,11 +176,19 @@ export default function Sheet({
 
         <div className={s.right}>
           {actions && <span className={s.extra}>{actions}</span>}
+          {readonly && (
+            <span
+              className={s.readonlyPill}
+              title="Server started with --readonly: private note, session, and engagement writes are disabled."
+            >
+              READ-ONLY
+            </span>
+          )}
           <button
             type="button"
             className={s.iconBtn}
             onClick={openFind}
-            title="Global Hybrid Search (F or /)"
+            title="Global Hybrid Search (Cmd+K, Ctrl+K, F, or /)"
             aria-label="Open Search"
           >
             Find <kbd>/</kbd>
@@ -213,7 +227,9 @@ export default function Sheet({
         </div>
       </header>
 
-      <main className={className}>{children}</main>
+      <main id="main-content" tabIndex={-1} className={className}>
+        {children}
+      </main>
 
       <footer className={s.foot}>
         <span>Boresight v{version} · Every disclosed bug, zeroed to bare metal.</span>
@@ -222,12 +238,14 @@ export default function Sheet({
           {embedderOnly
             ? "Embedder-Only Mode (LLM GGUF optional) · 0 CLOUD"
             : `LOCAL · ASMIE ${asmieVer} · ${isa} · 0 CLOUD`}
+          {readonly ? " · READ-ONLY" : ""}
         </span>
         <nav aria-label="Secondary links">
           <Link to="/">Atlas</Link>
           <Link to="/analyst">Workbench</Link>
           <Link to="/triage">Triage</Link>
           <Link to="/enrich">Enrich</Link>
+          <Link to="/workspace">Workspace</Link>
           <Link to="/browse">Corpus</Link>
           <Link to="/system">System</Link>
         </nav>

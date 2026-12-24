@@ -1,4 +1,4 @@
-# Boresight: System Architecture Blueprint (`v0.3.0`)
+# Boresight: System Architecture Blueprint (`v0.4.0`)
 
 > **Product**: **Boresight** (formerly `cyber-asmie`): *"Every disclosed bug, zeroed to bare metal."*
 > **North Star**: A strictly stronger, faster, 100% local, 360° portable & embeddable offensive-security intelligence engine and 5-lens optical command deck, powered natively by **ASMIE v0.4.0** (ISO C99 + `x86_64-avx2-fma` / `aarch64-neon` / `rvv` assembly). Zero cloud LLMs, zero OAuth, zero runtime external network calls once corpora and models are synced.
@@ -7,14 +7,14 @@
 
 ## 1. How Boresight Elevates Beyond Static Lookup Copilots
 
-| Dimension | Static Lookup / Cloud Copilots | **Boresight (`v0.3.0`, 100% Local Engine)** |
+| Dimension | Static Lookup / Cloud Copilots | **Boresight (`v0.4.0`, 100% Local Engine)** |
 |---|---|---|
-| **Onboarding & Provisioning** | Complex manual weight downloads or cloud SaaS lock-in | **1-command `boresight init --embedder-only`** (~22 MiB MiniLM INT8 instant start) or `boresight init` (full verified SHA-256 ASMIE Q4_0 stack), resumable `boresight models pull`, safe `.tar.gz`/`.zip` pack import (zip-slip/tar-slip/symlink guarded), and `boresight serve --readonly` |
-| **Reasoning & Agency** | None: static SQL/FTS5 lookup only; relies on cloud Claude/ChatGPT via MCP | Native 100% local **ASMIE v0.4.0** ReAct analyst (`Qwen2.5-Coder-3B-Instruct Q4_0`, `33.44 tok/s` prefill / `11.61 tok/s` decode, RFC 8259 JSON & 18-class ENUM constrained decoding, `89.8x` `ASPX` prefix cache, `1.32 us` hot-swap `.asml` LoRA slot, SSE disconnect cancellation, tamper-evident `HMAC-SHA256` tool receipts) |
-| **Retrieval v2 & SQL Speed** | Keyword-only SQLite FTS5 or noisy semantic-only SaaS | **Retrieval v2 (Exact-ID Fast-Path + 20 Security Acronyms + BLAS SGEMV + Calibrated Cross-Scope RRF)** achieving **`100%` Exact-ID Hit@1 (`9/9`)** and **`0.8900` `scope='all'` MRR@10** (beating both lexical `0.8850` & semantic `0.7237`), plus **`13.5x-1,318x` SQL/cache speedups** (`data_version()` `0.016 ms`, `get_graph()` `1.52 s` cold / `0.020 ms` warm, `semantic_map()` `0.053 ms` warm) |
-| **First-Class Workflows** | Fragmented scripts & manual triage | **`boresight hunt`** (1-command Target Attack Dossier), **`boresight enrich`** (Nuclei JSONL, Burp XML, SARIF 2.1.0, Nmap XML, CycloneDX/SPDX SBOM -> P0-KEV..P3-INFO + H1 precedents + OWASP/ATT&CK/SigmaHQ + exit `2` CI gate), and **`boresight triage --draft`** (submission-ready disclosure Markdown) |
-| **360° Portability & Protocols** | Tied to cloud web stacks, Google OAuth, Google Fonts, and remote fetches | **Single self-contained portable `.db` file** usable via **5 surfaces**: in-process Python SDK (`BoresightKB`), **16-Tool Dual MCP + 5 `boresight://*` Resources**, **OpenAI `/v1/*` + Ollama `/api/*` + Anthropic `/v1/messages` + `/count_tokens` with native tool calling**, **JSON/JSONL/MD/SARIF CLI**, and **Portable Knowledge Pack** (`ARAG v1` readable from Rust `2.04 ms`, C99 `3.43 ms`, Go `7.98 ms`, Node `14.47 ms`) |
-| **Interactive Command Deck & UX** | Static single-view lookup dial | Original **5-Lens Precision Optical Command Deck** + bidirectional URL deep-linking (`/?lens=semantic&report=341876`) + **Interactive `/enrich` Multi-Scanner UI** + **Dark Obsidian (`#11110E`) & Light Archival Vellum (`#F6F4ED`) optical themes** + global shortcuts (`F`/`/`/`?`/`T`/`Esc`) + 1-click Copy/Export everywhere |
+| **Onboarding & Provisioning** | Complex manual weight downloads or cloud SaaS lock-in | **1-command `boresight init --embedder-only`** (~22 MiB MiniLM INT8 instant start) or `boresight init` (full verified SHA-256 ASMIE Q4_0 stack), Homebrew/Nix/POSIX/PowerShell installers, reusable GitHub Action (`action.yml`), hardened `pack import` (`PRAGMA trusted_schema = OFF`, zip-bomb/trigger/symlink rejection), and split `:ro` corpus + `BORESIGHT_STATE_DB` |
+| **Reasoning & Agency** | None: static SQL/FTS5 lookup only; relies on cloud Claude/ChatGPT via MCP | Native 100% local **ASMIE v0.4.0** ReAct analyst (`Qwen2.5-Coder-3B-Instruct Q4_0`, `33.44 tok/s` prefill / `11.61 tok/s` decode, **`439.5x` faster precomputed-bitset JSON FSM `0.115 ms/tok`**, multi-turn **`_RadixPrefixCache`** + disk `.aspx`, FIFO `_ContextPool` with `50.1 ms` cancel, `1.32 us` hot-swap `.asml` LoRA slot, Linux `seccomp-bpf` + Landlock sandbox, nonce prompt-injection fencing (`30/30` red-team defended), and rotatable `HMAC-SHA256` receipt keyring) |
+| **Retrieval v3, C99 SIMD & Graph** | Keyword-only SQLite FTS5 or 144 MB FP32 caches | **Retrieval v3 + Native C99 AVX2/NEON Int8 SIMD Kernel (`29.04 MB` 4-scope RAM, `5.0x` cut, `3.81 ms` dense score) + `28,367` `entity_links` Graph**: **`100%` Exact-ID Hit@1 (`9/9`, `16.0 ms`)**, **`0.9675` `scope='all'` MRR@10** (`96.0%` Hit@1, `41.35 ms` p50, **`3.3x` faster** vs `v0.3.0`), **`100%` NL Hit@5 (`0.9833` MRR)**, **`1.00` Acronym P@10**, zero operational cache thrashing (`data_version()` `0.014 ms`) |
+| **First-Class Workflows** | Fragmented scripts & manual triage | **`boresight hunt`**, **`boresight enrich --baseline --fail-on-new`** (Nuclei, Burp, SARIF, Nmap, SBOM, `ebpf-sentinel`, `metamorph` -> exit `2` CI gate), **`boresight diff`**, **`boresight triage --template h1\|bugcrowd\|intigriti\|jira\|ghsa`** (deterministic without LLM), `engagement`, `doc`, `receipts`, `session`, and `backup`/`restore` |
+| **360° Portability & Protocols** | Tied to cloud web stacks, Google OAuth, Google Fonts, and remote fetches | **Single self-contained portable `.db` file** usable via **5 surfaces**: in-process Python SDK (`BoresightKB` + `AsyncBoresightKB`), **MCP `2025-06-18` (16 Tools + `outputSchema` + 5 Resources + SSE progress + sessions)**, **OpenAI `/v1/*` + Ollama `/api/*` + Anthropic `/v1/messages` with incremental streaming tool calling**, **CLI**, and **`392 MiB` (`532/532` SHA-256) Portable Pack** (`ARAG v1` readable from Rust `2.04 ms`, C99 `3.43 ms`, Go `7.98 ms`, Node `14.47 ms`) |
+| **Interactive Command Deck & UX** | Static single-view lookup dial | **WCAG 2.1 AA 5-Lens Precision Optical Command Deck** (O(1) `SpatialGrid`, `Shift+Drag` lasso, `-50.9%` main bundle split, accessible Table Views, zero mobile/tablet overflow) + bidirectional URL deep-linking + `/enrich` Policy Gate & Baseline Diff + `/workspace` Engagements + `/triage` FIRST CVSS 3.1 calculator + Dark Obsidian & Light Archival Vellum themes |
 
 ---
 
@@ -142,10 +142,10 @@ boresight/
 │   ├── BRANDING.md                     # Brand identity, collision audit, visual tokens
 │   ├── BRAND_AND_SEO.md                # Asset inventory, dark/light palettes, GitHub SEO kit
 │   └── VERIFICATION.md                 # Independent end-to-end & deep QA verification report
-├── pyproject.toml                      # Python 3.12 packaging & `boresight` CLI entry point (`v0.3.0`)
+├── pyproject.toml                      # Python 3.12 packaging & `boresight` CLI entry point (`v0.4.0`)
 ├── backend/
 │   └── boresight/
-│       ├── __init__.py                 # Package metadata & version (`0.3.0`)
+│       ├── __init__.py                 # Package metadata & version (`0.4.0`)
 │       ├── config.py                   # BORESIGHT_* env vars (incl. BORESIGHT_READONLY), cross-platform ASMIE lib resolution
 │       ├── models.py                   # Verified HF model registry (`full`, `embedder-only`, `bge`, `all`), resumable SHA-256 pull
 │       ├── main.py                     # FastAPI app factory, pure ASGI CSP + Bearer/x-api-key middleware, lifespan, SPA mount

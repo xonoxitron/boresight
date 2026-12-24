@@ -9,43 +9,70 @@ import { classPath, money, num } from "@/lib/format";
 import type { Graph, ReportListItem } from "@/lib/types";
 import p from "@/styles/plain.module.css";
 
+const PAGE_SIZE = 50;
+
 export default function ClassPage() {
   const { id } = useParams();
   const classId = (id || "").toUpperCase();
   const [graph, setGraph] = useState<Graph | null>(null);
   const [status, setStatus] = useState("");
   const [reports, setReports] = useState<ReportListItem[]>([]);
+  const [totalReports, setTotalReports] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
 
   useEffect(() => {
-    let live = true;
-    getGraph()
+    const ctrl = new AbortController();
+    getGraph(ctrl.signal)
       .then((g) => {
-        if (live) setGraph(g);
+        if (!ctrl.signal.aborted) setGraph(g);
       })
       .catch(() => {});
-    return () => {
-      live = false;
-    };
+    return () => ctrl.abort();
   }, []);
 
   useEffect(() => {
-    let live = true;
+    const ctrl = new AbortController();
     setLoading(true);
-    getReports({ cls: classId, status: status || undefined, limit: 100 })
+    getReports({ cls: classId, status: status || undefined, offset: 0, limit: PAGE_SIZE }, ctrl.signal)
       .then((r) => {
-        if (live) setReports(r.rows);
+        if (!ctrl.signal.aborted) {
+          setReports(r.rows);
+          setTotalReports(r.total);
+        }
       })
-      .catch(() => {
-        if (live) setReports([]);
+      .catch((err) => {
+        if ((err as Error)?.name === "AbortError") return;
+        if (!ctrl.signal.aborted) {
+          setReports([]);
+          setTotalReports(0);
+        }
       })
       .finally(() => {
-        if (live) setLoading(false);
+        if (!ctrl.signal.aborted) setLoading(false);
       });
-    return () => {
-      live = false;
-    };
+    return () => ctrl.abort();
   }, [classId, status]);
+
+  const handleLoadMore = async () => {
+    if (loadingMore || reports.length >= totalReports) return;
+    setLoadingMore(true);
+    try {
+      const r = await getReports({
+        cls: classId,
+        status: status || undefined,
+        offset: reports.length,
+        limit: PAGE_SIZE,
+      });
+      setReports((prev) => {
+        const seen = new Set(prev.map((x) => x.id));
+        return [...prev, ...r.rows.filter((x) => !seen.has(x.id))];
+      });
+      setTotalReports(r.total);
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
   const c = graph?.classes.find((x) => x.id === classId);
   const linked =
@@ -136,7 +163,18 @@ export default function ClassPage() {
       ) : reports.length === 0 ? (
         <div className={p.emptyState}>No reports match this status filter.</div>
       ) : (
-        <ReportList rows={reports} />
+        <>
+          <ReportList rows={reports} />
+          {reports.length < totalReports && (
+            <div className={p.acts} style={{ marginTop: 18 }}>
+              <button type="button" disabled={loadingMore} onClick={handleLoadMore}>
+                {loadingMore
+                  ? "Loading more..."
+                  : `Load more (${num(reports.length)} of ${num(totalReports)} shown)`}
+              </button>
+            </div>
+          )}
+        </>
       )}
     </Sheet>
   );

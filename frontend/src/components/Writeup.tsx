@@ -4,6 +4,7 @@ import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Link } from "react-router-dom";
 import { copyText } from "@/lib/export";
+import ErrorBoundary from "./ErrorBoundary";
 import s from "./Writeup.module.css";
 
 /**
@@ -12,8 +13,9 @@ import s from "./Writeup.module.css";
  * - Remote <img> tags are neutralized into safe outbound links so viewing a report NEVER leaks a request to an external server.
  * - Optional linkifyCitations turns `#123456` and `CVE-YYYY-NNNN` in local analyst prose into internal Boresight links.
  * - Every fenced <pre><code> block includes a 1-click Copy button.
+ * - Wrapped in a compact <ErrorBoundary> so malformed corpus text never white-screens the page.
  */
-function preprocess(text: string, linkifyCitations: boolean): string {
+export function preprocessWriteup(text: string, linkifyCitations: boolean): string {
   // Fix "##Heading" authored without a space after hashes
   let out = text.replace(/^(#{2,6})(?=[A-Za-z])/gm, "$1 ");
   if (linkifyCitations) {
@@ -76,35 +78,38 @@ export default function Writeup({
   children: string;
   linkifyCitations?: boolean;
 }) {
+  const raw = typeof children === "string" ? children : "";
   return (
-    <Markdown
-      remarkPlugins={[remarkGfm]}
-      components={{
-        pre: ({ children: kids }) => <CopyablePre>{kids}</CopyablePre>,
-        img: ({ src, alt }) =>
-          typeof src === "string" && /^https?:/i.test(src) ? (
-            <a href={src} target="_blank" rel="noopener noreferrer nofollow">
-              [external image{alt ? `: ${alt}` : ""}]
-            </a>
-          ) : (
-            <span>[image{alt ? `: ${alt}` : ""}]</span>
-          ),
-        a: ({ href, children: kids }) => {
-          if (typeof href === "string" && href.startsWith("/")) {
-            return <Link to={href}>{kids}</Link>;
-          }
-          if (typeof href === "string" && /^https?:/i.test(href)) {
-            return (
-              <a href={href} target="_blank" rel="noopener noreferrer nofollow">
-                {kids}
+    <ErrorBoundary name="Markdown Writeup" compact resetKeys={[raw]}>
+      <Markdown
+        remarkPlugins={[remarkGfm]}
+        components={{
+          pre: ({ children: kids }) => <CopyablePre>{kids}</CopyablePre>,
+          img: ({ src, alt }) =>
+            typeof src === "string" && /^https?:/i.test(src) ? (
+              <a href={src} target="_blank" rel="noopener noreferrer nofollow">
+                [external image{alt ? `: ${alt}` : ""}]
               </a>
-            );
-          }
-          return <span>{kids}</span>;
-        },
-      }}
-    >
-      {preprocess(children || "", linkifyCitations)}
-    </Markdown>
+            ) : (
+              <span>[image{alt ? `: ${alt}` : ""}]</span>
+            ),
+          a: ({ href, children: kids }) => {
+            if (typeof href === "string" && href.startsWith("/")) {
+              return <Link to={href}>{kids}</Link>;
+            }
+            if (typeof href === "string" && /^https?:/i.test(href)) {
+              return (
+                <a href={href} target="_blank" rel="noopener noreferrer nofollow">
+                  {kids}
+                </a>
+              );
+            }
+            return <span>{kids}</span>;
+          },
+        }}
+      >
+        {preprocessWriteup(raw, linkifyCitations)}
+      </Markdown>
+    </ErrorBoundary>
   );
 }

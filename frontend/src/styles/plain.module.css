@@ -202,7 +202,7 @@
 .page .acts button.primary:hover {
   background: var(--signal);
   border-color: var(--signal);
-  color: var(--bg);
+  color: var(--signal-ink);
 }
 
 .page .acts a.signal,
@@ -215,7 +215,7 @@
 .page .acts a.signal:hover,
 .page .acts button.signal:hover {
   background: var(--signal);
-  color: var(--bg);
+  color: var(--signal-ink);
 }
 
 /* Readouts strip */

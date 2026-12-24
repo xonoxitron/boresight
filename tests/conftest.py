@@ -11,16 +11,29 @@ from __future__ import annotations
 import os
 import shutil
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Iterator
 
 import pytest
 from fastapi.testclient import TestClient
 
-REPO_ROOT = Path("/home/matteo/Development/cyber-asmie")
+REPO_ROOT = Path(__file__).resolve().parent.parent
 LIVE_DB = REPO_ROOT / "data" / "boresight.db"
-VENV_PYTHON = REPO_ROOT / ".venv" / "bin" / "python"
-VENV_CLI = REPO_ROOT / ".venv" / "bin" / "boresight"
+_VENV_BIN = REPO_ROOT / ".venv" / ("Scripts" if os.name == "nt" else "bin")
+_CAND_PY = _VENV_BIN / ("python.exe" if os.name == "nt" else "python")
+_CAND_CLI = _VENV_BIN / ("boresight.exe" if os.name == "nt" else "boresight")
+VENV_PYTHON = _CAND_PY if _CAND_PY.exists() else Path(sys.executable)
+_WHICH_CLI = shutil.which("boresight")
+VENV_CLI = (
+    _CAND_CLI
+    if _CAND_CLI.exists()
+    else (
+        Path(_WHICH_CLI)
+        if _WHICH_CLI
+        else Path(sys.executable).parent / ("boresight.exe" if os.name == "nt" else "boresight")
+    )
+)
 FRONTEND_DIST = REPO_ROOT / "frontend" / "dist"
 TRAINSET_DIR = REPO_ROOT / "data" / "trainset"
 PORTABLE_LATEST = REPO_ROOT / "data" / "portable" / "latest"
@@ -29,7 +42,7 @@ PORTABLE_LATEST = REPO_ROOT / "data" / "portable" / "latest"
 def create_online_snapshot(src_db: Path, dst_db: Path) -> Path:
     """Create a consistent standalone copy of a live WAL SQLite DB via online backup."""
     dst_db.parent.mkdir(parents=True, exist_ok=True)
-    src = sqlite3.connect(f"file:{src_db}?mode=ro", uri=True, timeout=30.0)
+    src = sqlite3.connect(f"{src_db.resolve().as_uri()}?mode=ro", uri=True, timeout=30.0)
     dst = sqlite3.connect(str(dst_db), timeout=30.0)
     try:
         src.backup(dst, pages=250)

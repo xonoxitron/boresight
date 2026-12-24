@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report a bug in Boresight's offline engine, hybrid search, MCP/OpenAI API, Radial Atlas UI, or ingestion pipeline.
+description: Report a bug in Boresight's offline engine, hybrid retrieval, MCP/OpenAI/Ollama/Anthropic APIs, hunt/enrich workflows, 5-Lens Command Deck UI, or ingestion pipeline.
 title: "[bug]: "
 labels: ["bug", "triage"]
 body:
@@ -14,7 +14,7 @@ body:
     attributes:
       label: Summary
       description: Clear, concise description of the unexpected behavior.
-      placeholder: e.g. `boresight search --source MITRE-ATTACK` returns 0 hits when combined with `--mode semantic`.
+      placeholder: e.g. `boresight enrich scan.xml --format burp` returns unexpected priority score for KEV CVE.
     validations:
       required: true
 
@@ -23,14 +23,15 @@ body:
     attributes:
       label: Affected Component
       options:
-        - ASMIE v0.4.0 Runtime / LoRA / ASPX Cache
-        - Hybrid Search / ONNX Embeddings / ARAG v1 Pack
-        - MCP Server (Stdio / Streamable HTTP)
-        - OpenAI /v1 or REST v1 API
+        - ASMIE v0.4.0 Runtime / LoRA / ASPX Cache / Sandbox
+        - Hybrid Retrieval / C99 SIMD Kernel / ONNX Embeddings / ARAG v1 Pack
+        - MCP Server (Stdio / Streamable HTTP / Resources)
+        - OpenAI /v1, Ollama /api, Anthropic /v1/messages, or REST v1 API
+        - Operator Workflows (hunt / enrich / triage / engagements)
         - Python SDK / CLI
-        - Radial Atlas & Analyst Workbench UI
+        - 5-Lens Command Deck & Analyst Workbench UI
         - Corpus Ingest / Lateral Feeds / Trainset Pipeline
-        - Build / Docker / systemd / Packaging
+        - Build / Docker / Kubernetes / systemd / Packaging (Homebrew / Nix / Action)
     validations:
       required: true
 

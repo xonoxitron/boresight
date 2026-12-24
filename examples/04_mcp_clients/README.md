@@ -4,14 +4,15 @@ Boresight exposes **both** MCP transports from the exact same offline JSON-RPC 2
 
 | Transport | Entrypoint | Best For | TCP Port? |
 |---|---|---|---|
-| **Stdio MCP** | `.venv/bin/boresight mcp-stdio --readonly` | Claude Code, Claude Desktop, Cursor, Antigravity, Windsurf, Zed, local CLI agents | **None** (zero listening sockets) |
+| **Stdio MCP** | `.venv/bin/boresight mcp-stdio --readonly` (Windows: `.venv\Scripts\boresight.exe`) | Claude Code, Claude Desktop, Cursor, Antigravity, Windsurf, Zed, Codex CLI, VS Code, Hermes | **None** (zero listening sockets) |
 | **Streamable HTTP MCP** | `POST http://127.0.0.1:8787/api/mcp` (via `boresight serve`) | Shared multi-client workspaces, browser/IDE HTTP MCP clients, Docker/LAN tools | `127.0.0.1:8787` |
 
 Both transports share:
 - **Protocol versions**: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`
-- **All 14 read-only `boresight_*` tools** (`readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`) plus transparent **`hexbrain_*`** and unprefixed aliases
+- **All 16 read-only `boresight_*` tools** (`readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`, with `outputSchema` metadata) plus transparent **`hexbrain_*`** and unprefixed aliases
+- **All 5 MCP Resources (`boresight://*`)** via `resources/list`, `resources/templates/list`, and `resources/read`: `boresight://stats`, `boresight://classes`, `boresight://report/{id}`, `boresight://cve/{id}`, `boresight://program/{name}`
 - **11 lateral infosec source filters** (`Exploit-DB`, `HackTricks`, `PayloadsAllTheThings`, `OWASP-CheatSheets`, `MITRE-CWE`, `MITRE-ATTACK`, `OWASP-WSTG`, `MITRE-CAPEC`, `GTFOBins`, `SigmaHQ`, `LOLBAS`) on `boresight_semantic_search` and `boresight_find_payloads`
-- **2 built-in workflow prompts**: `hunt_program` and `check_finding`
+- **Built-in workflow prompts**: `hunt_program`, `check_finding`, `triage_scanner_output`, `analyze_cve`
 - **Tamper-evident `HMAC-SHA256` tool receipts** returned inside `structuredContent._receipt`
 - **Strict offline isolation** (`BORESIGHT_OFFLINE=1`)
 
@@ -22,10 +23,13 @@ Both transports share:
 If you cloned Boresight into a different directory, regenerate validated configs for your actual path and run a live Stdio handshake in one command:
 
 ```bash
-# Print a ready-to-paste config for Claude Code (auto-detects your repo path)
+# Print a ready-to-paste config for Claude Code, Codex CLI (TOML), VS Code, or Hermes
 ./examples/04_mcp_clients/bootstrap_mcp.sh --client claude-code
+./examples/04_mcp_clients/bootstrap_mcp.sh --client codex
+./examples/04_mcp_clients/bootstrap_mcp.sh --client vscode
+./examples/04_mcp_clients/bootstrap_mcp.sh --client hermes
 
-# Emit validated JSON files for every supported client into a folder + run live handshake test
+# Emit validated configs for every supported client (all 9 IDEs/agents + HTTP) + verify all 16 tools & 5 resources
 ./examples/04_mcp_clients/bootstrap_mcp.sh \
   --client all \
   --out-dir /tmp/boresight-mcp-configs \
@@ -43,9 +47,9 @@ Copy [`claude_code_mcp.json`](./claude_code_mcp.json) to `.mcp.json` in your pro
 
 ```bash
 claude mcp add --transport stdio boresight \
-  --env BORESIGHT_DB=/home/matteo/Development/cyber-asmie/data/boresight.db \
+  --env BORESIGHT_DB=/path/to/boresight/data/boresight.db \
   --env BORESIGHT_OFFLINE=1 \
-  -- /home/matteo/Development/cyber-asmie/.venv/bin/boresight mcp-stdio --readonly
+  -- /path/to/boresight/.venv/bin/boresight mcp-stdio --readonly
 ```
 
 ### 2. Claude Desktop
@@ -68,7 +72,13 @@ Merge [`zed_mcp.json`](./zed_mcp.json) into `~/.config/zed/settings.json` under 
 
 > **Note for older Zed builds**: if your Zed version expects a nested command object, replace `"command": "/path", "args": [...]` with `"command": {"path": "/path", "args": [...], "env": {...}}`.
 
-### 7. Streamable HTTP MCP (Custom Agents & Shared Server)
+### 7. Codex CLI, VS Code & Hermes
+Generate ready-to-paste configs with your exact checkout path (auto-detecting `.venv/Scripts/boresight.exe` on Windows):
+- **Codex CLI (`~/.codex/config.toml`)**: `./examples/04_mcp_clients/bootstrap_mcp.sh --client codex`
+- **VS Code (`.vscode/mcp.json`)**: `./examples/04_mcp_clients/bootstrap_mcp.sh --client vscode`
+- **Hermes**: `./examples/04_mcp_clients/bootstrap_mcp.sh --client hermes`
+
+### 8. Streamable HTTP MCP (Custom Agents & Shared Server)
 Start Boresight locally:
 
 ```bash
@@ -87,7 +97,7 @@ Built-in HTTP MCP hardening:
 ## Runnable Reference Clients
 
 ### Stdio MCP Client (Zero External Dependencies)
-Spawns `.venv/bin/boresight mcp-stdio --readonly` using only Python stdlib (`subprocess` + `json`), enumerates all 14 tools, calls canonical `boresight_*`, legacy `hexbrain_*`, lateral source-filtered queries (`MITRE-ATTACK`, `OWASP-CheatSheets`, `GTFOBins`), and renders `prompts/get` (`hunt_program`):
+Spawns `.venv/bin/boresight mcp-stdio --readonly` (or `.venv\Scripts\boresight.exe` on Windows) using only Python stdlib (`subprocess` + `json`), enumerates all **16 tools** (`outputSchema` metadata), reads **`boresight://*` MCP Resources**, calls canonical `boresight_*`, legacy `hexbrain_*`, lateral source-filtered queries (`MITRE-ATTACK`, `OWASP-CheatSheets`, `GTFOBins`), and renders `prompts/get` (`hunt_program`):
 
 ```bash
 python3 examples/04_mcp_clients/stdio_mcp_client.py
@@ -95,7 +105,7 @@ python3 examples/04_mcp_clients/stdio_mcp_client.py --program GitLab --focus OAu
 ```
 
 ### Streamable HTTP MCP Client
-Talks to `POST /api/mcp` with valid `Origin`, JSON-RPC 2.0 batch calls, tool invocations (`boresight_plan_tests`, `SigmaHQ` semantic search, `hexbrain_find_cves`), `prompts/get` (`check_finding`), and verifies all 4 HTTP security guards:
+Talks to `POST /api/mcp` with valid `Origin`, JSON-RPC 2.0 batch calls (including `resources/list` and `resources/read`), tool invocations (`boresight_plan_tests`, `SigmaHQ` semantic search, `hexbrain_find_cves`), `prompts/get` (`check_finding`), and verifies all 4 HTTP security guards:
 
 ```bash
 .venv/bin/python examples/04_mcp_clients/http_mcp_client.py --base-url http://127.0.0.1:8787
@@ -103,7 +113,7 @@ Talks to `POST /api/mcp` with valid `Origin`, JSON-RPC 2.0 batch calls, tool inv
 
 ---
 
-## All 14 Advertised MCP Tools
+## All 16 Advertised MCP Tools & 5 MCP Resources
 
 | Canonical Tool | Legacy Alias | Purpose |
 |---|---|---|
@@ -118,6 +128,15 @@ Talks to `POST /api/mcp` with valid `Origin`, JSON-RPC 2.0 batch calls, tool inv
 | `boresight_find_cves` | `hexbrain_find_cves` | Version-aware CVE lookup with CISA KEV, FIRST EPSS & Nuclei checks |
 | `boresight_get_attack_surface` | `hexbrain_get_attack_surface` | Local Chaos subdomains by program/domain/substring (verify scope first) |
 | `boresight_get_cve` | `hexbrain_get_cve` | Full CVE record including embedded Nuclei YAML template |
-| `boresight_semantic_search` | `hexbrain_semantic_search` | Hybrid Int8 cosine + FTS5 BM25 RRF search across reports/passages/11 sources/CVEs/docs |
+| `boresight_semantic_search` | `hexbrain_semantic_search` | Hybrid Int8 cosine + FTS5 BM25 RRF + exact-ID search across reports/passages/11 sources/CVEs/docs |
 | `boresight_similar_reports` | `hexbrain_similar_reports` | Dense cosine nearest neighbors + duplicate cluster + fix-regression links |
 | `boresight_search_custom_docs` | `hexbrain_search_custom_docs` | Hybrid search over your private `custom_docs` pentest notes |
+| `boresight_hunt_target` | `hexbrain_hunt_target` | Synthesize a 1-command offline Target Attack Dossier (history, Chaos, CVEs/KEV, playbooks, bypasses, ATT&CK/OWASP/SigmaHQ) |
+| `boresight_enrich_findings` | `hexbrain_enrich_findings` | Parse & enrich Nuclei, Burp XML, SARIF, Nmap XML, or CycloneDX/SPDX SBOM offline with P0-KEV..P3-INFO prioritization |
+
+### MCP Resources (`resources/list`, `resources/templates/list`, `resources/read`)
+- `boresight://stats`: live corpus, vector, and engine statistics
+- `boresight://classes`: all 18 vulnerability classes with counts and payout totals
+- `boresight://report/{id}`: full local HackerOne disclosed report JSON
+- `boresight://cve/{id}`: full CVE record with KEV, EPSS, and embedded Nuclei YAML template
+- `boresight://program/{name}`: program history, top classes, rejection rates, and attack surface

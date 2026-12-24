@@ -1,5 +1,5 @@
 name: Feature Request
-description: Propose a new lateral infosec feed, retrieval capability, MCP tool, ASMIE integration, or Atlas lens enhancement.
+description: Propose a new lateral infosec feed, retrieval capability, scanner format, MCP tool/resource, ASMIE integration, or Command Deck lens enhancement.
 title: "[feat]: "
 labels: ["enhancement"]
 body:
@@ -16,13 +16,14 @@ body:
     attributes:
       label: Target Surface
       options:
-        - ASMIE v0.4.0 Bare-Metal Inference (TurboQuant / LoRA / Grammar / Prefix)
+        - ASMIE v0.4.0 Bare-Metal Inference (TurboQuant / LoRA / Grammar / Prefix / Sandbox)
         - Lateral Infosec Corpus & Ingestion Adapter
-        - Hybrid Retrieval / Embedder / ARAG v1 Portable Pack
-        - MCP Server / OpenAI API / Agent Frameworks
-        - Radial Atlas & Workbench UI
+        - Hybrid Retrieval / C99 SIMD Kernel / Embedder / ARAG v1 Portable Pack
+        - Operator Workflows (hunt / enrich / triage / engagements / SARIF)
+        - MCP Server / OpenAI / Ollama / Anthropic APIs & Agent Frameworks
+        - 5-Lens Command Deck & Analyst Workbench UI
         - 5-Track ML Trainsets & Evaluation
-        - CLI / SDK / Deployment
+        - CLI / SDK / Packaging / Deployment (Docker / K8s / Homebrew / Nix / Action)
     validations:
       required: true
 
@@ -39,6 +40,6 @@ body:
     attributes:
       label: Boresight Engineering Invariants
       options:
-        - label: Preserves strict `BORESIGHT_OFFLINE=1` zero-egress runtime (network calls only in explicit ingest commands).
+        - label: Preserves strict `BORESIGHT_OFFLINE=1` zero-egress runtime (network calls only in explicit ingest/model-pull commands).
         - label: Uses only publicly disclosed / permissively licensed sources and respects authorized-use boundaries (`DISCLAIMER.md`).
         - label: I am willing to submit a PR implementing this feature.

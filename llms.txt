@@ -1,18 +1,24 @@
 # Boresight
 
-> 100% local, zero-cloud offensive-security intelligence engine and 5-lens optical command deck (`v0.3.0`, MIT License), powered natively by ASMIE `v0.4.0` (ISO C99 + hand-tuned AVX2/NEON/RVV assembly). Unifies `15,316` disclosed HackerOne reports (`43,082` fence-aware passages, `2,676` recovered summary-only write-ups), `10,088` lateral infosec entries across `11` sources (`Exploit-DB`, `HackTricks`, `PayloadsAllTheThings`, `OWASP-CheatSheets`, `MITRE-CWE`, `MITRE-ATTACK`, `OWASP-WSTG`, `MITRE-CAPEC`, `GTFOBins`, `SigmaHQ`, `LOLBAS`), `6,354` CVEs (`5,111` Nuclei YAML, `1,863` CISA KEV, `6,351` FIRST EPSS), `2,006,593` Chaos subdomains, `74,840` 384d symmetric Int8 vectors (`ARAG v1`), and a `60,380`-record 5-track leakage-free ML trainset into one `295 MiB` SQLite database and `372 MiB` SHA-256-verified portable pack accessible via 5 offline surfaces including OpenAI/Ollama/Anthropic native tool calling, 16-tool Dual MCP + 5 `boresight://*` Resources, 1-command `hunt`/`enrich`/`init` workflows, and Rust/C99/Go/Node zero-copy consumers.
+> 100% local, zero-cloud offensive-security intelligence engine and WCAG 2.1 AA 5-lens optical command deck (`v0.4.0`, MIT License), powered natively by ASMIE `v0.4.0` (ISO C99 + hand-tuned AVX2/NEON/RVV assembly) and a native C99 AVX2/NEON Int8 SIMD kernel (`29.04 MB` RAM). Unifies `15,316` disclosed HackerOne reports (`43,082` fence-aware passages, `14,900` CWE IDs, `28,367` `entity_links` graph edges), `10,088` lateral infosec entries across `11` sources (`Exploit-DB`, `HackTricks`, `PayloadsAllTheThings`, `OWASP-CheatSheets`, `MITRE-CWE`, `MITRE-ATTACK`, `OWASP-WSTG`, `MITRE-CAPEC`, `GTFOBins`, `SigmaHQ`, `LOLBAS`), `6,354` CVEs (`5,111` Nuclei YAML, `1,863` CISA KEV, `6,351` FIRST EPSS, OSV SemVer), `2,006,593` Chaos subdomains, `74,840` 384d symmetric Int8 vectors (`ARAG v1`), and a `61,632`-record 5-track zero-drift/zero-leak ML trainset into one `295 MiB` SQLite database and `392 MiB` (`532/532` SHA-256) portable pack accessible via 5 offline surfaces including incremental streaming OpenAI/Ollama/Anthropic tool calling, MCP `2025-06-18` (16 tools + `outputSchema` + 5 `boresight://*` Resources), 1-command `hunt`/`enrich`/`diff`/`triage`/`engagement`/`init` workflows, `AsyncBoresightKB`, and Rust/C99/Go/Node zero-copy consumers.
 
 - Repository: https://github.com/xonoxitron/boresight
 - Core Engine Submodule: https://github.com/xonoxitron/asmie (`v0.4.0`, `8bf2c1b`)
-- Version: `0.3.0`
+- Version: `0.4.0`
 - License: MIT (authorized use only; see `DISCLAIMER.md`)
-- Core invariants: `BORESIGHT_OFFLINE=1` default (0 runtime outbound sockets, 0 remote fonts/CDNs, strict offline CSP + `X-Frame-Options: DENY` + `nosniff` + `no-referrer`), zero `U+2014` em-dashes & 10-point version parity enforced by CI, mandatory HF Rust `tokenizers` (`0.64 ms`) + `ctx.generate_tokens(stop_token_id=151645)` + `threads=6` + `kv_dtype="i8"`, `89.8x` `ASPX` prefix restore, `1.32 us/op` `.asml` LoRA hot-swap, RFC 8259 JSON & 18-class ENUM FSMs (`6/6` exact), Retrieval v2 (`100%` Exact-ID Hit@1 `9/9`, `0.8900` `scope='all'` MRR@10, `13.5x-1,318x` SQL speedups), `<untrusted_report_content>` prompt-injection fencing across all 7 LLM routes, SSE disconnect cancellation, hash-chained `HMAC-SHA256` receipts, `59/59` verification & deep QA tests PASS.
+- Core invariants: `BORESIGHT_OFFLINE=1` default (0 runtime outbound sockets, 0 remote fonts/CDNs incl. self-hosted `/api/docs`, strict offline CSP + `X-Frame-Options: DENY` + `nosniff` + `no-referrer`), zero `U+2014` em-dashes, zero personal paths & 17-manifest version parity enforced by CI, mandatory HF Rust `tokenizers` (`0.64 ms`) + `ctx.generate_tokens(stop_token_id=151645)` + dynamic physical-core threads + `kv_dtype="i8"`, `439.5x` faster precomputed-bitset JSON FSM (`0.115 ms/tok`), `_RadixPrefixCache` + `89.8x` `ASPX` restore, `1.32 us/op` `.asml` LoRA hot-swap, Linux `seccomp-bpf` + Landlock sandbox (`BORESIGHT_ASMIE_SANDBOX=1`), Retrieval v3 + C99 AVX2/NEON SIMD (`100%` Exact-ID Hit@1 `9/9`, `0.9675` `scope='all'` MRR@10, `29.04 MB` RAM, zero cache thrashing, split `BORESIGHT_STATE_DB`), nonce `<untrusted_data>` fencing (`30/30` red-team vectors defended), hash-chained `HMAC-SHA256` receipt keyring + rotation, `80/80` pytest + `27/27` Vitest + `5/5` eval suites PASS.
 
 ## Core Documentation & Specifications
 - [README.md](README.md): Overview, Visual Tour (incl. `/enrich` & Light Archival Vellum), 1-Command Quickstart, Operator Workflows (`hunt`/`enrich`/`triage`), ASMIE `v0.4.0` 5-pillar correlation, Retrieval v2, 11 lateral sources, 5-surface 360° embeddability, benchmarks, ecosystem
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): System blueprint, ASMIE calibration, Retrieval v2, SQLite/FTS5/vector contracts, API/MCP/SDK specs, ingestion rules
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): System blueprint, ASMIE calibration, Retrieval v2/v3, SQLite/FTS5/vector contracts, API/MCP/SDK specs, ingestion rules
+- [docs/API_REFERENCE.md](docs/API_REFERENCE.md): REST v1, Command Deck, 16-tool + 5-resource MCP, OpenAI/Ollama/Anthropic wire formats, `/healthz`/`/readyz`/`/metrics`, and Python SDK reference
+- [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md): Formal STRIDE threat model, trust boundaries, nonce prompt-injection fencing, `.receipt_key` rotation, scoped API tokens & TLS reverse-proxy guide
+- [docs/AIRGAPPED_OPERATIONS.md](docs/AIRGAPPED_OPERATIONS.md): Two-zone sneaker-net wheelhouse/models/pack transfer, UID 65532 `:ro` + `BORESIGHT_STATE_DB` overlay, systemd & Kubernetes zero-egress runbook
+- [docs/LORA_COOKBOOK.md](docs/LORA_COOKBOOK.md): End-to-end 60K trainset -> assistant-only SFT/QLoRA + DPO -> `.asml` export, held-out `test` eval & SHA-256 pinned hot-swap
+- [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): Cross-platform fixes (macOS Gatekeeper/NEON, Windows MinGW/MSVC, Docker WAL locks, Cloudflare pacing, HTTP `503`/`413`/`429`, Playwright UI)
+- [docs/schemas/metamorph.prior-art.v1.json](docs/schemas/metamorph.prior-art.v1.json): Versioned `v1` JSON Schemas for `metamorph`, `bounty-report-studio`, and `ebpf-sentinel` ecosystem bridges
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md): Verified hardware benchmarks (Retrieval v2 `100%` Exact-ID Hit@1 & `0.8900` MRR@10, `13.5x-1,318x` SQL speedups, ASMIE Q4_0 `33.44/11.61 tok/s`, `ASPX` `89.8x`, `.asml` `1.32 us/op`, ONNX INT8 `98.8%`, Rust `2.04 ms` (`7.51M vec/s`) / C99 `3.43 ms` / Go `7.98 ms` / Node `14.47 ms` `ARAG v1`, `/api/semantic-map` `0.053 ms` warm, disk/RAM footprint)
-- [docs/VERIFICATION.md](docs/VERIFICATION.md): Independent `v0.3.0` deep QA, Retrieval v2 `--strict` SLA proof, tool calling & MCP Resources verification, offline Playwright/CSP/XSS audit
+- [docs/VERIFICATION.md](docs/VERIFICATION.md): Independent `v0.4.0` enterprise QA (`80/80` pytest, `27/27` Vitest, `5/5` eval suites, `30/30` red-team, WCAG 2.1 AA Playwright, `46/46` smoke)
 - [docs/BRANDING.md](docs/BRANDING.md): Product identity, collision audit, Dark Obsidian & Light Archival Vellum color tokens, optical reticle mark
 - [docs/BRAND_AND_SEO.md](docs/BRAND_AND_SEO.md): Asset inventory, dark/light palettes, GitHub metadata (`gh repo edit`), SEO keywords & launch kit
 - [db/schema.sql](db/schema.sql): Canonical SQLite WAL schema, 5 performance indexes, 6× FTS5 triggers, Int8 vector tables, `custom_docs`, `tool_receipts`
@@ -20,7 +26,7 @@
 - [skills/boresight/SKILL.md](skills/boresight/SKILL.md): Installable Agent Skill (`npx skills add xonoxitron/boresight`)
 - [SECURITY.md](SECURITY.md): Threat model, strict CSP, XXE/zip-slip guards, prompt-injection fencing, HTTP MCP guards, HMAC key hygiene, private disclosure
 - [DISCLAIMER.md](DISCLAIMER.md): Authorized offensive/defensive research terms
-- [CHANGELOG.md](CHANGELOG.md): Version history (`v0.3.0`, `v0.2.0`, `v0.1.0`)
+- [CHANGELOG.md](CHANGELOG.md): Version history (`v0.4.0`, `v0.3.0`, `v0.2.0`, `v0.1.0`)
 - [CONTRIBUTING.md](CONTRIBUTING.md): Contributor guidelines and PR checks
 
 ## CLI Machine Contract (`boresight`)
@@ -68,8 +74,15 @@ Protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`; all 16
 - REST v1 ([backend/boresight/api/v1.py](backend/boresight/api/v1.py)): `POST /api/v1/hunt`, `POST /api/v1/enrich` (5 formats + XXE `400` + `10 MiB` `413`), `POST /api/v1/ask`, `POST /api/v1/agent/run` (ReAct SSE + HMAC chain), `GET /api/v1/agent/sessions/{id}`, `POST /api/v1/triage` (incl. `finding_draft_md`), `GET|POST /api/v1/semantic_search`, `GET /api/v1/similar/{id}`, `GET|POST /api/v1/{tool}`, `GET|POST /api/v1/docs` (incl. `?q=` FTS5), `GET /api/v1/system/health`, `GET /api/v1/ingest/status`, `GET /api/v1/openapi.json`.
 - Portable Pack (`data/portable/latest/`): `manifest.json` (`23/23` SHA-256), standalone `DELETE`-mode `boresight.db`, `jsonl/*.jsonl.gz`, raw Int8 arrays, and 64B-aligned `vectors/asmie_rag_v1.bin` (`ARAG v1`, `74,840` vectors, trailing SHA-256).
 
-## Examples Suite (`examples/`, 64 Files Across 10 Tracks)
-- [examples/README.md](examples/README.md): Master use-case decision matrix indexing all 64 files across 10 tracks
+## Packaging, Native Installers, Hardened Deploy & CI Action
+- [packaging/homebrew/boresight.rb](packaging/homebrew/boresight.rb): Homebrew tap formula (`xonoxitron/homebrew-tap`, macOS/Linux, builds `libasmie` + `libboresight_simd`)
+- [flake.nix](flake.nix): Multi-system Nix flake (`packages.default`, `devShells.default`, offline `checks.repo-audit`)
+- [scripts/install.sh](scripts/install.sh) & [scripts/install.ps1](scripts/install.ps1): Cross-platform POSIX & Windows PowerShell installers (`--embedder-only`, `--from-pack`, `--pull-pack`)
+- [action.yml](action.yml): Reusable composite GitHub Action running `BORESIGHT_OFFLINE=1 boresight enrich` + Job Summary + Code Scanning SARIF upload + exit-`2` policy gate
+- [deploy/Dockerfile](deploy/Dockerfile), [deploy/docker-compose.yml](deploy/docker-compose.yml), [deploy/k8s-deployment.yaml](deploy/k8s-deployment.yaml), [deploy/boresight.service](deploy/boresight.service): Hardened UID `65532` read-only rootfs, `internal: true` Compose network, zero-egress K8s `NetworkPolicy`, `IPAddressDeny=any` systemd unit, `/healthz` + `/readyz` probes
+
+## Examples Suite (`examples/`, 65 Files Across 10 Tracks)
+- [examples/README.md](examples/README.md): Master use-case decision matrix indexing all 65 files across 10 tracks
 - [examples/run_all_smoke.sh](examples/run_all_smoke.sh): 1-command offline smoke runner (`eval_retrieval --quick`, CLI `hunt`/`enrich`, `--with-server`, `--with-llm`, `--all`)
 - [examples/01_quickstart_bootstrap/README.md](examples/01_quickstart_bootstrap/README.md): Bootstrap, offline audit, 60s SDK showcase (4 files)
 - [examples/02_python_sdk/README.md](examples/02_python_sdk/README.md): 8 zero-server SDK scripts incl. recon, RRF, chains, bypasses, CVEs, purple team, private notes, CI SARIF gate (9 files)
@@ -80,4 +93,4 @@ Protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`; all 16
 - [examples/07_portable_360_embed/README.md](examples/07_portable_360_embed/README.md): Zero-dep C99, Go, and Node 25 `ARAG v1` / SQLite consumers + analytics + air-gap transfer (7 files)
 - [examples/08_trainset_and_lora/README.md](examples/08_trainset_and_lora/README.md): 60K trainset audit, Axolotl/Unsloth/TRL/HF config generator, embedder fine-tuning, live `.asml` LoRA hot-swap (5 files)
 - [examples/09_bare_metal_asmie/README.md](examples/09_bare_metal_asmie/README.md): Direct `libasmie.so` + `ASPX` cache, RFC 8259 JSON & 18-class ENUM FSMs, ONNX embedder comparison (4 files)
-- [examples/10_broad_compatibility/README.md](examples/10_broad_compatibility/README.md): Ollama `/api/*` & Anthropic `/v1/messages` + tool calling + MCP Resources + `/hunt` + `/enrich`, pure Rust `ARAG v1` (`2.04 ms`), Burp/Nuclei/SARIF bridge, `xonoxitron` ecosystem bridge, Docker/systemd audit (10 files)
+- [examples/10_broad_compatibility/README.md](examples/10_broad_compatibility/README.md): Ollama `/api/*` & Anthropic `/v1/messages` + tool calling + MCP Resources + `/hunt` + `/enrich`, pure Rust `ARAG v1` (`2.04 ms`), `defusedxml` Burp/Nuclei/SARIF bridge, schema-validated `xonoxitron` ecosystem bridge, Docker/K8s/systemd audit, reusable GitHub Action workflow (11 files)

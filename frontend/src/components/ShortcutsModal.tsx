@@ -1,4 +1,5 @@
-import { useEffect } from "react";
+import { useRef } from "react";
+import { useFocusTrap } from "@/lib/useFocusTrap";
 import s from "./ShortcutsModal.module.css";
 
 const GROUPS: { title: string; items: { keys: string[]; label: string }[] }[] = [
@@ -15,7 +16,7 @@ const GROUPS: { title: string; items: { keys: string[]; label: string }[] }[] = 
   {
     title: "Global Operator Controls",
     items: [
-      { keys: ["F", "/"], label: "Open Hybrid Int8 + FTS5 Search modal (every page)" },
+      { keys: ["Cmd+K", "F", "/"], label: "Open Hybrid Int8 + FTS5 Search modal (works everywhere)" },
       { keys: ["A"], label: "Toggle Local ASMIE Analyst Drawer (on Command Deck)" },
       { keys: ["T"], label: "Toggle Dark Obsidian / Light Archival Vellum optical theme" },
       { keys: ["?"], label: "Open or close this Keyboard Shortcuts cheat-sheet" },
@@ -23,26 +24,19 @@ const GROUPS: { title: string; items: { keys: string[]; label: string }[] }[] = 
     ],
   },
   {
-    title: "Optical Viewport Zoom",
+    title: "Optical Viewport Zoom & Selection",
     items: [
-      { keys: ["+"], label: "Zoom in on Semantic Atlas or Polar dial" },
-      { keys: ["-"], label: "Zoom out on Semantic Atlas or Polar dial" },
+      { keys: ["+"], label: "Zoom in on Semantic, Chains, or CVE Risk lens" },
+      { keys: ["-"], label: "Zoom out on Semantic, Chains, or CVE Risk lens" },
       { keys: ["0"], label: "Reset viewport zoom and pan to optical zero" },
+      { keys: ["Shift+Drag"], label: "Lasso multi-select semantic neighborhood on Semantic Atlas" },
     ],
   },
 ];
 
 export default function ShortcutsModal({ onClose }: { onClose: () => void }) {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  const boxRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(boxRef, true, onClose);
 
   return (
     <div
@@ -54,7 +48,7 @@ export default function ShortcutsModal({ onClose }: { onClose: () => void }) {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className={s.box}>
+      <div className={s.box} ref={boxRef} tabIndex={-1}>
         <header className={s.head}>
           <div>
             <p className={s.eyebrow}>OPTICAL INSTRUMENT CONTROLS</p>

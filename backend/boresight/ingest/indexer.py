@@ -1,231 +1,47 @@
-"""HexBrainAI-parity+ taxonomy classifier, fence-aware body+summary chunker,
-18 defense bypass tagger, cross-report ref extractor, and CVSS/CWE normalizers.
+"""Taxonomy classifier, fence-aware body+summary chunker with dedup/fragment merging,
+18 defense bypass tagger, cross-report ref extractor, CVSS/CWE normalizers, and
+incremental `sections` + `entity_links` indexer.
 
-Self-contained inside `boresight.ingest` (zero dependency on `boresight.core`).
+Imports canonical taxonomy & defence rules from `boresight.core.{taxonomy,defences}`
+so `core` and `ingest` stay in permanent 100% parity with zero drift.
 """
 
 from __future__ import annotations
 
+import inspect
+import json
 import re
 import sqlite3
 from pathlib import Path
 from typing import Any
 
+from ..core import defences as _core_defences
+from ..core import taxonomy as _core_taxonomy
 from ._db import (
     DEFAULT_DB_PATH,
     connect_db,
+    ensure_ingest_schema,
     set_meta,
+    sync_entity_links_for_source,
     touch_data_at,
     track_fetch_run,
     utc_now_iso,
 )
 
 # ---------------------------------------------------------------------------
-# 1. Vulnerability Taxonomy (EXACT load-bearing rule order from taxonomy.ts)
-#    SQLI & RCE MUST precede INJ (which matches generic `injection`).
+# 1. Vulnerability Taxonomy (canonical parity with boresight.core.taxonomy)
 # ---------------------------------------------------------------------------
 CLASSES: list[tuple[str, str, re.Pattern[str]]] = [
-    ("XSS", "Cross-site Scripting", re.compile(r"cross-site scripting|\bxss\b", re.I)),
-    ("CSRF", "Cross-Site Request Forgery", re.compile(r"cross-site request forgery|\bcsrf\b", re.I)),
-    ("SSRF", "Server-Side Request Forgery", re.compile(r"server-side request forgery|\bssrf\b", re.I)),
-    ("SQLI", "SQL Injection", re.compile(r"sql injection", re.I)),
-    ("IDOR", "Insecure Direct Object Reference", re.compile(r"insecure direct object|\bidor\b", re.I)),
-    (
-        "RCE",
-        "Code Execution",
-        re.compile(
-            r"code injection|command injection|os command|remote code|deserialization|template injection|"
-            r"remote file inclusion|unrestricted upload|without integrity check|untrusted control sphere|"
-            r"malware|dangerous (?:method|function)",
-            re.I,
-        ),
-    ),
-    (
-        "TRAV",
-        "Path Traversal",
-        re.compile(
-            r"path traversal|file inclusion|directory traversal|link following|file name or path|"
-            r"search path|resource in another sphere",
-            re.I,
-        ),
-    ),
-    (
-        "AUTH",
-        "Authentication",
-        re.compile(
-            r"authentication|brute force|session fixation|password|credential|session expiration|2fa|"
-            r"reliance on cookies",
-            re.I,
-        ),
-    ),
-    (
-        "ACL",
-        "Access Control",
-        re.compile(
-            r"access control|authorization|privilege|permission|forced browsing|client-side enforcement|"
-            r"untrusted inputs in a security decision|export of android",
-            re.I,
-        ),
-    ),
-    (
-        "INFO",
-        "Information Disclosure",
-        re.compile(
-            r"information disclosure|information exposure|cleartext|sensitive|exposure|privacy|plaintext|debug code",
-            re.I,
-        ),
-    ),
-    ("REDIR", "Open Redirect", re.compile(r"open redirect|url redirection", re.I)),
-    (
-        "LOGIC",
-        "Business Logic",
-        re.compile(
-            r"business logic|race condition|time-of-check|toctou|assumed-immutable|expected behavior|"
-            r"incorrect comparison|critical state data|partial string comparison",
-            re.I,
-        ),
-    ),
-    (
-        "MEM",
-        "Memory Corruption",
-        re.compile(
-            r"buffer|overflow|underflow|out-of-bounds|use after free|memory|double free|null pointer|"
-            r"null termination|integer|uninitialized|type confusion|off-by-one|format string|write-what-where",
-            re.I,
-        ),
-    ),
-    (
-        "DOS",
-        "Denial of Service",
-        re.compile(
-            r"denial of service|resource consumption|uncontrolled recursion|resource exhaustion|"
-            r"allocation of resources|throttling|entity expansion|unreachable exit",
-            re.I,
-        ),
-    ),
-    (
-        "INJ",
-        "Injection and Smuggling",
-        re.compile(
-            r"injection|crlf|smuggling|response splitting|xml external|\bxxe\b|input validation|"
-            r"neutralization|url encoding|csv file",
-            re.I,
-        ),
-    ),
-    (
-        "CRYPTO",
-        "Cryptography",
-        re.compile(
-            r"cryptograph|certificate|weak|random|\bssl\b|\btls\b|man-in-the-middle|hash|encryption|"
-            r"data authenticity|key past|reverse dns",
-            re.I,
-        ),
-    ),
-    (
-        "CONF",
-        "Misconfiguration",
-        re.compile(
-            r"misconfiguration|secure design|ui redress|clickjacking|phishing|spoofing|subdomain takeover|"
-            r"cors|origin|logging|obscurity|known vulnerabilities|temporary file|cache poisoning|"
-            r"misrepresentation|exceptional conditions|extraneous untrusted",
-            re.I,
-        ),
-    ),
+    (c.id, c.name, c.match) for c in _core_taxonomy.CLASSES
 ]
+TITLE_RULES: list[tuple[re.Pattern[str], str]] = _core_taxonomy.TITLE_RULES
 
-# EXACT load-bearing order from taxonomy.ts TITLE_RULES (27 rules).
-TITLE_RULES: list[tuple[re.Pattern[str], str]] = [
-    (
-        re.compile(
-            r"(?:stored|persistent).{0,20}(?:xss|cross.?site scripting)|"
-            r"(?:xss|cross.?site scripting).{0,20}(?:stored|persistent)",
-            re.I,
-        ),
-        "Cross-site Scripting (XSS) - Stored",
-    ),
-    (
-        re.compile(
-            r"reflected.{0,20}(?:xss|cross.?site scripting)|(?:xss|cross.?site scripting).{0,20}reflected",
-            re.I,
-        ),
-        "Cross-site Scripting (XSS) - Reflected",
-    ),
-    (re.compile(r"dom.{0,12}(?:xss|cross.?site scripting)", re.I), "Cross-site Scripting (XSS) - DOM"),
-    (
-        re.compile(r"\bxss\b|cross.?site scripting|html injection|script injection", re.I),
-        "Cross-site Scripting (XSS) - Generic",
-    ),
-    (re.compile(r"\bcsrf\b|\bxsrf\b|cross.?site request forgery", re.I), "Cross-Site Request Forgery (CSRF)"),
-    (re.compile(r"\bssrf\b|server.?side request forgery", re.I), "Server-Side Request Forgery (SSRF)"),
-    (re.compile(r"sql injection|\bsqli\b", re.I), "SQL Injection"),
-    (re.compile(r"\bidor\b|insecure direct object", re.I), "Insecure Direct Object Reference (IDOR)"),
-    (re.compile(r"open redirect|unvalidated redirect|url redirect|redirection", re.I), "Open Redirect"),
-    (re.compile(r"request smuggling", re.I), "HTTP Request Smuggling"),
-    (re.compile(r"\bcrlf\b|header injection|response splitting", re.I), "CRLF Injection"),
-    (re.compile(r"\bxxe\b|xml external", re.I), "XML External Entities (XXE)"),
-    (
-        re.compile(r"\brce\b|remote code execution|code execution|command injection|command execution|arbitrary code", re.I),
-        "Code Injection",
-    ),
-    (
-        re.compile(r"path traversal|directory traversal|\blfi\b|local file|arbitrary file (?:read|access)", re.I),
-        "Path Traversal",
-    ),
-    (re.compile(r"click.?jacking|x-frame-options|ui redress", re.I), "UI Redressing (Clickjacking)"),
-    (re.compile(r"brute.?force|rate.?limit|captcha|lockout", re.I), "Improper Restriction of Authentication Attempts"),
-    (re.compile(r"privilege escalation|escalat", re.I), "Privilege Escalation"),
-    (
-        re.compile(r"2fa|two.?factor|password|log.?in|sign.?in|authenticat|session|oauth|account takeover|token", re.I),
-        "Improper Authentication - Generic",
-    ),
-    (
-        re.compile(
-            r"access control|unauthori[sz]ed|permission|authorization|without (?:permission|being)|restricted|"
-            r"private|can (?:view|read|see|delete|edit|modify|access)|bypass",
-            re.I,
-        ),
-        "Improper Access Control - Generic",
-    ),
-    (
-        re.compile(
-            r"subdomain takeover|\bspf\b|dmarc|\bdns\b|misconfig|\bcors\b|missing .{0,30}(?:header|flag)|"
-            r"security headers?|hsts|cookie",
-            re.I,
-        ),
-        "Misconfiguration",
-    ),
-    (re.compile(r"ssl|tls|certificate|crypto|cipher|heartbleed|poodle|\bmitm\b", re.I), "Cryptographic Issues - Generic"),
-    (
-        re.compile(r"overflow|out.of.bounds|use.after.free|memory corruption|heap|segfault|double free|null pointer|oob", re.I),
-        "Memory Corruption - Generic",
-    ),
-    (
-        re.compile(r"denial of service|\bdos\b|\bddos\b|crash|resource exhaustion|infinite loop|hang", re.I),
-        "Uncontrolled Resource Consumption",
-    ),
-    (
-        re.compile(r"race condition|business logic|logic (?:flaw|error|bug)|payment|price|coupon|free |unlimited", re.I),
-        "Business Logic Errors",
-    ),
-    (re.compile(r"disclos|leak|expos|sensitive|information|enumerat|visible|reveal", re.I), "Information Disclosure"),
-    (
-        re.compile(r"spoof|phishing|homograph|tabnabbing|content injection|text injection", re.I),
-        "Violation of Secure Design Principles",
-    ),
-    (re.compile(r"injection", re.I), "Code Injection"),
-]
+_CORE_GUESS_ACCEPTS_BODY = (
+    len(inspect.signature(_core_taxonomy.guess_weakness).parameters) >= 2
+)
 
-
-def guess_weakness(title: str) -> str:
-    """Infer HackerOne weakness name from title; returns '' sentinel when unclassifiable."""
-    for pat, name in TITLE_RULES:
-        if pat.search(title):
-            return name
-    return ""
-
-
-# Authoritative MITRE CWE mapping for canonical HackerOne weakness names (NOT H1 weakness.id!).
-WEAKNESS_TO_CWE: dict[str, str] = {
+# Expanded MITRE CWE mapping for canonical HackerOne weakness names (NOT H1 weakness.id!).
+_EXPANDED_WEAKNESS_TO_CWE: dict[str, str] = {
     "Cross-site Scripting (XSS) - Generic": "CWE-79",
     "Cross-site Scripting (XSS) - Stored": "CWE-79",
     "Cross-site Scripting (XSS) - Reflected": "CWE-79",
@@ -235,61 +51,180 @@ WEAKNESS_TO_CWE: dict[str, str] = {
     "SQL Injection": "CWE-89",
     "Insecure Direct Object Reference (IDOR)": "CWE-639",
     "Path Traversal": "CWE-22",
+    "Relative Path Traversal": "CWE-23",
     "OS Command Injection": "CWE-78",
     "Command Injection - Generic": "CWE-77",
     "Code Injection": "CWE-94",
+    "Improper Control of Generation of Code ('Code Injection')": "CWE-94",
     "Open Redirect": "CWE-601",
     "Information Disclosure": "CWE-200",
     "Information Exposure Through an Error Message": "CWE-209",
+    "Information Exposure Through Debug Information": "CWE-215",
+    "Information Exposure Through Directory Listing": "CWE-548",
+    "Information Exposure Through Sent Data": "CWE-201",
+    "Information Exposure Through Query Strings in GET Request": "CWE-598",
+    "Information Exposure Through Browser Caching": "CWE-525",
+    "Information Exposure Through Timing Discrepancy": "CWE-208",
+    "Information Exposure Through Log Files": "CWE-532",
+    "Information Exposure Through Source Code": "CWE-540",
+    "Privacy Violation": "CWE-359",
+    "Exposure of Private Personal Information to an Unauthorized Actor": "CWE-359",
     "Improper Access Control - Generic": "CWE-284",
     "Improper Authentication - Generic": "CWE-287",
+    "Authentication Bypass Using an Alternate Path or Channel": "CWE-288",
+    "Authentication Bypass by Spoofing": "CWE-290",
+    "Authentication Bypass by Primary Weakness": "CWE-305",
     "Improper Authorization": "CWE-285",
+    "Missing Authorization": "CWE-862",
+    "Incorrect Authorization": "CWE-863",
     "Privilege Escalation": "CWE-269",
+    "Improper Privilege Management": "CWE-269",
+    "Execution with Unnecessary Privileges": "CWE-250",
+    "Incorrect Permission Assignment for Critical Resource": "CWE-732",
     "XML External Entities (XXE)": "CWE-611",
+    "XML Injection": "CWE-91",
+    "XML Entity Expansion": "CWE-776",
     "HTTP Request Smuggling": "CWE-444",
+    "HTTP Response Splitting": "CWE-113",
     "CRLF Injection": "CWE-93",
+    "LDAP Injection": "CWE-90",
+    "XPath Injection": "CWE-643",
+    "Resource Injection": "CWE-99",
     "Business Logic Errors": "CWE-840",
     "Race Condition": "CWE-362",
+    "Time-of-check Time-of-use (TOCTOU) Race Condition": "CWE-367",
     "UI Redressing (Clickjacking)": "CWE-1021",
     "Uncontrolled Resource Consumption": "CWE-400",
     "Denial of Service": "CWE-400",
+    "Allocation of Resources Without Limits or Throttling": "CWE-770",
+    "Uncontrolled Recursion": "CWE-674",
+    "Inefficient Regular Expression Complexity": "CWE-1333",
     "Improper Restriction of Authentication Attempts": "CWE-307",
+    "Weak Password Recovery Mechanism for Forgotten Password": "CWE-640",
+    "Password in Configuration File": "CWE-260",
     "Memory Corruption - Generic": "CWE-119",
     "Use After Free": "CWE-416",
     "Heap Overflow": "CWE-122",
     "Stack Overflow": "CWE-121",
     "Classic Buffer Overflow": "CWE-120",
+    "Buffer Over-read": "CWE-126",
+    "Buffer Under-read": "CWE-127",
+    "Buffer Underflow": "CWE-124",
     "Out-of-bounds Read": "CWE-125",
+    "Out-of-bounds Write": "CWE-787",
+    "Off-by-one Error": "CWE-193",
     "Write-what-where Condition": "CWE-123",
     "Double Free": "CWE-415",
     "NULL Pointer Dereference": "CWE-476",
     "Integer Overflow": "CWE-190",
     "Integer Underflow": "CWE-191",
+    "Use of Uninitialized Resource": "CWE-908",
+    "Type Confusion": "CWE-843",
+    "Use of Externally-Controlled Format String": "CWE-134",
+    "Improper Null Termination": "CWE-170",
     "Deserialization of Untrusted Data": "CWE-502",
     "Session Fixation": "CWE-384",
     "Insufficient Session Expiration": "CWE-613",
+    "Missing Encryption of Sensitive Data": "CWE-311",
     "Cleartext Storage of Sensitive Information": "CWE-312",
     "Cleartext Transmission of Sensitive Information": "CWE-319",
+    "Insecure Storage of Sensitive Information": "CWE-922",
     "Cryptographic Issues - Generic": "CWE-310",
+    "Use of a Broken or Risky Cryptographic Algorithm": "CWE-327",
+    "Use of Weak Hash": "CWE-328",
+    "Use of Insufficiently Random Values": "CWE-330",
+    "Inadequate Encryption Strength": "CWE-326",
+    "Key Exchange without Entity Authentication": "CWE-322",
+    "Improper Verification of Cryptographic Signature": "CWE-347",
     "Improper Certificate Validation": "CWE-295",
+    "Man-in-the-Middle": "CWE-300",
     "Insufficiently Protected Credentials": "CWE-522",
     "Improper Input Validation": "CWE-20",
     "Violation of Secure Design Principles": "CWE-657",
+    "Misconfiguration": "CWE-16",
+    "Security Misconfiguration": "CWE-16",
+    "Cross-Origin Resource Sharing (CORS)": "CWE-942",
+    "Permissive Cross-domain Policy with Untrusted Domains": "CWE-942",
     "Phishing": "CWE-451",
+    "User Interface (UI) Misrepresentation of Critical Information": "CWE-451",
     "Improper Neutralization of Input During Web Page Generation": "CWE-79",
     "Server-Side Template Injection": "CWE-1336",
     "Improper Handling of URL Encoding": "CWE-177",
     "Forced Browsing": "CWE-425",
     "Client-Side Enforcement of Server-Side Security": "CWE-602",
     "Use of Hard-coded Credentials": "CWE-798",
+    "Use of Hard-coded Password": "CWE-259",
+    "Use of Hard-coded Cryptographic Key": "CWE-321",
     "Unrestricted Upload of File with Dangerous Type": "CWE-434",
+    "Remote File Inclusion": "CWE-98",
+    "PHP Remote File Inclusion": "CWE-98",
+    "Improper Link Resolution Before File Access ('Link Following')": "CWE-59",
+    "Untrusted Search Path": "CWE-426",
+    "Uncontrolled Search Path Element": "CWE-427",
+    "Download of Code Without Integrity Check": "CWE-494",
+    "Inclusion of Functionality from Untrusted Control Sphere": "CWE-829",
+    "Use of Externally-Controlled Input to Select Classes or Code ('Unsafe Reflection')": "CWE-470",
+    "Reliance on Untrusted Inputs in a Security Decision": "CWE-807",
+    "Reliance on Cookies without Validation and Integrity Checking": "CWE-565",
+    "Sensitive Cookie in HTTPS Session Without 'Secure' Attribute": "CWE-614",
+    "Sensitive Cookie Without 'HttpOnly' Flag": "CWE-1004",
+    "Use of Components with Known Vulnerabilities": "CWE-1035",
+    "Using Components with Known Vulnerabilities": "CWE-1035",
+    "Improper Handling of Exceptional Conditions": "CWE-755",
+    "Improper Output Neutralization for Logs": "CWE-117",
+    "Insufficient Logging": "CWE-778",
+    "Insecure Temporary File": "CWE-377",
+    "External Control of File Name or Path": "CWE-73",
+    "Exposed Dangerous Method or Function": "CWE-749",
+    "Subdomain Takeover": "CWE-284",
+    "Cache Poisoning": "CWE-444",
+    "CSV Injection": "CWE-1236",
+    "Improper Neutralization of Formula Elements in a CSV File": "CWE-1236",
+    "Improper Restriction of Operations within the Bounds of a Memory Buffer": "CWE-119",
+    "Use of Inherently Dangerous Function": "CWE-242",
+    "Reliance on Reverse DNS Resolution for a Security-Critical Action": "CWE-350",
+    "Incorrect Comparison": "CWE-697",
+    "Improper Export of Android Application Components": "CWE-926",
+    "Leftover Debug Code": "CWE-489",
+    "Debug Info": "CWE-215",
+    "Plaintext Storage of a Password": "CWE-256",
+    "Unprotected Transport of Credentials": "CWE-523",
+    "Assumed-Immutable Data": "CWE-371",
 }
+
+WEAKNESS_TO_CWE: dict[str, str] = {
+    **_EXPANDED_WEAKNESS_TO_CWE,
+    **dict(getattr(_core_taxonomy, "WEAKNESS_TO_CWE", {})),
+}
+_WEAKNESS_TO_CWE_LOWER: dict[str, str] = {k.lower(): v for k, v in WEAKNESS_TO_CWE.items()}
+
+
+def guess_weakness(title: str, body: str | None = None) -> str:
+    """Infer HackerOne weakness name from title (and optional body first-500-char fallback).
+
+    Returns '' sentinel when unclassifiable.
+    """
+    if _CORE_GUESS_ACCEPTS_BODY:
+        return _core_taxonomy.guess_weakness(title, body)  # type: ignore[call-arg]
+    res = _core_taxonomy.guess_weakness(title)
+    if res or not body:
+        return res
+    snippet = body.strip()[:500]
+    if not snippet:
+        return ""
+    return _core_taxonomy.guess_weakness(snippet)
 
 
 def cwe_for_weakness(weakness: str | None) -> str | None:
     if not weakness:
         return None
-    return WEAKNESS_TO_CWE.get(weakness.strip())
+    core_fn = getattr(_core_taxonomy, "cwe_for_weakness", None)
+    if callable(core_fn):
+        c = core_fn(weakness)
+        if c:
+            return c
+    w = weakness.strip()
+    return WEAKNESS_TO_CWE.get(w) or _WEAKNESS_TO_CWE_LOWER.get(w.lower())
 
 
 # ---------------------------------------------------------------------------
@@ -326,198 +261,58 @@ def synthesize_cvss_vector(severity_obj: dict[str, Any] | None) -> str | None:
 
 # ---------------------------------------------------------------------------
 # 3. 18 Protection / Defense Bypass Tags & Cross-Report References
-#    (Exact parity with src/lib/defences.mjs)
+#    (Canonical parity with boresight.core.defences)
 # ---------------------------------------------------------------------------
-BYPASS_RE = re.compile(
-    r"bypass|circumvent|evad(?:e|es|ed|ing)|work(?:s|ed)? ?around|get(?:s|ting)? (?:around|past)|"
-    r"defeat(?:s|ed)?|still (?:vulnerable|possible|exploitable|works|able)|"
-    r"not (?:properly |fully )?(?:fixed|patched)|incomplete (?:fix|patch)|"
-    r"insufficient (?:fix|patch|validation)",
-    re.I,
-)
-REFIX_RE = re.compile(
-    r"(?:bypass|incomplete|insufficient|regression|still (?:vulnerable|exploitable|works)|"
-    r"not (?:properly |fully )?(?:fixed|patched)|again).{0,60}(?:fix|patch|mitigation|#\d{4,8}|reports/\d{4,8})|"
-    r"(?:fix|patch|mitigation).{0,40}(?:bypass|incomplete|insufficient)",
-    re.I,
-)
-
+BYPASS_RE = _core_defences.BYPASS
+REFIX_RE = _core_defences.REFIX
 DEFENCES: list[tuple[str, str, re.Pattern[str] | None]] = [
-    (
-        "waf",
-        "Web application firewalls",
-        re.compile(r"\bwaf\b|web application firewall|cloudflare|akamai|imperva|incapsula|mod_?security|firewall rule", re.I),
-    ),
-    ("csp", "Content Security Policy", re.compile(r"\bcsp\b|content[- ]security[- ]policy|script-src|\bnonce\b", re.I)),
-    (
-        "filter",
-        "Input filters and sanitisers",
-        re.compile(
-            r"\b(?:xss|html|input|tag|keyword|character) (?:filter|filtering|protection|auditor)|"
-            r"saniti[sz]|dompurify|purif(?:y|ier)|black ?list|block ?list|escap(?:e|ed|ing)|"
-            r"strip(?:s|ped|ping)? (?:tags|script|html)|\bfilter(?:s|ed|ing)?\b",
-            re.I,
-        ),
-    ),
-    (
-        "ssrf",
-        "SSRF protections",
-        re.compile(
-            r"ssrf (?:filter|protection|check|mitigation|fix)|allow ?list|white ?list|"
-            r"internal (?:ip|host|address|network)|private (?:ip|network|address)|"
-            r"127\.0\.0\.1|localhost|169\.254|metadata|dns rebind",
-            re.I,
-        ),
-    ),
-    (
-        "redirect",
-        "URL and redirect validation",
-        re.compile(
-            r"redirect[_ ]?(?:uri|url)?.{0,20}(?:validation|check|filter|restriction)|"
-            r"url (?:validation|parser|parsing|check)|host(?:name)? (?:validation|check)|"
-            r"domain (?:validation|check|restriction)|open redirect (?:protection|filter|fix)",
-            re.I,
-        ),
-    ),
-    (
-        "2fa",
-        "Two-factor and verification codes",
-        re.compile(
-            r"\b2fa\b|two[- ]factor|\bmfa\b|multi[- ]factor|\botp\b|one[- ]time (?:password|code|pin)|"
-            r"verification code|security code|\bpin\b",
-            re.I,
-        ),
-    ),
-    (
-        "rate",
-        "Rate limits and lockouts",
-        re.compile(r"rate[- ]?limit|brute[- ]?force (?:protection|prevention)|throttl|lock ?out|attempt limit|captcha", re.I),
-    ),
-    (
-        "csrf",
-        "CSRF protections",
-        re.compile(
-            r"csrf (?:token|protection|check|validation|mitigation)|anti[- ]?csrf|xsrf|samesite|same-site|"
-            r"(?:origin|referer|referrer) (?:check|validation|header)",
-            re.I,
-        ),
-    ),
-    (
-        "cors",
-        "Same-origin and CORS rules",
-        re.compile(r"\bcors\b|access-control-allow|same[- ]origin policy|\bsop\b|postmessage origin", re.I),
-    ),
-    (
-        "access",
-        "Authorisation and access checks",
-        re.compile(
-            r"authori[sz]ation|access control|permission(?:s)? (?:check|restriction|model)|"
-            r"privilege (?:check|restriction)|role (?:check|restriction)|restriction(?:s)?|paywall|ownership check|acl\b",
-            re.I,
-        ),
-    ),
-    (
-        "login",
-        "Login and identity checks",
-        re.compile(
-            r"authentication|\blogin\b|sign[- ]?in|\bsso\b|saml|oauth|"
-            r"password (?:reset|check|confirmation|prompt)|session (?:check|validation)",
-            re.I,
-        ),
-    ),
-    (
-        "verify",
-        "Email and phone verification",
-        re.compile(r"(?:e-?mail|phone|sms|account|domain|identity) (?:verification|confirmation|validation)", re.I),
-    ),
-    (
-        "upload",
-        "File upload checks",
-        re.compile(
-            r"(?:file|upload|extension|content[- ]type|mime|image) (?:validation|restriction|check|filter|type check)|"
-            r"file (?:upload|type|extension)|magic bytes",
-            re.I,
-        ),
-    ),
-    (
-        "path",
-        "Path and encoding checks",
-        re.compile(
-            r"path (?:normali[sz]ation|traversal|validation|check|filter)|\.\./|%2e%2e|"
-            r"double[- ]encod|url[- ]encod|unicode normali[sz]|null byte|%00",
-            re.I,
-        ),
-    ),
-    (
-        "token",
-        "Token and signature checks",
-        re.compile(
-            r"\bjwt\b|signature (?:validation|verification|check)|\bhmac\b|"
-            r"token (?:validation|verification|check)|api key (?:validation|check)",
-            re.I,
-        ),
-    ),
-    (
-        "sandbox",
-        "Sandboxes and execution limits",
-        re.compile(r"sandbox|\bjail\b|chroot|disable_functions|safe[- ]mode|restricted (?:shell|mode)|seccomp", re.I),
-    ),
-    ("fix", "Earlier fixes", REFIX_RE),
-    ("other", "Other protections", None),
+    (d.id, d.name, None if d.id == "other" else d.re) for d in _core_defences.DEFENCES
 ]
-
-_SENTENCE_SPLIT_RE = re.compile(r"\n|(?<=[.!?])\s+")
-_REF_ID_RE = re.compile(r"(?:#|reports/)(\d{4,8})\b")
 
 
 def tag_report(title: str, text: str) -> list[str]:
     """Identify which of the 18 protection categories a report bypassed."""
-    tags: set[str] = set()
-    lines = [ln for ln in _SENTENCE_SPLIT_RE.split(text or "") if len(ln) < 600 and BYPASS_RE.search(ln)]
-    titled = bool(BYPASS_RE.search(title or ""))
-    for did, _name, pat in DEFENCES:
-        if did == "other" or pat is None:
-            continue
-        if (titled or did == "fix") and pat.search(title or ""):
-            tags.add(did)
-        elif any(pat.search(ln) for ln in lines):
-            tags.add(did)
-    if titled and not tags:
-        tags.add("other")
-    return sorted(tags)
+    return sorted(_core_defences.tag_report(title, text))
 
 
 def referenced_reports(title: str, text: str) -> list[int]:
     """Extract earlier report IDs referenced in bypass context (`#id` or `reports/<id>`)."""
-    ids: set[int] = set()
-    for ln in [title or "", *(text or "").split("\n")]:
-        if not REFIX_RE.search(ln) and not BYPASS_RE.search(ln):
-            continue
-        for m in _REF_ID_RE.finditer(ln):
-            ids.add(int(m.group(1)))
-    return sorted(ids)
+    return sorted(_core_defences.referenced_reports(title, text))
 
 
 # ---------------------------------------------------------------------------
 # 4. Markdown Code-Fence-Aware Passage Chunker (BOTH body AND summary!)
+#    Deduplicates identical boilerplate sections & merges <100-char fragments.
 # ---------------------------------------------------------------------------
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _HEADING_MD_RE = re.compile(r"^\s{0,3}(#{1,4})\s+([^\n#]{2,90}?)\s*#*\s*$")
 _HEADING_BOLD_RE = re.compile(r"^\s{0,3}\*\*([^\n*]{2,90}?)\*\*:?\s*$")
+_BOILERPLATE_NORM_RE = re.compile(r"\s+")
+_BOILERPLATE_ONLY_RE = re.compile(
+    r"^(?:hi(?:\s+team|\s+there|\s+security\s+team)?|hello(?:\s+team)?|thanks(?:!|\.)?|thank\s+you(?:!|\.)?|"
+    r"best\s+regards|regards|cheers|steps\s+to\s+reproduce|proof\s+of\s+concept|poc|impact|summary|"
+    r"description|remediation|references|supporting\s+material/references)[:.,!\-\s]*$",
+    re.I,
+)
+
+
+def _norm_passage_key(text: str) -> str:
+    return _BOILERPLATE_NORM_RE.sub(" ", text.strip().lower())
 
 
 def split_passages(
     text: str,
     *,
     max_chars: int = 1400,
-    min_chars: int = 60,
+    min_chars: int = 100,
+    min_heading_chars: int = 60,
     max_passages: int = 40,
     default_heading: str = "",
 ) -> list[tuple[str | None, str]]:
     """Split Markdown write-up or summary into passages without splitting inside code fences.
 
-    Fixes HexBrainAI's fence-unaware heading regex bug and preserves long blocks via clean chunking
-    rather than silent truncation.
+    Merges short (<100-char) fragments into adjacent passages under the same heading,
+    skips pure boilerplate stubs, and deduplicates identical passages within the document.
     """
     if not text or not text.strip():
         return []
@@ -556,7 +351,6 @@ def split_passages(
             cur_lines.append(raw_line)
             continue
 
-        # Outside code fence
         if not raw_line.strip():
             flush_para()
             continue
@@ -573,15 +367,43 @@ def split_passages(
 
     flush_para()
 
-    # Step 2: Pack blocks into <= max_chars passages under their active heading.
+    # Step 2: Pack blocks into <= max_chars passages under their active heading,
+    # deduplicating identical boilerplate paragraphs/chunks and merging short fragments.
     out: list[tuple[str | None, str]] = []
+    seen_keys: set[str] = set()
+    seen_para_keys: set[str] = set()
     heading = default_heading
     buf = ""
 
     def emit(h: str, content: str) -> None:
         cleaned = content.strip()
-        if len(cleaned) >= min_chars and len(out) < max_passages:
-            out.append((h or None, cleaned))
+        if not cleaned or _BOILERPLATE_ONLY_RE.match(cleaned):
+            return
+        eff_heading = h or None
+        norm_k = _norm_passage_key(cleaned)
+        if norm_k in seen_keys:
+            return
+
+        # Merge short (<min_chars) fragments into the previous passage under the same heading
+        # (or into a previous passage if headingless) when combined size stays reasonable.
+        if len(cleaned) < min_chars:
+            if out and out[-1][0] == eff_heading and len(out[-1][1]) + 2 + len(cleaned) <= max_chars + 250:
+                merged = f"{out[-1][1]}\n\n{cleaned}"
+                out[-1] = (out[-1][0], merged)
+                seen_keys.add(norm_k)
+                seen_keys.add(_norm_passage_key(merged))
+                return
+            # Allow a standalone heading-bound section (e.g., `## Impact` or `Summary`) if >= min_heading_chars
+            if eff_heading is not None and len(cleaned) >= min_heading_chars:
+                if len(out) < max_passages:
+                    out.append((eff_heading, cleaned))
+                    seen_keys.add(norm_k)
+                return
+            return
+
+        if len(out) < max_passages:
+            out.append((eff_heading, cleaned))
+            seen_keys.add(norm_k)
 
     def flush_buf() -> None:
         nonlocal buf
@@ -597,15 +419,21 @@ def split_passages(
             heading = content
             continue
 
+        # Deduplicate repeated boilerplate paragraphs (>= 80 chars) across the document
+        if len(content) >= 80:
+            pk = _norm_passage_key(content)
+            if pk in seen_para_keys:
+                continue
+            seen_para_keys.add(pk)
+
         if len(content) > max_chars:
             flush_buf()
-            # Cleanly slice oversized block along line boundaries where possible
             pos = 0
             n = len(content)
             while pos < n and len(out) < max_passages:
                 end = min(n, pos + max_chars)
                 if end < n:
-                    nl = content.rfind("\n", pos + min_chars, end)
+                    nl = content.rfind("\n", pos + min_heading_chars, end)
                     if nl > pos:
                         end = nl
                 emit(heading, content[pos:end])
@@ -617,6 +445,13 @@ def split_passages(
         buf = f"{buf}\n\n{content}" if buf else content
 
     flush_buf()
+
+    # Fallback: if the entire document was a single meaningful 60-99 char headingless block, keep it.
+    if not out:
+        whole = text.strip()
+        if len(whole) >= min_heading_chars and not _BOILERPLATE_ONLY_RE.match(whole):
+            out.append((default_heading or None, whole[:max_chars]))
+
     return out[:max_passages]
 
 
@@ -626,8 +461,9 @@ def build_report_sections(
     *,
     max_total: int = 40,
 ) -> list[tuple[str, str | None, str]]:
-    """Return list of (origin, heading, text) chunking BOTH body and summary."""
+    """Return list of (origin, heading, text) chunking BOTH body and summary with cross-origin dedup."""
     results: list[tuple[str, str | None, str]] = []
+    seen_keys: set[str] = set()
     has_body = bool(body and body.strip())
     has_summary = bool(summary and summary.strip())
 
@@ -635,19 +471,193 @@ def build_report_sections(
     if has_body:
         body_cap = max_total - (min(10, max_total // 4) if has_summary else 0)
         for h, t in split_passages(body or "", max_passages=body_cap):
-            results.append(("body", h, t))
+            nk = _norm_passage_key(t)
+            if nk not in seen_keys:
+                seen_keys.add(nk)
+                results.append(("body", h, t))
 
     if has_summary and len(results) < max_total:
         rem = max_total - len(results)
         for h, t in split_passages(summary or "", max_passages=rem, default_heading="Summary"):
-            results.append(("summary", h, t))
+            nk = _norm_passage_key(t)
+            if nk not in seen_keys and not (len(nk) >= 80 and any(nk in prev for prev in seen_keys)):
+                seen_keys.add(nk)
+                results.append(("summary", h, t))
 
     return results[:max_total]
 
 
 # ---------------------------------------------------------------------------
-# 5. DB Indexing Functions (Incremental Batch + Full Rebuild)
+# 5. Entity Graph Materialization (`entity_links`)
 # ---------------------------------------------------------------------------
+_CWE_TOKEN_RE = re.compile(r"\bCWE-(\d+)\b", re.I)
+_CAPEC_TOKEN_RE = re.compile(r"\bCAPEC-(\d+)\b", re.I)
+_ATTACK_TOKEN_RE = re.compile(r"\b(T\d{4}(?:\.\d{3})?)\b")
+_SIGMA_ATTACK_RE = re.compile(r"\battack\.(t\d{4}(?:\.\d{3})?)\b", re.I)
+_CVE_TOKEN_RE = re.compile(r"\b(CVE-\d{4}-\d{4,})\b", re.I)
+_EDB_TOKEN_RE = re.compile(r"\bEDB-(\d+)\b", re.I)
+
+
+def materialize_entity_links(conn: sqlite3.Connection) -> dict[str, int]:
+    """Materialize normalized security graph edges into `entity_links`.
+
+    Covers:
+      - `report -> cwe` (`has_cwe`) and `report -> cve` (`mentions_cve`)
+      - `cve -> cwe` (`has_cwe`)
+      - `cwe <-> capec` (`related_capec` / `related_cwe`)
+      - `capec -> attack` (`maps_to_attack`)
+      - `sigma -> attack` (`detects_attack`)
+      - `exploitdb -> cve` (`exploits_cve`)
+    """
+    ensure_ingest_schema(conn)
+    counts: dict[str, int] = {}
+
+    # 1. Reports -> CWE & Reports -> CVE
+    rep_links: list[tuple[str, str, str, str, str, float]] = []
+    for r in conn.execute(
+        "SELECT id, cwe_id, cve_ids FROM reports WHERE cwe_id IS NOT NULL OR (cve_ids IS NOT NULL AND cve_ids != '[]')"
+    ).fetchall():
+        rid = str(r["id"])
+        if r["cwe_id"]:
+            for m in _CWE_TOKEN_RE.findall(str(r["cwe_id"])):
+                rep_links.append(("report", rid, "has_cwe", "cwe", f"CWE-{m}", 1.0))
+        raw_cves = r["cve_ids"]
+        if raw_cves:
+            try:
+                parsed = json.loads(raw_cves) if isinstance(raw_cves, str) else []
+            except Exception:
+                parsed = _CVE_TOKEN_RE.findall(str(raw_cves))
+            if isinstance(parsed, list):
+                for c in parsed:
+                    cm = _CVE_TOKEN_RE.search(str(c))
+                    if cm:
+                        rep_links.append(("report", rid, "mentions_cve", "cve", cm.group(1).upper(), 1.0))
+    counts["reports"] = sync_entity_links_for_source(conn, "reports", rep_links)
+
+    # 2. CVEs -> CWE
+    cve_links: list[tuple[str, str, str, str, str, float]] = []
+    for r in conn.execute("SELECT id, cwe FROM cves WHERE cwe IS NOT NULL AND cwe != ''").fetchall():
+        cid = str(r["id"]).upper()
+        for m in _CWE_TOKEN_RE.findall(str(r["cwe"])):
+            cve_links.append(("cve", cid, "has_cwe", "cwe", f"CWE-{m}", 1.0))
+    counts["cves"] = sync_entity_links_for_source(conn, "cves", cve_links)
+
+    # 3. Techniques -> CWE<->CAPEC, CAPEC->ATT&CK, Sigma->ATT&CK, ExploitDB->CVE
+    cwe_links: list[tuple[str, str, str, str, str, float]] = []
+    capec_links: list[tuple[str, str, str, str, str, float]] = []
+    sigma_links: list[tuple[str, str, str, str, str, float]] = []
+    edb_links: list[tuple[str, str, str, str, str, float]] = []
+
+    for r in conn.execute(
+        """
+        SELECT id, source, path, text
+        FROM techniques
+        WHERE source IN ('MITRE-CWE', 'MITRE-CAPEC', 'SigmaHQ', 'Exploit-DB')
+        """
+    ).fetchall():
+        src = str(r["source"])
+        path = str(r["path"] or "")
+        text = str(r["text"] or "")
+        tid = str(r["id"])
+
+        if src == "MITRE-CWE":
+            cm = _CWE_TOKEN_RE.search(path)
+            if cm:
+                cwe_id = f"CWE-{cm.group(1)}"
+                for cap in set(_CAPEC_TOKEN_RE.findall(text)):
+                    cap_id = f"CAPEC-{cap}"
+                    cwe_links.append(("cwe", cwe_id, "related_capec", "capec", cap_id, 1.0))
+                    cwe_links.append(("capec", cap_id, "related_cwe", "cwe", cwe_id, 1.0))
+        elif src == "MITRE-CAPEC":
+            am = _CAPEC_TOKEN_RE.search(path)
+            if am:
+                cap_id = f"CAPEC-{am.group(1)}"
+                for cw in set(_CWE_TOKEN_RE.findall(text)):
+                    cwe_id = f"CWE-{cw}"
+                    capec_links.append(("capec", cap_id, "related_cwe", "cwe", cwe_id, 1.0))
+                    capec_links.append(("cwe", cwe_id, "related_capec", "capec", cap_id, 1.0))
+                for att in set(_ATTACK_TOKEN_RE.findall(text)):
+                    capec_links.append(("capec", cap_id, "maps_to_attack", "attack", att.upper(), 1.0))
+        elif src == "SigmaHQ":
+            for att in set(_SIGMA_ATTACK_RE.findall(text)):
+                sigma_links.append(("sigma", tid, "detects_attack", "attack", att.upper(), 1.0))
+        elif src == "Exploit-DB":
+            em = _EDB_TOKEN_RE.search(path)
+            edb_key = f"EDB-{em.group(1)}" if em else tid
+            for cv in set(_CVE_TOKEN_RE.findall(text)):
+                edb_links.append(("exploitdb", edb_key, "exploits_cve", "cve", cv.upper(), 1.0))
+
+    counts["MITRE-CWE"] = sync_entity_links_for_source(conn, "MITRE-CWE", cwe_links)
+    counts["MITRE-CAPEC"] = sync_entity_links_for_source(conn, "MITRE-CAPEC", capec_links)
+    counts["SigmaHQ"] = sync_entity_links_for_source(conn, "SigmaHQ", sigma_links)
+    counts["Exploit-DB"] = sync_entity_links_for_source(conn, "Exploit-DB", edb_links)
+    counts["total"] = sum(counts.values())
+    return counts
+
+
+# ---------------------------------------------------------------------------
+# 6. DB Indexing Functions (Incremental Diff-Upsert + Full Pass)
+# ---------------------------------------------------------------------------
+def _sync_report_sections_in_tx(
+    conn: sqlite3.Connection,
+    report_id: int,
+    desired: list[tuple[str, str | None, str]],
+) -> tuple[int, int, int]:
+    """Diff and incrementally upsert `sections` for one report, preserving stable section IDs.
+
+    NEVER runs blanket `DELETE FROM sections WHERE report_id = ?`, preventing `ON DELETE CASCADE`
+    from wiping `section_embeddings` on unchanged sections.
+    Returns `(total_sections, changed_sections, deleted_sections)`.
+    """
+    existing = conn.execute(
+        "SELECT id, seq, origin, heading, text FROM sections WHERE report_id = ? ORDER BY seq",
+        (report_id,),
+    ).fetchall()
+
+    desired_tuples = [(seq, origin, heading, txt) for seq, (origin, heading, txt) in enumerate(desired)]
+    existing_tuples = [
+        (int(r["seq"]), str(r["origin"]), r["heading"], str(r["text"])) for r in existing
+    ]
+
+    if existing_tuples == desired_tuples:
+        return len(desired_tuples), 0, 0
+
+    existing_by_seq = {int(r["seq"]): r for r in existing}
+    changed = 0
+
+    for seq, origin, heading, txt in desired_tuples:
+        ex = existing_by_seq.get(seq)
+        if ex is None:
+            conn.execute(
+                """
+                INSERT INTO sections (report_id, seq, origin, heading, text)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(report_id, seq) DO UPDATE SET
+                    origin  = excluded.origin,
+                    heading = excluded.heading,
+                    text    = excluded.text
+                """,
+                (report_id, seq, origin, heading, txt),
+            )
+            changed += 1
+        elif (str(ex["origin"]), ex["heading"], str(ex["text"])) != (origin, heading, txt):
+            conn.execute(
+                "UPDATE sections SET origin = ?, heading = ?, text = ? WHERE id = ?",
+                (origin, heading, txt, int(ex["id"])),
+            )
+            changed += 1
+
+    deleted = 0
+    if len(existing) > len(desired_tuples):
+        cur = conn.execute(
+            "DELETE FROM sections WHERE report_id = ? AND seq >= ?",
+            (report_id, len(desired_tuples)),
+        )
+        deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+
+    return len(desired_tuples), changed, deleted
+
+
 def index_reports_in_tx(
     conn: sqlite3.Connection,
     rows: list[sqlite3.Row],
@@ -655,8 +665,9 @@ def index_reports_in_tx(
 ) -> tuple[int, int, int, int]:
     """Index a batch of reports inside an active SQLite transaction.
 
-    Updates `weakness_guess` (only when `weakness IS NULL AND weakness_guess IS NULL`),
-    `cwe_id` (only when NULL and exact mapping exists), `sections`, `report_tags`, `report_refs`.
+    Updates `weakness_guess` (using title + body-first-500-char fallback when NULL or ''),
+    `cwe_id` (using expanded WEAKNESS_TO_CWE), incremental `sections` (preserving stable IDs),
+    `report_tags`, and `report_refs`.
     Returns (n_guessed, n_sections, n_tags, n_refs).
     """
     n_guessed = 0
@@ -664,8 +675,6 @@ def index_reports_in_tx(
     n_tags = 0
     n_refs = 0
 
-    del_sec = "DELETE FROM sections WHERE report_id = ?"
-    ins_sec = "INSERT INTO sections (report_id, seq, origin, heading, text) VALUES (?, ?, ?, ?, ?)"
     del_tag = "DELETE FROM report_tags WHERE report_id = ?"
     ins_tag = "INSERT OR IGNORE INTO report_tags (report_id, tag) VALUES (?, ?)"
     del_ref = "DELETE FROM report_refs WHERE report_id = ?"
@@ -679,11 +688,13 @@ def index_reports_in_tx(
         cwe_id = r["cwe_id"]
         summary = r["summary"]
         body = r["body"]
+        body_hint = (body or summary or "")[:500]
 
         eff_weak = weakness
-        if not weakness and weakness_guess is None:
-            guessed = guess_weakness(title)
-            conn.execute("UPDATE reports SET weakness_guess = ? WHERE id = ?", (guessed, rid))
+        if not weakness and (weakness_guess is None or (weakness_guess == "" and body_hint)):
+            guessed = guess_weakness(title, body=body_hint or None)
+            if guessed != weakness_guess:
+                conn.execute("UPDATE reports SET weakness_guess = ? WHERE id = ?", (guessed, rid))
             eff_weak = guessed or None
             if guessed:
                 n_guessed += 1
@@ -695,32 +706,39 @@ def index_reports_in_tx(
             if mapped_cwe:
                 conn.execute("UPDATE reports SET cwe_id = ? WHERE id = ?", (mapped_cwe, rid))
 
-        # Rebuild sections for this report (triggers keep sections_fts in sync!)
-        conn.execute(del_sec, (rid,))
+        # Incremental diff-upsert of sections (preserves section IDs & section_embeddings!)
         secs = build_report_sections(body, summary)
-        if secs:
-            conn.executemany(
-                ins_sec,
-                [(rid, seq, origin, heading, txt) for seq, (origin, heading, txt) in enumerate(secs)],
-            )
-            n_sections += len(secs)
+        sec_cnt, _sec_changed, _sec_del = _sync_report_sections_in_tx(conn, rid, secs)
+        n_sections += sec_cnt
 
-        # Rebuild bypass tags & refs
+        # Diff-update bypass tags & refs
         combined = "\n\n".join(p for p in (summary, body) if p)
         tags = tag_report(title, combined)
         refs = [ref_id for ref_id in referenced_reports(title, combined) if ref_id != rid and ref_id in known_ids]
         if refs and "fix" not in tags:
             tags.append("fix")
+        tags = sorted(set(tags))
 
-        conn.execute(del_tag, (rid,))
+        existing_tags = sorted(
+            str(x[0]) for x in conn.execute("SELECT tag FROM report_tags WHERE report_id = ?", (rid,)).fetchall()
+        )
+        if existing_tags != tags:
+            conn.execute(del_tag, (rid,))
+            if tags:
+                conn.executemany(ins_tag, [(rid, t) for t in tags])
         if tags:
-            conn.executemany(ins_tag, [(rid, t) for t in tags])
             n_tags += len(tags)
 
-        conn.execute(del_ref, (rid,))
-        if tags and refs:
-            conn.executemany(ins_ref, [(rid, ref_id) for ref_id in refs])
-            n_refs += len(refs)
+        target_refs = refs if tags else []
+        existing_refs = sorted(
+            int(x[0]) for x in conn.execute("SELECT ref_id FROM report_refs WHERE report_id = ?", (rid,)).fetchall()
+        )
+        if existing_refs != target_refs:
+            conn.execute(del_ref, (rid,))
+            if target_refs:
+                conn.executemany(ins_ref, [(rid, ref_id) for ref_id in target_refs])
+        if target_refs:
+            n_refs += len(target_refs)
 
     return n_guessed, n_sections, n_tags, n_refs
 
@@ -730,9 +748,10 @@ def run_full_index(
     *,
     batch_size: int = 400,
 ) -> dict[str, Any]:
-    """Full batched indexing pass across all reports in `data/boresight.db`."""
+    """Full batched incremental indexing pass across all reports + `entity_links` materialization."""
     conn = connect_db(db_path, init_schema=True)
     try:
+        ensure_ingest_schema(conn)
         with track_fetch_run(conn, "index", config={"batch_size": batch_size}) as run:
             all_ids = [int(r[0]) for r in conn.execute("SELECT id FROM reports ORDER BY id").fetchall()]
             known_ids = set(all_ids)
@@ -750,7 +769,7 @@ def run_full_index(
                     SELECT id, title, weakness, weakness_guess, cwe_id, summary, body
                     FROM reports
                     WHERE id IN ({ph})
-                    """,
+                    """,  # nosec B608
                     chunk_ids,
                 ).fetchall()
 
@@ -770,6 +789,8 @@ def run_full_index(
                 run.items_succeeded += len(rows)
                 run.last_cursor = str(chunk_ids[-1])
                 run.flush()
+
+            entity_link_counts = materialize_entity_links(conn)
 
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -792,6 +813,7 @@ def run_full_index(
             "report_tags": tot_tags,
             "bypass_reports": bypass_reports,
             "report_refs": tot_refs,
+            "entity_links": entity_link_counts,
         }
     finally:
         conn.close()

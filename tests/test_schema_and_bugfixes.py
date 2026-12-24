@@ -75,6 +75,7 @@ def test_sections_contain_both_body_and_summary_origins(live_db_path: Path) -> N
         conn.close()
 
 
+@pytest.mark.synthetic
 def test_h1_details_commit_batch_preserves_bounty_h1_wid_cwe_cvss_and_summary(
     tmp_path: Path, repo_root: Path
 ) -> None:
@@ -180,6 +181,7 @@ def test_h1_details_commit_batch_preserves_bounty_h1_wid_cwe_cvss_and_summary(
     conn.close()
 
 
+@pytest.mark.synthetic
 def test_fence_aware_chunking_in_both_ingest_and_core() -> None:
     md = (
         "## Reproduction\n\n"
@@ -208,6 +210,7 @@ def test_fence_aware_chunking_in_both_ingest_and_core() -> None:
         assert any(h == "Impact" for h in headings)
 
 
+@pytest.mark.synthetic
 def test_taxonomy_and_defences_parity_between_ingest_and_core() -> None:
     # Exact CLASSES order parity (SQLI and RCE MUST precede INJ)
     ing_cls_ids = [cid for cid, _name, _rx in indexer.CLASSES]
@@ -252,6 +255,7 @@ def test_taxonomy_and_defences_parity_between_ingest_and_core() -> None:
     assert {341876, 123456} <= set(core_defences.referenced_reports(sample_title, sample_body))
 
 
+@pytest.mark.synthetic
 def test_cves_redos_guard_aliases_and_semver() -> None:
     # 100-char ReDoS guard: 50,000-char pathological string must parse in < 20ms
     evil = "apache " + ("1." * 25_000) + "a"

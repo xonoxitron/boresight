@@ -24,11 +24,11 @@ export default function PayloadsPage() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    let live = true;
+    const ctrl = new AbortController();
     setLoading(true);
-    getPayloads(activeSource || undefined)
+    getPayloads(activeSource || undefined, ctrl.signal)
       .then((res) => {
-        if (!live) return;
+        if (ctrl.signal.aborted) return;
         setTotal(res.total);
         setTopics(res.topics);
         if (res.sources.length > 0) {
@@ -38,15 +38,13 @@ export default function PayloadsPage() {
           setAllTotal(res.total);
         }
       })
-      .catch(() => {
-        if (live) setTopics([]);
+      .catch((err) => {
+        if (!ctrl.signal.aborted && (err as Error)?.name !== "AbortError") setTopics([]);
       })
       .finally(() => {
-        if (live) setLoading(false);
+        if (!ctrl.signal.aborted) setLoading(false);
       });
-    return () => {
-      live = false;
-    };
+    return () => ctrl.abort();
   }, [activeSource]);
 
   const selectSource = (src: string) => {

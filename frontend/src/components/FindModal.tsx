@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { findCvesQuick, getReports, semanticSearch } from "@/lib/api";
 import { money, plural } from "@/lib/format";
+import { useFocusTrap } from "@/lib/useFocusTrap";
 import type { Graph, ReceiptRecord, SemanticHit } from "@/lib/types";
 import ReceiptChip from "./ReceiptChip";
 import s from "./FindModal.module.css";
@@ -58,7 +59,10 @@ export default function FindModal({
     rows: { id: string; title: string | null; cvss: number | null; product: string | null; kev: number }[];
   } | null>(null);
   const [at, setAt] = useState(0);
+  const boxRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+
+  useFocusTrap(boxRef, true, onClose);
 
   const q = query.trim();
   const ready = q.length >= 2;
@@ -116,13 +120,14 @@ export default function FindModal({
       setLoading(false);
       return;
     }
-    let live = true;
+    const ctrl = new AbortController();
     setLoading(true);
     const timer = setTimeout(async () => {
       try {
         const [semRes, cveRows] = await Promise.all([
-          semanticSearch({ query: q, scope: "all", mode, limit: 16 }).catch(async () => {
-            const lex = await getReports({ q, limit: 16 });
+          semanticSearch({ query: q, scope: "all", mode, limit: 16 }, ctrl.signal).catch(async (err) => {
+            if ((err as Error)?.name === "AbortError") throw err;
+            const lex = await getReports({ q, limit: 16 }, ctrl.signal);
             return {
               query: q,
               mode: "lexical" as const,
@@ -145,9 +150,9 @@ export default function FindModal({
               receipt: null,
             };
           }),
-          findCvesQuick(q),
+          findCvesQuick(q, ctrl.signal),
         ]);
-        if (!live) return;
+        if (ctrl.signal.aborted) return;
         setHits({
           q,
           mode,
@@ -157,13 +162,15 @@ export default function FindModal({
           receipt: semRes.receipt,
         });
         setCves({ q, rows: cveRows });
+      } catch (err) {
+        if ((err as Error)?.name === "AbortError") return;
       } finally {
-        if (live) setLoading(false);
+        if (!ctrl.signal.aborted) setLoading(false);
       }
     }, 180);
     return () => {
-      live = false;
       clearTimeout(timer);
+      ctrl.abort();
     };
   }, [q, mode, ready]);
 
@@ -171,6 +178,7 @@ export default function FindModal({
   const cveRows = ready && cves?.q === q ? cves.rows.slice(0, 6) : [];
   const totalItems = places.length + rows.length + cveRows.length;
   const active = Math.min(at, Math.max(0, totalItems - 1));
+  const activeOptionId = totalItems > 0 ? `find-opt-${active}` : undefined;
 
   const openIndex = (i: number) => {
     if (i < places.length) {
@@ -211,12 +219,13 @@ export default function FindModal({
     <div
       className={s.backdrop}
       role="dialog"
+      aria-modal="true"
       aria-label="Global Boresight Search"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className={s.box}>
+      <div className={s.box} ref={boxRef} tabIndex={-1}>
         <div className={s.bar}>
           <svg
             width="18"
@@ -231,7 +240,12 @@ export default function FindModal({
             <path d="M16.5 16.5L21 21" />
           </svg>
           <input
-            autoFocus
+            data-autofocus=""
+            role="combobox"
+            aria-expanded={ready && totalItems > 0}
+            aria-controls="find-modal-listbox"
+            aria-autocomplete="list"
+            aria-activedescendant={activeOptionId}
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
@@ -253,12 +267,18 @@ export default function FindModal({
               </button>
             ))}
           </div>
-          <button type="button" className={s.esc} onClick={onClose}>
+          <button type="button" className={s.esc} onClick={onClose} aria-label="Close search">
             Esc
           </button>
         </div>
 
-        <div className={s.list} ref={listRef}>
+        <div
+          id="find-modal-listbox"
+          role="listbox"
+          aria-label="Search results"
+          className={s.list}
+          ref={listRef}
+        >
           {!ready && (
             <div className={s.hint}>
               <p>
@@ -277,11 +297,14 @@ export default function FindModal({
             </div>
           )}
 
-          {places.length > 0 && <h3>On the Command Deck</h3>}
+          {places.length > 0 && <h3 role="presentation">On the Command Deck</h3>}
           {places.map((p, i) => (
             <button
               key={p.kind + p.title}
+              id={`find-opt-${i}`}
               type="button"
+              role="option"
+              aria-selected={i === active}
               data-i={i}
               className={`${s.item} ${i === active ? s.on : ""}`}
               onMouseMove={() => {
@@ -298,8 +321,8 @@ export default function FindModal({
           ))}
 
           {ready && (
-            <h3>
-              <span>
+            <h3 role="presentation">
+              <span aria-live="polite">
                 {loading
                   ? `Searching (${mode})...`
                   : hits?.q === q
@@ -323,7 +346,10 @@ export default function FindModal({
             return (
               <button
                 key={`${h.kind}-${h.id}-${n}`}
+                id={`find-opt-${idx}`}
                 type="button"
+                role="option"
+                aria-selected={idx === active}
                 data-i={idx}
                 className={`${s.item} ${idx === active ? s.on : ""}`}
                 onMouseMove={() => {
@@ -367,13 +393,16 @@ export default function FindModal({
             );
           })}
 
-          {cveRows.length > 0 && <h3>CVEs</h3>}
+          {cveRows.length > 0 && <h3 role="presentation">CVEs</h3>}
           {cveRows.map((c, n) => {
             const idx = places.length + rows.length + n;
             return (
               <button
                 key={c.id}
+                id={`find-opt-${idx}`}
                 type="button"
+                role="option"
+                aria-selected={idx === active}
                 data-i={idx}
                 className={`${s.item} ${idx === active ? s.on : ""}`}
                 onMouseMove={() => {
@@ -400,7 +429,7 @@ export default function FindModal({
           })}
 
           {ready && !loading && totalItems === 0 && (
-            <p className={s.none}>
+            <p className={s.none} role="status">
               No local matches for &ldquo;{q}&rdquo;. Try switching mode (Hybrid / Lexical) or fewer
               keywords.
             </p>
@@ -415,6 +444,9 @@ export default function FindModal({
             </span>
             <span>
               <kbd>Enter</kbd> open
+            </span>
+            <span>
+              <kbd>Cmd/Ctrl+K</kbd> search
             </span>
             <span>100% Local Int8 + FTS5</span>
           </div>

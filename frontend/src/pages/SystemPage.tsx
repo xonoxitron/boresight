@@ -4,10 +4,26 @@ import Sheet from "@/components/Sheet";
 import Bars, { Meter } from "@/components/Bars";
 import ReceiptChip from "@/components/ReceiptChip";
 import { SkeletonLines } from "@/components/Skeleton";
-import { getIngestStatus, getReceipts, getSystemHealth } from "@/lib/api";
+import {
+  getIngestStatus,
+  getReceipts,
+  getSystemDoctor,
+  getSystemHealth,
+  getSystemModels,
+  verifyPortablePack,
+  verifyReceiptsChain,
+} from "@/lib/api";
 import { num, pct, shortHash } from "@/lib/format";
 import { useSystemHealth } from "@/lib/SystemContext";
-import type { IngestStatus, ReceiptRecord, SystemHealth } from "@/lib/types";
+import type {
+  IngestStatus,
+  ReceiptRecord,
+  ReceiptVerifyResponse,
+  SystemDoctorResponse,
+  SystemHealth,
+  SystemModelsResponse,
+  VerifyPackResponse,
+} from "@/lib/types";
 import p from "@/styles/plain.module.css";
 import s from "./SystemPage.module.css";
 
@@ -21,35 +37,103 @@ export default function SystemPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const loadAll = useCallback(async () => {
-    try {
-      const [h, ing, rc] = await Promise.all([
-        getSystemHealth(),
-        getIngestStatus(),
-        getReceipts(40),
-      ]);
-      setHealth(h);
-      setIngest(ing);
-      setReceipts(rc.receipts);
-      setChainValid(rc.chain_valid);
-      setError(null);
-      refreshGlobal();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to query system telemetry");
-    } finally {
-      setLoading(false);
-    }
-  }, [refreshGlobal]);
+  // Safe Local Operations state
+  const [doctorRes, setDoctorRes] = useState<SystemDoctorResponse | null>(null);
+  const [doctorBusy, setDoctorBusy] = useState(false);
+  const [packRes, setPackRes] = useState<VerifyPackResponse | null>(null);
+  const [packBusy, setPackBusy] = useState(false);
+  const [modelsRes, setModelsRes] = useState<SystemModelsResponse | null>(null);
+  const [modelsBusy, setModelsBusy] = useState(false);
+  const [verifyRcptRes, setVerifyRcptRes] = useState<ReceiptVerifyResponse | null>(null);
+  const [verifyRcptBusy, setVerifyRcptBusy] = useState(false);
+  const [opError, setOpError] = useState<string | null>(null);
+
+  const loadAll = useCallback(
+    async (signal?: AbortSignal) => {
+      try {
+        const [h, ing, rc] = await Promise.all([
+          getSystemHealth(signal),
+          getIngestStatus(signal),
+          getReceipts(40, signal),
+        ]);
+        if (signal?.aborted) return;
+        setHealth(h);
+        setIngest(ing);
+        setReceipts(rc.receipts);
+        setChainValid(rc.chain_valid);
+        setError(null);
+        refreshGlobal();
+      } catch (err) {
+        if ((err as Error)?.name === "AbortError") return;
+        setError(err instanceof Error ? err.message : "Failed to query system telemetry");
+      } finally {
+        if (!signal?.aborted) setLoading(false);
+      }
+    },
+    [refreshGlobal],
+  );
 
   useEffect(() => {
-    loadAll();
+    const ctrl = new AbortController();
+    loadAll(ctrl.signal);
+    return () => ctrl.abort();
   }, [loadAll]);
 
   useEffect(() => {
     if (!autoRefresh) return;
-    const t = setInterval(loadAll, 5000);
+    const t = setInterval(() => loadAll(), 5000);
     return () => clearInterval(t);
   }, [autoRefresh, loadAll]);
+
+  const handleRunDoctor = async () => {
+    setDoctorBusy(true);
+    setOpError(null);
+    try {
+      setDoctorRes(await getSystemDoctor({ fast: true }));
+    } catch (err) {
+      setOpError(err instanceof Error ? err.message : "Doctor check failed");
+    } finally {
+      setDoctorBusy(false);
+    }
+  };
+
+  const handleVerifyPack = async () => {
+    setPackBusy(true);
+    setOpError(null);
+    try {
+      setPackRes(await verifyPortablePack());
+    } catch (err) {
+      setOpError(err instanceof Error ? err.message : "Pack verification failed");
+    } finally {
+      setPackBusy(false);
+    }
+  };
+
+  const handleInspectModels = async () => {
+    setModelsBusy(true);
+    setOpError(null);
+    try {
+      setModelsRes(await getSystemModels({ verify: false, fast: true }));
+    } catch (err) {
+      setOpError(err instanceof Error ? err.message : "Model inspection failed");
+    } finally {
+      setModelsBusy(false);
+    }
+  };
+
+  const handleVerifyReceipts = async () => {
+    setVerifyRcptBusy(true);
+    setOpError(null);
+    try {
+      const r = await verifyReceiptsChain();
+      setVerifyRcptRes(r);
+      setChainValid(r.ok);
+    } catch (err) {
+      setOpError(err instanceof Error ? err.message : "Receipt chain check failed");
+    } finally {
+      setVerifyRcptBusy(false);
+    }
+  };
 
   const totalReports = ingest?.reports.total ?? 0;
   const completedReports =
@@ -57,6 +141,8 @@ export default function SystemPage() {
       ? Math.max(0, totalReports - (ingest?.reports.pending_detail ?? 0))
       : 0;
   const syncRatio = totalReports > 0 ? completedReports / totalReports : 0;
+  const readonly = Boolean(health?.database?.readonly);
+  const sandboxLayers = health?.asmie?.sandbox_layers ?? modelsRes?.sandbox_layers ?? [];
 
   const embCov = ingest
     ? [
@@ -83,6 +169,11 @@ export default function SystemPage() {
           </p>
         </div>
         <div className={s.controls}>
+          {readonly && (
+            <span className={p.badge} data-tone="amber">
+              READ-ONLY DB
+            </span>
+          )}
           <button
             type="button"
             aria-pressed={autoRefresh}
@@ -90,14 +181,14 @@ export default function SystemPage() {
           >
             {autoRefresh ? "● Live Poll (5s)" : "Auto-Refresh Off"}
           </button>
-          <button type="button" onClick={loadAll}>
+          <button type="button" onClick={() => loadAll()}>
             Refresh Now
           </button>
         </div>
       </div>
 
       {error && (
-        <div className={p.plate} data-hot="">
+        <div className={p.plate} data-hot="" role="alert">
           <p>
             <b>Backend Telemetry Error:</b> {error}
           </p>
@@ -108,8 +199,18 @@ export default function SystemPage() {
         <SkeletonLines lines={6} />
       ) : (
         <>
+          {readonly && (
+            <div className={p.plate} data-amber="" role="status">
+              <p>
+                <b>Read-Only Database Mode (`--readonly`):</b> SQLite is opened immutable/read-only.
+                Search, Command Deck, Hunt, Enrich, and Deterministic Triage remain active while
+                custom-note, session, and engagement mutations are safely blocked.
+              </p>
+            </div>
+          )}
+
           {health?.asmie && !health.asmie.available && (
-            <div className={p.plate} data-amber="">
+            <div className={p.plate} data-amber="" role="status">
               <p>
                 <b>Embedder-Only Mode (LLM GGUF optional):</b> Hybrid Int8 vector + FTS5 search,
                 Command Deck, Target Hunt, Scanner Enricher, and deterministic Triage are active
@@ -118,6 +219,7 @@ export default function SystemPage() {
               </p>
             </div>
           )}
+
           {/* 1. ASMIE v0.4.0 Hardware & Engine Telemetry */}
           <h2 data-local="">ASMIE v0.4.0 Bare-Metal Runtime &amp; Storage</h2>
           <div className={s.grid2}>
@@ -131,7 +233,7 @@ export default function SystemPage() {
                 <dt>ASMIE Engine</dt>
                 <dd>
                   {health?.asmie?.version || "v0.4.0"}{" "}
-                  {health?.asmie?.available ? "(libasmie.so active)" : "(standby)"}
+                  {health?.asmie?.available ? "(libasmie active)" : "(standby)"}
                 </dd>
                 <dt>Host ISA Backend</dt>
                 <dd>{health?.asmie?.isa || "x86_64-avx2-fma"}</dd>
@@ -147,6 +249,10 @@ export default function SystemPage() {
                 </dd>
                 <dt>Hot-Swap .asml LoRA</dt>
                 <dd>{health?.asmie?.lora_id || "None attached (0.34 us slot ready)"}</dd>
+                <dt>Sandbox Layers</dt>
+                <dd>
+                  {sandboxLayers.length > 0 ? sandboxLayers.join(", ") : "Standard offline boundary"}
+                </dd>
               </dl>
             </div>
 
@@ -170,6 +276,7 @@ export default function SystemPage() {
                 <dd>
                   {health?.database?.path || "data/boresight.db"}{" "}
                   {health?.database?.size_mb != null ? `(${health.database.size_mb.toFixed(1)} MiB)` : ""}
+                  {readonly ? " [READ-ONLY]" : ""}
                 </dd>
                 <dt>WAL / FTS5</dt>
                 <dd style={{ color: health?.database?.fts_ok !== false ? "var(--local)" : "var(--kev)" }}>
@@ -179,6 +286,123 @@ export default function SystemPage() {
                 <dt>Corpus Stamp</dt>
                 <dd>{ingest?.data_at || health?.database?.data_at || "-"}</dd>
               </dl>
+            </div>
+          </div>
+
+          {/* 1b. Safe Offline Local Operations */}
+          <h2 data-local="">Safe Offline Local Operations</h2>
+          {opError && (
+            <div className={p.plate} data-hot="" role="alert">
+              <p>
+                <b>Local Operation Error:</b> {opError}
+              </p>
+            </div>
+          )}
+          <div className={s.opsGrid}>
+            <div className={s.panelCard}>
+              <div className={s.opHead}>
+                <h3>System Doctor</h3>
+                <button type="button" className={s.opBtn} disabled={doctorBusy} onClick={handleRunDoctor}>
+                  {doctorBusy ? "Running..." : "Run Doctor"}
+                </button>
+              </div>
+              {doctorRes ? (
+                <div className={s.opBody}>
+                  <span className={p.badge} data-tone={doctorRes.ok ? "local" : "kev"}>
+                    {doctorRes.ok ? "ALL CHECKS PASSED" : "ISSUES DETECTED"} ({doctorRes.checks.length})
+                  </span>
+                  <ul className={s.checkList}>
+                    {doctorRes.checks.map((c) => (
+                      <li key={c.name}>
+                        <strong style={{ color: c.ok ? "var(--local)" : c.severity === "warn" ? "var(--amber)" : "var(--kev)" }}>
+                          {c.ok ? "PASS" : c.severity === "warn" ? "WARN" : "FAIL"}
+                        </strong>{" "}
+                        <code>{c.name}</code>: {c.detail}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : (
+                <p className={s.opHint}>Verify libasmie, tokenizer, ONNX embedder, SQLite WAL, and 6x FTS5 offline.</p>
+              )}
+            </div>
+
+            <div className={s.panelCard}>
+              <div className={s.opHead}>
+                <h3>Portable Pack Verification</h3>
+                <button type="button" className={s.opBtn} disabled={packBusy} onClick={handleVerifyPack}>
+                  {packBusy ? "Verifying..." : "Verify Pack"}
+                </button>
+              </div>
+              {packRes ? (
+                <div className={s.opBody}>
+                  <span className={p.badge} data-tone={packRes.ok ? "local" : "kev"}>
+                    {packRes.ok ? "PACK SHA-256 VERIFIED" : "PACK CHECK FAILED"}
+                  </span>
+                  {packRes.pack_dir && <p className={s.opHint}>Dir: <code>{packRes.pack_dir}</code></p>}
+                  {packRes.files_checked != null && (
+                    <p className={s.opHint}>Files verified: {num(packRes.files_checked)}</p>
+                  )}
+                  {packRes.errors.length > 0 && (
+                    <ul className={s.checkList}>
+                      {packRes.errors.map((e, idx) => (
+                        <li key={idx} style={{ color: "var(--kev)" }}>{e}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              ) : (
+                <p className={s.opHint}>Validate SHA-256 manifest, SQLite indexes, 6x FTS5, and ARAG v1 vector binary.</p>
+              )}
+            </div>
+
+            <div className={s.panelCard}>
+              <div className={s.opHead}>
+                <h3>Installed Models &amp; Sandbox</h3>
+                <button type="button" className={s.opBtn} disabled={modelsBusy} onClick={handleInspectModels}>
+                  {modelsBusy ? "Inspecting..." : "Inspect Models"}
+                </button>
+              </div>
+              {modelsRes ? (
+                <div className={s.opBody}>
+                  <ul className={s.checkList}>
+                    {modelsRes.models.map((m) => (
+                      <li key={m.id}>
+                        <strong style={{ color: m.exists ? "var(--local)" : "var(--dim)" }}>
+                          {m.exists ? "OK" : "ABSENT"}
+                        </strong>{" "}
+                        <code>{m.id}</code> ({m.kind}
+                        {m.size_mb != null ? ` · ${m.size_mb.toFixed(1)} MiB` : ""})
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : (
+                <p className={s.opHint}>Inspect local GGUF, tokenizer, ONNX Int8 embedder, and active sandbox layers.</p>
+              )}
+            </div>
+
+            <div className={s.panelCard}>
+              <div className={s.opHead}>
+                <h3>HMAC Receipt Chain</h3>
+                <button type="button" className={s.opBtn} disabled={verifyRcptBusy} onClick={handleVerifyReceipts}>
+                  {verifyRcptBusy ? "Verifying..." : "Verify Chain"}
+                </button>
+              </div>
+              {verifyRcptRes ? (
+                <div className={s.opBody}>
+                  <span className={p.badge} data-tone={verifyRcptRes.ok ? "local" : "kev"}>
+                    {verifyRcptRes.ok
+                      ? `CHAIN VERIFIED (${num(verifyRcptRes.checked)} receipts)`
+                      : `TAMPER ALERT (${verifyRcptRes.broken_ids.length} broken)`}
+                  </span>
+                  {verifyRcptRes.key_ids && verifyRcptRes.key_ids.length > 0 && (
+                    <p className={s.opHint}>Key IDs: <code>{verifyRcptRes.key_ids.join(", ")}</code></p>
+                  )}
+                </div>
+              ) : (
+                <p className={s.opHint}>Cryptographically verify every local HMAC-SHA256 tool execution receipt.</p>
+              )}
             </div>
           </div>
 

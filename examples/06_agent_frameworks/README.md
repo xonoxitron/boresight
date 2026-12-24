@@ -29,18 +29,18 @@ A complete, zero-server local ReAct agent built directly on `BoresightKB(readonl
   --query "How have researchers bypassed Shopify SSRF or image-fetch filters?"
 ```
 
-### 2. Universal 14-Tool Framework Adapters (`02_framework_tool_adapters.py`)
-A clean, importable module exposing all **14 canonical `boresight_*` tools** for every major framework - **runnable standalone with zero optional framework dependencies installed**:
+### 2. Universal 16-Tool Framework Adapters (`02_framework_tool_adapters.py`)
+A clean, importable module exposing all **16 canonical `boresight_*` tools** (including `boresight_hunt_target` and `boresight_enrich_findings`) for every major framework - **runnable standalone with zero optional framework dependencies installed**:
 - **OpenAI Function Calling / OpenAI Agents SDK**: `export_openai_tools()` + `dispatch_openai_tool_call(kb, name, args)`
 - **LangChain / LangGraph**: `build_langchain_tools(kb)` (returns real `langchain_core.tools.StructuredTool` when installed, or a drop-in duck-typed shim with Pydantic v2 `args_schema` + `.invoke()`)
 - **CrewAI**: `build_crewai_tools(kb)` (returns real `crewai.tools.BaseTool` subclasses when installed, or drop-in shims with `._run()`)
 - **AutoGen**: `build_autogen_callables(kb)` (generates real typed Python functions with `inspect.Signature` and `__annotations__` derived directly from Boresight's JSON Schemas)
 
 ```bash
-# Validate all 14 tool schemas & run live smoke calls across all 4 adapters
+# Validate all 16 tool schemas & run live smoke calls across all 4 adapters
 .venv/bin/python examples/06_agent_frameworks/02_framework_tool_adapters.py
 
-# Export the complete 14-tool OpenAI JSON schema array
+# Export the complete 16-tool OpenAI JSON schema array
 .venv/bin/python examples/06_agent_frameworks/02_framework_tool_adapters.py --dump-openai-schema
 ```
 
@@ -122,8 +122,8 @@ from openai import AsyncOpenAI
 
 client = AsyncOpenAI(base_url="http://127.0.0.1:8787/v1", api_key="local-offline")
 mcp = MCPServerStdio(params={
-    "command": "/home/matteo/Development/cyber-asmie/.venv/bin/boresight",
+    "command": "/path/to/boresight/.venv/bin/boresight",
     "args": ["mcp-stdio", "--readonly"],
-    "env": {"BORESIGHT_DB": "/home/matteo/Development/cyber-asmie/data/boresight.db", "BORESIGHT_OFFLINE": "1"},
+    "env": {"BORESIGHT_DB": "/path/to/boresight/data/boresight.db", "BORESIGHT_OFFLINE": "1"},
 })
 ```

@@ -1,19 +1,17 @@
 """Lateral complementary infosec knowledge base ingestion for Boresight.
 
-Ingests 10 openly licensed, high-signal offensive/defensive/purple-team corpora into
-`techniques` (trigger-synced to `techniques_fts`), each with a distinct `source` name
-and idempotent per-source replacement:
+Ingests openly licensed, high-signal offensive/defensive/purple-team corpora into
+`techniques` (trigger-synced to `techniques_fts`) using incremental `source_key`
+upserts (preserving stable IDs & Int8 embeddings), `defusedxml`, `git ls-remote`
+/ `ETag` short-circuiting, and normalized `entity_links` graph materialization.
 
-  1. MITRE-ATTACK      (Enterprise + Mobile + ICS STIX 2.1)
-  2. MITRE-CWE         (Official MITRE CWE XML)
-  3. MITRE-CAPEC       (Official MITRE CAPEC XML)
-  4. OWASP-CheatSheets (OWASP/CheatSheetSeries sparse `cheatsheets/`)
-  5. OWASP-WSTG        (OWASP/wstg sparse `document/`)
-  6. GTFOBins          (GTFOBins/GTFOBins.github.io `_gtfobins/`)
-  7. LOLBAS            (LOLBAS-Project/LOLBAS `yml/`)
-  8. HackTricks        (HackTricks-wiki/hacktricks sparse high-signal `.md` subdirs)
-  9. SigmaHQ           (SigmaHQ/sigma sparse web/cloud/application/network/identity rules)
- 10. Exploit-DB        (GitLab files_exploits.csv - CVE-matched + verified modern webapps/remote)
+Profiles (`--profile core|cloud|blue|full`):
+  core (10 sources):
+    MITRE-ATTACK, MITRE-CWE, MITRE-CAPEC, OWASP-CheatSheets, OWASP-WSTG,
+    GTFOBins, LOLBAS, HackTricks, SigmaHQ, Exploit-DB
+  cloud (+3): Nuclei-Checks, HackTricks-Cloud, Stratus-Red-Team
+  blue  (+3): Nuclei-Checks, CISA-CSA, OWASP-Standards (ASVS/API/LLM Top 10)
+  full  (+6): all core + cloud + blue + Metasploit-Metadata
 """
 
 from __future__ import annotations
@@ -27,39 +25,48 @@ import sqlite3
 import subprocess
 import tempfile
 import urllib.parse
-import xml.etree.ElementTree as ET
 import zipfile
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
+from xml.etree.ElementTree import Element  # typing only; all parsing via defusedxml
 
+import defusedxml.ElementTree as DET
 import httpx
 import yaml
 
 from ._db import (
     DEFAULT_DB_PATH,
+    USER_AGENT,
     connect_db,
+    ensure_ingest_schema,
+    is_git_repo_unchanged,
+    resilient_http_get,
+    save_git_head,
+    save_http_cache_headers,
     set_meta,
+    sync_entity_links_for_source,
+    sync_techniques_source,
     touch_data_at,
     track_fetch_run,
     utc_now_iso,
     verify_db_integrity,
 )
-from .indexer import CLASSES
+from .feeds import ingest_nuclei_checks
+from .indexer import CLASSES, materialize_entity_links
 
-USER_AGENT = "boresight-ingest/0.3"
 MAX_CHUNK_CHARS = 2500
-_XML_UNSAFE_RE = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)\b", re.I)
 _WSTG_ID_RE = re.compile(r"\bWSTG-[A-Z]{4}-\d{2}\b")
+_SIGMA_ATTACK_RE = re.compile(r"\battack\.(t\d{4}(?:\.\d{3})?)\b", re.I)
 
 
-def _safe_xml_fromstring(raw: bytes | str) -> ET.Element:
+def _safe_xml_fromstring(raw: bytes | str) -> Element:
+    """Parse XML strictly via defusedxml (blocks XXE, DTD, and entity expansion)."""
     raw_bytes = raw.encode("utf-8") if isinstance(raw, str) else raw
-    if _XML_UNSAFE_RE.search(raw_bytes[:65536]):
-        raise ValueError("Refusing to parse XML with DOCTYPE/ENTITY declarations")
-    return ET.fromstring(raw_bytes)
+    return DET.fromstring(raw_bytes)
 
-ALL_LATERAL_SOURCES = (
+
+CORE_LATERAL_SOURCES: tuple[str, ...] = (
     "MITRE-ATTACK",
     "MITRE-CWE",
     "MITRE-CAPEC",
@@ -72,7 +79,25 @@ ALL_LATERAL_SOURCES = (
     "Exploit-DB",
 )
 
-# Source URLs & Git repos (with graceful fallback mirrors where appropriate)
+EXTENDED_LATERAL_SOURCES: tuple[str, ...] = (
+    "Nuclei-Checks",
+    "HackTricks-Cloud",
+    "Stratus-Red-Team",
+    "CISA-CSA",
+    "OWASP-Standards",
+    "Metasploit-Metadata",
+)
+
+ALL_LATERAL_SOURCES: tuple[str, ...] = CORE_LATERAL_SOURCES + EXTENDED_LATERAL_SOURCES
+
+LATERAL_PROFILES: dict[str, tuple[str, ...]] = {
+    "core": CORE_LATERAL_SOURCES,
+    "cloud": CORE_LATERAL_SOURCES + ("Nuclei-Checks", "HackTricks-Cloud", "Stratus-Red-Team"),
+    "blue": CORE_LATERAL_SOURCES + ("Nuclei-Checks", "CISA-CSA", "OWASP-Standards"),
+    "full": ALL_LATERAL_SOURCES,
+}
+
+# Source URLs & Git repos
 ATTACK_URLS = (
     ("Enterprise", "https://raw.githubusercontent.com/mitre-attack/attack-stix-data/master/enterprise-attack/enterprise-attack.json"),
     ("Mobile", "https://raw.githubusercontent.com/mitre-attack/attack-stix-data/master/mobile-attack/mobile-attack.json"),
@@ -84,13 +109,22 @@ EXPLOITDB_URLS = (
     "https://gitlab.com/exploit-database/exploitdb/-/raw/main/files_exploits.csv",
     "https://raw.githubusercontent.com/offensive-security/exploitdb/main/files_exploits.csv",
 )
+METASPLOIT_METADATA_URL = (
+    "https://raw.githubusercontent.com/rapid7/metasploit-framework/master/db/modules_metadata_base.json"
+)
 
 OWASP_CS_REPO = "https://github.com/OWASP/CheatSheetSeries"
 OWASP_WSTG_REPO = "https://github.com/OWASP/wstg"
 GTFOBINS_REPO = "https://github.com/GTFOBins/GTFOBins.github.io"
 LOLBAS_REPO = "https://github.com/LOLBAS-Project/LOLBAS"
 HACKTRICKS_REPO = "https://github.com/HackTricks-wiki/hacktricks"
+HACKTRICKS_CLOUD_REPO = "https://github.com/HackTricks-wiki/hacktricks-cloud"
+STRATUS_REPO = "https://github.com/DataDog/stratus-red-team"
 SIGMA_REPO = "https://github.com/SigmaHQ/sigma"
+CISA_CSAF_REPO = "https://github.com/cisagov/CSAF"
+OWASP_ASVS_REPO = "https://github.com/OWASP/ASVS"
+OWASP_API_REPO = "https://github.com/OWASP/API-Security"
+OWASP_LLM_REPO = "https://github.com/OWASP/www-project-top-10-for-large-language-model-applications"
 
 HACKTRICKS_SPARSE_DIRS = (
     "src/pentesting-web",
@@ -98,6 +132,14 @@ HACKTRICKS_SPARSE_DIRS = (
     "src/linux-hardening",
     "src/windows-hardening",
     "src/AI",
+)
+HACKTRICKS_CLOUD_SPARSE_DIRS = (
+    "src/pentesting-cloud/aws-security",
+    "src/pentesting-cloud/gcp-security",
+    "src/pentesting-cloud/azure-security",
+    "src/pentesting-cloud/kubernetes-security",
+    "src/pentesting-cloud/docker-security",
+    "src/pentesting-cloud/ci-cd-security",
 )
 SIGMA_SPARSE_DIRS = (
     "rules/web",
@@ -134,7 +176,7 @@ _LATERAL_CLASS_HINTS: list[tuple[re.Pattern[str], str]] = [
     (
         re.compile(
             r"privilege escalation|authorization|access control|sudo|suid|capabilities|uac|rbac|acl|"
-            r"bypass uac|impersonat|lateral movement|defense evasion|persistence",
+            r"bypass uac|impersonat|lateral movement|defense evasion|persistence|iam",
             re.I,
         ),
         "ACL",
@@ -161,7 +203,7 @@ _LATERAL_CLASS_HINTS: list[tuple[re.Pattern[str], str]] = [
     (
         re.compile(
             r"\bxxe\b|xml external|request smuggling|crlf|header injection|ldap injection|xpath injection|"
-            r"graphql|parameter pollution|prototype pollution|http/2|websocket",
+            r"graphql|parameter pollution|prototype pollution|http/2|websocket|prompt injection",
             re.I,
         ),
         "INJ",
@@ -170,7 +212,7 @@ _LATERAL_CLASS_HINTS: list[tuple[re.Pattern[str], str]] = [
     (
         re.compile(
             r"misconfiguration|cors|cache poisoning|subdomain takeover|hardening|headers|docker|kubernetes|"
-            r"aws|azure|gcp|iam|s3|cloud|dns|smb|ssh|ftp|snmp|logging|siem|proxy",
+            r"aws|azure|gcp|s3|cloud|dns|smb|ssh|ftp|snmp|logging|siem|proxy",
             re.I,
         ),
         "CONF",
@@ -202,7 +244,6 @@ def infer_class_id(*texts: str | None) -> str | None:
 
 def _clean_text(text: str) -> str:
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    # Strip mdBook / GitBook boilerplate & raw HTML image/figure tags
     text = re.sub(r"\{\{#include[^}]*\}\}", "", text)
     text = re.sub(r"<figure[\s\S]*?</figure>", "", text, flags=re.I)
     text = re.sub(r"<!--[\s\S]*?-->", "", text)
@@ -219,7 +260,7 @@ def _truncate_clean(text: str, limit: int = MAX_CHUNK_CHARS) -> str:
         cut = text.rfind(" ", int(limit * 0.75), limit - 4)
     if cut <= 0:
         cut = limit - 4
-    return text[:cut].rstrip() + "\n…"
+    return text[:cut].rstrip() + "\n..."
 
 
 def chunk_markdown_fence_aware(
@@ -235,7 +276,6 @@ def chunk_markdown_fence_aware(
     if len(text) < min_chars:
         return []
 
-    # Strip leading YAML frontmatter if present
     if text.startswith("---\n"):
         end_fm = text.find("\n---\n", 4)
         if end_fm != -1:
@@ -265,7 +305,6 @@ def chunk_markdown_fence_aware(
             out.append((sec_path, anchor, body))
             return
 
-        # Split large section along blank-line or line boundaries without breaking fenced blocks mid-line
         pos = 0
         n = len(body)
         part_idx = 1
@@ -340,34 +379,9 @@ def _replace_source_rows(
     run: Any,
     *,
     batch_size: int = 200,
-) -> int:
-    """Idempotently replace all `techniques` rows for one `source` in small WAL transactions."""
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        conn.execute("DELETE FROM techniques WHERE source = ?", (source,))
-        conn.execute("COMMIT")
-    except BaseException:
-        conn.execute("ROLLBACK")
-        raise
-
-    ins_sql = """
-        INSERT INTO techniques (source, topic, class_id, path, text, url)
-        VALUES (?, ?, ?, ?, ?, ?)
-    """
-    for start in range(0, len(rows), batch_size):
-        batch = rows[start : start + batch_size]
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            conn.executemany(ins_sql, batch)
-            conn.execute("COMMIT")
-        except BaseException:
-            conn.execute("ROLLBACK")
-            raise
-        run.items_attempted += len(batch)
-        run.items_succeeded += len(batch)
-        run.last_cursor = f"{source}:{start + len(batch)}"
-        run.flush()
-    return len(rows)
+) -> dict[str, int]:
+    """Incrementally sync `techniques` rows for one `source` preserving stable row IDs & embeddings."""
+    return sync_techniques_source(conn, source, rows, run, batch_size=batch_size)
 
 
 # ---------------------------------------------------------------------------
@@ -379,8 +393,9 @@ def _fetch_mitre_attack(client: httpx.Client) -> list[tuple[str, str, str | None
     seen_ext: set[str] = set()
 
     for domain, url in ATTACK_URLS:
-        resp = client.get(url, timeout=60.0)
-        resp.raise_for_status()
+        resp, _ = resilient_http_get(client, url, use_cache=False, timeout=60.0)
+        if resp is None:
+            continue
         bundle = resp.json()
         objs = bundle.get("objects") or []
 
@@ -458,25 +473,16 @@ def _fetch_mitre_attack(client: httpx.Client) -> list[tuple[str, str, str | None
 
 
 # ---------------------------------------------------------------------------
-# 2. MITRE CWE (Official XML ZIP)
+# 2. MITRE CWE (Official XML ZIP, defusedxml)
 # ---------------------------------------------------------------------------
-def _xml_text(elem: ET.Element | None) -> str:
+def _xml_text(elem: Element | None) -> str:
     if elem is None:
         return ""
     return re.sub(r"\s+", " ", "".join(elem.itertext())).strip()
 
 
-def _fetch_mitre_cwe(client: httpx.Client) -> list[tuple[str, str, str | None, str, str, str]]:
+def _parse_mitre_cwe_xml(raw_xml: bytes) -> list[tuple[str, str, str | None, str, str, str]]:
     source = "MITRE-CWE"
-    resp = client.get(CWE_ZIP_URL, timeout=60.0)
-    resp.raise_for_status()
-
-    with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
-        xml_names = [n for n in zf.namelist() if n.endswith(".xml")]
-        if not xml_names:
-            return []
-        raw_xml = zf.read(xml_names[0])
-
     root = _safe_xml_fromstring(raw_xml)
     ns_match = re.match(r"\{([^}]+)\}", root.tag)
     ns = f"{{{ns_match.group(1)}}}" if ns_match else ""
@@ -548,15 +554,33 @@ def _fetch_mitre_cwe(client: httpx.Client) -> list[tuple[str, str, str | None, s
     return rows
 
 
-# ---------------------------------------------------------------------------
-# 3. MITRE CAPEC (Official XML)
-# ---------------------------------------------------------------------------
-def _fetch_mitre_capec(client: httpx.Client) -> list[tuple[str, str, str | None, str, str, str]]:
-    source = "MITRE-CAPEC"
-    resp = client.get(CAPEC_XML_URL, timeout=60.0)
-    resp.raise_for_status()
+def _fetch_mitre_cwe(
+    client: httpx.Client,
+    *,
+    conn: sqlite3.Connection | None = None,
+    use_cache: bool = True,
+) -> tuple[list[tuple[str, str, str | None, str, str, str]], httpx.Response | None, bool]:
+    resp, not_mod = resilient_http_get(
+        client, CWE_ZIP_URL, conn=conn, cache_key="lateral:mitre_cwe", use_cache=use_cache, timeout=60.0
+    )
+    if not_mod or resp is None:
+        return [], None, True
 
-    root = _safe_xml_fromstring(resp.content)
+    with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+        xml_names = [n for n in zf.namelist() if n.endswith(".xml")]
+        if not xml_names:
+            return [], resp, False
+        raw_xml = zf.read(xml_names[0])
+
+    return _parse_mitre_cwe_xml(raw_xml), resp, False
+
+
+# ---------------------------------------------------------------------------
+# 3. MITRE CAPEC (Official XML, defusedxml, FIXED `<Entry_ID>` child parsing!)
+# ---------------------------------------------------------------------------
+def _parse_mitre_capec_xml(raw_xml: bytes) -> list[tuple[str, str, str | None, str, str, str]]:
+    source = "MITRE-CAPEC"
+    root = _safe_xml_fromstring(raw_xml)
     ns_match = re.match(r"\{([^}]+)\}", root.tag)
     ns = f"{{{ns_match.group(1)}}}" if ns_match else ""
     class_names = {cid: cname for cid, cname, _ in CLASSES}
@@ -589,11 +613,19 @@ def _fetch_mitre_capec(client: httpx.Client) -> list[tuple[str, str, str | None,
             for rw in ap.findall(f"{ns}Related_Weaknesses/{ns}Related_Weakness")
             if rw.attrib.get("CWE_ID")
         ][:10]
-        attack_links = [
-            f"T{tm.attrib['Entry_ID']}"
-            for tm in ap.findall(f"{ns}Taxonomy_Mappings/{ns}Taxonomy_Mapping")
-            if "attack" in (tm.attrib.get("Taxonomy_Name") or "").lower() and tm.attrib.get("Entry_ID")
-        ][:6]
+
+        # FIX: In MITRE CAPEC XML, `<Entry_ID>` is a child element under `<Taxonomy_Mapping>`
+        # (with attribute fallback for older synthetic fixtures).
+        attack_links: list[str] = []
+        for tm in ap.findall(f"{ns}Taxonomy_Mappings/{ns}Taxonomy_Mapping"):
+            if "attack" not in (tm.attrib.get("Taxonomy_Name") or "").lower():
+                continue
+            eid = _xml_text(tm.find(f"{ns}Entry_ID")) or (tm.attrib.get("Entry_ID") or "").strip()
+            if eid:
+                norm_id = eid.upper() if eid.upper().startswith("T") else f"T{eid}"
+                if norm_id not in attack_links:
+                    attack_links.append(norm_id)
+        attack_links = attack_links[:10]
 
         parts = [f"# CAPEC-{aid}: {name}"]
         meta_bits = [b for b in (f"Severity: {severity}" if severity else "", f"Likelihood: {likelihood}" if likelihood else "") if b]
@@ -621,6 +653,20 @@ def _fetch_mitre_capec(client: httpx.Client) -> list[tuple[str, str, str | None,
         rows.append((source, topic, cls, f"CAPEC-{aid}: {name}", body, url))
 
     return rows
+
+
+def _fetch_mitre_capec(
+    client: httpx.Client,
+    *,
+    conn: sqlite3.Connection | None = None,
+    use_cache: bool = True,
+) -> tuple[list[tuple[str, str, str | None, str, str, str]], httpx.Response | None, bool]:
+    resp, not_mod = resilient_http_get(
+        client, CAPEC_XML_URL, conn=conn, cache_key="lateral:mitre_capec", use_cache=use_cache, timeout=60.0
+    )
+    if not_mod or resp is None:
+        return [], None, True
+    return _parse_mitre_capec_xml(resp.content), resp, False
 
 
 # ---------------------------------------------------------------------------
@@ -658,7 +704,6 @@ def _fetch_owasp_wstg(tmp_root: Path) -> list[tuple[str, str, str | None, str, s
     doc_dir = work / "document"
     rows: list[tuple[str, str, str | None, str, str, str]] = []
 
-    # Support both current `document/05-..17-*` layout and legacy `document/4-Web_Application_Security_Testing`
     test_dirs = [
         d
         for d in sorted(doc_dir.iterdir())
@@ -695,7 +740,7 @@ def _fetch_owasp_wstg(tmp_root: Path) -> list[tuple[str, str, str | None, str, s
 
 
 # ---------------------------------------------------------------------------
-# 6. GTFOBins (`_gtfobins/*`: YAML frontmatter files without .md extension!)
+# 6. GTFOBins (`_gtfobins/*`)
 # ---------------------------------------------------------------------------
 def _gtfobins_topic_and_class(funcs: list[str]) -> tuple[str, str]:
     fset = {f.lower() for f in funcs}
@@ -719,7 +764,6 @@ def _fetch_gtfobins(tmp_root: Path) -> list[tuple[str, str, str | None, str, str
         if not f.is_file() or f.name.startswith("."):
             continue
         raw = f.read_text(encoding="utf-8", errors="replace")
-        # Extract YAML document between leading `---` markers (or full file)
         yaml_body = raw
         if raw.startswith("---"):
             parts = raw.split("---", 2)
@@ -817,7 +861,7 @@ def _fetch_lolbas(tmp_root: Path) -> list[tuple[str, str, str | None, str, str, 
 
 
 # ---------------------------------------------------------------------------
-# 8. HackTricks (strictly sparse clone of high-signal `.md` subdirs)
+# 8. HackTricks (sparse clone of high-signal `.md` subdirs)
 # ---------------------------------------------------------------------------
 def _fetch_hacktricks(tmp_root: Path, max_total_rows: int = 2000) -> list[tuple[str, str, str | None, str, str, str]]:
     source = "HackTricks"
@@ -838,7 +882,6 @@ def _fetch_hacktricks(tmp_root: Path, max_total_rows: int = 2000) -> list[tuple[
         if not sub_dir.exists():
             continue
         dir_rows = 0
-        # Sort by file size descending-ish? Better: deterministic sorted path, preferring real guides over tiny stubs
         md_files = sorted(
             p
             for p in sub_dir.rglob("*.md")
@@ -852,7 +895,6 @@ def _fetch_hacktricks(tmp_root: Path, max_total_rows: int = 2000) -> list[tuple[
                 break
             rel = md.relative_to(work).as_posix()
             raw = md.read_text(encoding="utf-8", errors="replace")
-            # Derive clean human path from relative path under rel_root
             sub_rel = md.relative_to(sub_dir).with_suffix("").as_posix()
             if sub_rel.lower().endswith("/readme"):
                 sub_rel = sub_rel[:-7]
@@ -875,7 +917,7 @@ def _fetch_hacktricks(tmp_root: Path, max_total_rows: int = 2000) -> list[tuple[
 
 
 # ---------------------------------------------------------------------------
-# 9. SigmaHQ Detection Rules (sparse web/cloud/application/network/identity)
+# 9. SigmaHQ Detection Rules
 # ---------------------------------------------------------------------------
 def _fetch_sigmahq(tmp_root: Path, max_total_rows: int = 1200) -> list[tuple[str, str, str | None, str, str, str]]:
     source = "SigmaHQ"
@@ -899,7 +941,6 @@ def _fetch_sigmahq(tmp_root: Path, max_total_rows: int = 1200) -> list[tuple[str
                 continue
 
             level = str(doc.get("level") or "medium").strip().lower()
-            # Keep ALL critical & high rules across all 5 domains + medium web/cloud rules
             if level not in ("critical", "high") and not (level == "medium" and domain in ("Web", "Cloud")):
                 continue
 
@@ -930,29 +971,36 @@ def _fetch_sigmahq(tmp_root: Path, max_total_rows: int = 1200) -> list[tuple[str
             url = f"{SIGMA_REPO}/blob/master/" + "/".join(urllib.parse.quote(s, safe="") for s in rel.split("/"))
             candidates.append((level_rank.get(level, 0), f"Sigma / {domain}", cls, f"[{level}] {title}", body, url))
 
-    # Highest severity first, then deterministic path order
     candidates.sort(key=lambda x: (-x[0], x[1], x[3]))
     return [(source, topic, cls, path, body, url) for _, topic, cls, path, body, url in candidates[:max_total_rows]]
 
 
 # ---------------------------------------------------------------------------
-# 10. Exploit-DB (CVE-linked to our `cves` table + verified modern webapps/remote)
+# 10. Exploit-DB
 # ---------------------------------------------------------------------------
 def _fetch_exploitdb(
     client: httpx.Client,
     known_cves: set[str],
     *,
+    conn: sqlite3.Connection | None = None,
+    use_cache: bool = True,
     max_supplemental: int = 800,
-) -> list[tuple[str, str, str | None, str, str, str]]:
+) -> tuple[list[tuple[str, str, str | None, str, str, str]], httpx.Response | None, bool]:
     source = "Exploit-DB"
     csv_text: str | None = None
+    last_resp: httpx.Response | None = None
     last_err: Exception | None = None
     for url in EXPLOITDB_URLS:
         try:
-            r = client.get(url, timeout=60.0)
-            r.raise_for_status()
-            csv_text = r.text
-            break
+            r, not_mod = resilient_http_get(
+                client, url, conn=conn, cache_key="lateral:exploitdb", use_cache=use_cache, timeout=60.0
+            )
+            if not_mod:
+                return [], None, True
+            if r is not None:
+                csv_text = r.text
+                last_resp = r
+                break
         except Exception as exc:
             last_err = exc
     if csv_text is None:
@@ -1023,21 +1071,242 @@ def _fetch_exploitdb(
         else:
             supp_candidates.append((pub, row))
 
-    # Newest verified webapps/remote supplemental exploits first
     supp_candidates.sort(key=lambda x: x[0], reverse=True)
-    return matched_rows + [r for _, r in supp_candidates[:max_supplemental]]
+    return matched_rows + [r for _, r in supp_candidates[:max_supplemental]], last_resp, False
+
+
+# ---------------------------------------------------------------------------
+# 11-16. Opt-In Extended Profile Corpora (Cloud, Blue, Full)
+# ---------------------------------------------------------------------------
+def _fetch_hacktricks_cloud(tmp_root: Path, max_total_rows: int = 1200) -> list[tuple[str, str, str | None, str, str, str]]:
+    source = "HackTricks-Cloud"
+    work = tmp_root / "hacktricks-cloud"
+    _git_sparse_clone(HACKTRICKS_CLOUD_REPO, work, HACKTRICKS_CLOUD_SPARSE_DIRS)
+
+    rows: list[tuple[str, str, str | None, str, str, str]] = []
+    for rel_root in HACKTRICKS_CLOUD_SPARSE_DIRS:
+        sub_dir = work / rel_root
+        if not sub_dir.exists():
+            continue
+        provider = rel_root.rsplit("/", 1)[-1].replace("-", " ").title()
+        topic = f"HackTricks Cloud / {provider}"
+        for md in sorted(sub_dir.rglob("*.md")):
+            if len(rows) >= max_total_rows:
+                break
+            if not md.is_file() or md.name.lower() == "summary.md" or md.stat().st_size < 300:
+                continue
+            rel = md.relative_to(work).as_posix()
+            raw = md.read_text(encoding="utf-8", errors="replace")
+            guide = md.relative_to(sub_dir).with_suffix("").as_posix().replace("/", " / ").replace("-", " ").strip()
+            chunks = chunk_markdown_fence_aware(raw, fallback_path=guide, max_chars=MAX_CHUNK_CHARS, min_chars=160, max_chunks=3)
+            if not chunks:
+                continue
+            cls = infer_class_id(guide, provider, chunks[0][2][:400]) or "CONF"
+            base_url = f"{HACKTRICKS_CLOUD_REPO}/blob/main/" + "/".join(urllib.parse.quote(s, safe="") for s in rel.split("/"))
+            for sec_path, anchor, body in chunks:
+                if len(rows) >= max_total_rows:
+                    break
+                url = f"{base_url}#{anchor}" if anchor else base_url
+                rows.append((source, topic, cls, f"{guide} > {sec_path}" if sec_path != guide else guide, body, url))
+    return rows
+
+
+def _fetch_stratus_red_team(tmp_root: Path) -> list[tuple[str, str, str | None, str, str, str]]:
+    source = "Stratus-Red-Team"
+    work = tmp_root / "stratus"
+    _git_sparse_clone(STRATUS_REPO, work, ("docs/attack-techniques",))
+    adir = work / "docs" / "attack-techniques"
+    rows: list[tuple[str, str, str | None, str, str, str]] = []
+    if not adir.exists():
+        return rows
+    for md in sorted(adir.rglob("*.md")):
+        if md.name.lower() in ("index.md", "list.md", "readme.md"):
+            continue
+        rel = md.relative_to(work).as_posix()
+        raw = md.read_text(encoding="utf-8", errors="replace")
+        platform = md.parent.name.upper()
+        stem = md.stem.replace("-", " ").strip()
+        chunks = chunk_markdown_fence_aware(raw, fallback_path=stem, max_chars=MAX_CHUNK_CHARS, min_chars=140, max_chunks=3)
+        if not chunks:
+            continue
+        cls = infer_class_id(stem, platform, chunks[0][2][:400]) or "ACL"
+        topic = f"Stratus Red Team / {platform}"
+        base_url = f"{STRATUS_REPO}/blob/main/" + "/".join(urllib.parse.quote(s, safe="") for s in rel.split("/"))
+        for sec_path, anchor, body in chunks:
+            url = f"{base_url}#{anchor}" if anchor else base_url
+            rows.append((source, topic, cls, f"{stem} > {sec_path}" if sec_path != stem else stem, body, url))
+    return rows
+
+
+def _fetch_cisa_csa(tmp_root: Path, max_rows: int = 400) -> list[tuple[str, str, str | None, str, str, str]]:
+    source = "CISA-CSA"
+    work = tmp_root / "cisa-csaf"
+    _git_sparse_clone(CISA_CSAF_REPO, work, ("csaf_files/advisory/white",))
+    adir = work / "csaf_files" / "advisory" / "white"
+    rows: list[tuple[str, str, str | None, str, str, str]] = []
+    if not adir.exists():
+        return rows
+    json_files = sorted(adir.rglob("*.json"), reverse=True)
+    for jf in json_files:
+        if len(rows) >= max_rows:
+            break
+        try:
+            doc = json.loads(jf.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        dmeta = doc.get("document") if isinstance(doc.get("document"), dict) else {}
+        title = str(dmeta.get("title") or jf.stem).strip()
+        tracking = dmeta.get("tracking") if isinstance(dmeta.get("tracking"), dict) else {}
+        adv_id = str(tracking.get("id") or jf.stem).strip()
+        notes = [str(n.get("text") or "").strip() for n in (dmeta.get("notes") or []) if isinstance(n, dict) and n.get("text")]
+        cves = sorted({str(v.get("cve")).upper() for v in (doc.get("vulnerabilities") or []) if isinstance(v, dict) and v.get("cve")})
+        lines = [f"# {adv_id}: {title}"]
+        if cves:
+            lines.append("CVEs: " + ", ".join(cves[:15]))
+        if notes:
+            lines.append("\n\n".join(notes[:3])[:1600])
+        body = _truncate_clean("\n\n".join(lines), MAX_CHUNK_CHARS)
+        if len(body) < 80:
+            continue
+        cls = infer_class_id(title, body[:500]) or "CONF"
+        rel = jf.relative_to(work).as_posix()
+        url = f"{CISA_CSAF_REPO}/blob/develop/" + "/".join(urllib.parse.quote(s, safe="") for s in rel.split("/"))
+        rows.append((source, "CISA / Cybersecurity Advisories", cls, f"{adv_id}: {title[:120]}", body, url))
+    return rows
+
+
+def _fetch_owasp_standards(tmp_root: Path) -> list[tuple[str, str, str | None, str, str, str]]:
+    """Ingest openly licensed OWASP ASVS, OWASP API Security Top 10, and OWASP LLM Top 10."""
+    source = "OWASP-Standards"
+    rows: list[tuple[str, str, str | None, str, str, str]] = []
+    specs = (
+        ("asvs", OWASP_ASVS_REPO, ("5.0/en", "4.0/en"), "OWASP / ASVS"),
+        ("api", OWASP_API_REPO, ("editions/2023/en",), "OWASP / API Security Top 10"),
+        ("llm", OWASP_LLM_REPO, ("2_0_vulns",), "OWASP / LLM Top 10"),
+    )
+    for key, repo, sparse, topic in specs:
+        work = tmp_root / f"owasp-{key}"
+        try:
+            _git_sparse_clone(repo, work, sparse)
+        except Exception:
+            continue
+        for md in sorted(work.rglob("*.md")):
+            if md.name.lower() in ("readme.md", "summary.md", "license.md") or md.stat().st_size < 250:
+                continue
+            rel = md.relative_to(work).as_posix()
+            raw = md.read_text(encoding="utf-8", errors="replace")
+            stem = md.stem.replace("-", " ").replace("_", " ").strip()
+            chunks = chunk_markdown_fence_aware(raw, fallback_path=stem, max_chars=MAX_CHUNK_CHARS, min_chars=140, max_chunks=4)
+            if not chunks:
+                continue
+            cls = infer_class_id(stem, chunks[0][2][:400])
+            base_url = f"{repo}/blob/master/" + "/".join(urllib.parse.quote(s, safe="") for s in rel.split("/"))
+            for sec_path, anchor, body in chunks:
+                url = f"{base_url}#{anchor}" if anchor else base_url
+                rows.append((source, topic, cls, f"{stem} > {sec_path}" if sec_path != stem else stem, body, url))
+    return rows
+
+
+def _fetch_metasploit_metadata(
+    client: httpx.Client,
+    known_cves: set[str],
+    *,
+    conn: sqlite3.Connection | None = None,
+    use_cache: bool = True,
+    max_rows: int = 1200,
+) -> tuple[list[tuple[str, str, str | None, str, str, str]], httpx.Response | None, bool]:
+    source = "Metasploit-Metadata"
+    resp, not_mod = resilient_http_get(
+        client,
+        METASPLOIT_METADATA_URL,
+        conn=conn,
+        cache_key="lateral:metasploit_meta",
+        use_cache=use_cache,
+        timeout=60.0,
+    )
+    if not_mod or resp is None:
+        return [], None, True
+    data = resp.json()
+    if not isinstance(data, dict):
+        return [], resp, False
+
+    matched: list[tuple[str, str, str | None, str, str, str]] = []
+    supp: list[tuple[int, tuple[str, str, str | None, str, str, str]]] = []
+    for mod_key, mod in sorted(data.items()):
+        if not isinstance(mod, dict):
+            continue
+        fullname = str(mod.get("fullname") or mod_key).strip()
+        name = str(mod.get("name") or fullname).strip()
+        desc = str(mod.get("description") or "").strip()
+        mtype = str(mod.get("type") or "exploit").strip()
+        rank = int(mod.get("rank") or 0)
+        refs = [str(r) for r in (mod.get("references") or []) if r]
+        cves = sorted({m.upper() for r in refs for m in _CVE_RE.findall(r)})
+        matched_cves = [c for c in cves if c in known_cves]
+        if not matched_cves and (mtype != "exploit" or rank < 500):
+            continue
+        lines = [
+            f"# Metasploit [{mtype}]: {name}",
+            f"Module: `{fullname}` | Rank: {rank} | Disclosure: {mod.get('disclosure_date') or 'n/a'}",
+        ]
+        if matched_cves:
+            lines.append("Matched Boresight CVEs: " + ", ".join(matched_cves))
+        elif cves:
+            lines.append("CVEs: " + ", ".join(cves))
+        if desc:
+            lines.append(desc[:1400])
+        body = _truncate_clean("\n\n".join(lines), MAX_CHUNK_CHARS)
+        cls = infer_class_id(name, desc[:400], fullname) or "RCE"
+        row = (
+            source,
+            f"Metasploit / {mtype.title()}",
+            cls,
+            f"{fullname}: {name[:100]}",
+            body,
+            f"https://github.com/rapid7/metasploit-framework/blob/master/modules/{fullname}.rb",
+        )
+        if matched_cves:
+            matched.append(row)
+        else:
+            supp.append((rank, row))
+
+    supp.sort(key=lambda x: -x[0])
+    return (matched + [r for _, r in supp])[:max_rows], resp, False
 
 
 # ---------------------------------------------------------------------------
 # Orchestrator
 # ---------------------------------------------------------------------------
+_GIT_SOURCE_REPOS: dict[str, str] = {
+    "OWASP-CheatSheets": OWASP_CS_REPO,
+    "OWASP-WSTG": OWASP_WSTG_REPO,
+    "GTFOBins": GTFOBINS_REPO,
+    "LOLBAS": LOLBAS_REPO,
+    "HackTricks": HACKTRICKS_REPO,
+    "SigmaHQ": SIGMA_REPO,
+    "HackTricks-Cloud": HACKTRICKS_CLOUD_REPO,
+    "Stratus-Red-Team": STRATUS_REPO,
+    "CISA-CSA": CISA_CSAF_REPO,
+}
+
+
 def ingest_lateral(
     db_path: Path | str = DEFAULT_DB_PATH,
     *,
     sources: list[str] | None = None,
+    profile: str = "core",
+    force: bool = False,
 ) -> dict[str, Any]:
-    """Ingest all (or selected) lateral complementary infosec sources cleanly into `techniques`."""
-    selected = list(ALL_LATERAL_SOURCES) if not sources else [s for s in ALL_LATERAL_SOURCES if s in sources]
+    """Ingest selected lateral infosec sources (or profile: core|cloud|blue|full) incrementally."""
+    if sources:
+        selected = [s for s in ALL_LATERAL_SOURCES if s in sources]
+    else:
+        prof = profile.strip().lower()
+        if prof not in LATERAL_PROFILES:
+            raise ValueError(f"Unknown lateral profile {profile!r}; valid: {tuple(LATERAL_PROFILES.keys())}")
+        selected = list(LATERAL_PROFILES[prof])
     if not selected:
         raise ValueError(f"No valid lateral sources selected; valid: {ALL_LATERAL_SOURCES}")
 
@@ -1045,50 +1314,160 @@ def ingest_lateral(
     results: dict[str, Any] = {}
     errors: dict[str, str] = {}
     total_inserted = 0
+    any_mutated = False
 
     tmp_ctx = tempfile.TemporaryDirectory(prefix="boresight-lateral-")
     tmp_root = Path(tmp_ctx.name)
     try:
+        ensure_ingest_schema(conn)
         known_cves = {r[0].upper() for r in conn.execute("SELECT id FROM cves").fetchall()}
 
         with httpx.Client(timeout=45.0, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as client:
-            fetchers: dict[str, Any] = {
-                "MITRE-ATTACK": lambda: _fetch_mitre_attack(client),
-                "MITRE-CWE": lambda: _fetch_mitre_cwe(client),
-                "MITRE-CAPEC": lambda: _fetch_mitre_capec(client),
-                "OWASP-CheatSheets": lambda: _fetch_owasp_cheatsheets(tmp_root),
-                "OWASP-WSTG": lambda: _fetch_owasp_wstg(tmp_root),
-                "GTFOBins": lambda: _fetch_gtfobins(tmp_root),
-                "LOLBAS": lambda: _fetch_lolbas(tmp_root),
-                "HackTricks": lambda: _fetch_hacktricks(tmp_root),
-                "SigmaHQ": lambda: _fetch_sigmahq(tmp_root),
-                "Exploit-DB": lambda: _fetch_exploitdb(client, known_cves),
-            }
-
             for src_name in selected:
-                print(f"[lateral] Fetching & ingesting {src_name}...", flush=True)
+                print(f"[lateral] Checking & ingesting {src_name}...", flush=True)
                 try:
-                    with track_fetch_run(conn, f"lateral:{src_name}", config={"source": src_name}) as run:
-                        rows = fetchers[src_name]()
-                        n = _replace_source_rows(conn, src_name, rows, run)
+                    if src_name == "Nuclei-Checks":
+                        nc_res = ingest_nuclei_checks(db_path, force=force)
+                        results[src_name] = nc_res
+                        if not nc_res.get("not_modified"):
+                            any_mutated = True
+                            total_inserted += int(nc_res.get("rows") or 0)
+                        continue
+
+                    # Git ls-remote short-circuit for unchanged git-backed corpora
+                    git_repo = _GIT_SOURCE_REPOS.get(src_name)
+                    remote_sha: str | None = None
+                    if git_repo:
+                        unchanged, remote_sha = is_git_repo_unchanged(
+                            conn,
+                            f"lateral:{src_name}",
+                            git_repo,
+                            require_rows_sql="SELECT COUNT(*) FROM techniques WHERE source = ?",
+                            require_rows_params=(src_name,),
+                            force=force,
+                        )
+                        if unchanged:
+                            cur_cnt = int(
+                                conn.execute(
+                                    "SELECT COUNT(*) FROM techniques WHERE source = ?", (src_name,)
+                                ).fetchone()[0]
+                            )
+                            results[src_name] = {"rows": cur_cnt, "not_modified": True, "git_sha": remote_sha}
+                            print(f"  -> {src_name}: unchanged at {remote_sha[:10]} ({cur_cnt} rows)", flush=True)
+                            continue
+
+                    has_rows = int(
+                        conn.execute("SELECT COUNT(*) FROM techniques WHERE source = ?", (src_name,)).fetchone()[0]
+                    ) > 0
+                    use_http_cache = (not force) and has_rows
+
+                    with track_fetch_run(conn, f"lateral:{src_name}", config={"source": src_name, "profile": profile}) as run:
+                        http_resp: httpx.Response | None = None
+                        http_cache_key: str | None = None
+                        not_mod = False
+
+                        if src_name == "MITRE-ATTACK":
+                            rows = _fetch_mitre_attack(client)
+                        elif src_name == "MITRE-CWE":
+                            rows, http_resp, not_mod = _fetch_mitre_cwe(client, conn=conn, use_cache=use_http_cache)
+                            http_cache_key = "lateral:mitre_cwe"
+                        elif src_name == "MITRE-CAPEC":
+                            rows, http_resp, not_mod = _fetch_mitre_capec(client, conn=conn, use_cache=use_http_cache)
+                            http_cache_key = "lateral:mitre_capec"
+                        elif src_name == "OWASP-CheatSheets":
+                            rows = _fetch_owasp_cheatsheets(tmp_root)
+                        elif src_name == "OWASP-WSTG":
+                            rows = _fetch_owasp_wstg(tmp_root)
+                        elif src_name == "GTFOBins":
+                            rows = _fetch_gtfobins(tmp_root)
+                        elif src_name == "LOLBAS":
+                            rows = _fetch_lolbas(tmp_root)
+                        elif src_name == "HackTricks":
+                            rows = _fetch_hacktricks(tmp_root)
+                        elif src_name == "SigmaHQ":
+                            rows = _fetch_sigmahq(tmp_root)
+                        elif src_name == "Exploit-DB":
+                            rows, http_resp, not_mod = _fetch_exploitdb(
+                                client, known_cves, conn=conn, use_cache=use_http_cache
+                            )
+                            http_cache_key = "lateral:exploitdb"
+                        elif src_name == "HackTricks-Cloud":
+                            rows = _fetch_hacktricks_cloud(tmp_root)
+                        elif src_name == "Stratus-Red-Team":
+                            rows = _fetch_stratus_red_team(tmp_root)
+                        elif src_name == "CISA-CSA":
+                            rows = _fetch_cisa_csa(tmp_root)
+                        elif src_name == "OWASP-Standards":
+                            rows = _fetch_owasp_standards(tmp_root)
+                        elif src_name == "Metasploit-Metadata":
+                            rows, http_resp, not_mod = _fetch_metasploit_metadata(
+                                client, known_cves, conn=conn, use_cache=use_http_cache
+                            )
+                            http_cache_key = "lateral:metasploit_meta"
+                        else:
+                            continue
+
+                        if not_mod:
+                            cur_cnt = int(
+                                conn.execute(
+                                    "SELECT COUNT(*) FROM techniques WHERE source = ?", (src_name,)
+                                ).fetchone()[0]
+                            )
+                            results[src_name] = {"rows": cur_cnt, "not_modified": True}
+                            print(f"  -> {src_name}: 304 Not Modified ({cur_cnt} rows)", flush=True)
+                            continue
+
+                        sync_stats = _replace_source_rows(conn, src_name, rows, run)
+                        if git_repo:
+                            save_git_head(conn, f"lateral:{src_name}", remote_sha)
+                        if http_resp is not None and http_cache_key:
+                            save_http_cache_headers(conn, http_cache_key, http_resp)
+
                         topics = len({r[1] for r in rows})
                         with_cls = sum(1 for r in rows if r[2] is not None)
-                        results[src_name] = {"rows": n, "topics": topics, "with_class_id": with_cls}
-                        total_inserted += n
-                        print(f"  -> {src_name}: {n} rows across {topics} topics ({with_cls} class-mapped)", flush=True)
+                        results[src_name] = {
+                            "rows": sync_stats["total"],
+                            "topics": topics,
+                            "with_class_id": with_cls,
+                            "sync": sync_stats,
+                        }
+                        if sync_stats["inserted"] or sync_stats["updated"] or sync_stats["deleted"]:
+                            any_mutated = True
+                        total_inserted += sync_stats["total"]
+                        print(
+                            f"  -> {src_name}: {sync_stats['total']} rows "
+                            f"(+{sync_stats['inserted']} ~{sync_stats['updated']} ={sync_stats['unchanged']} -{sync_stats['deleted']})",
+                            flush=True,
+                        )
                 except Exception as exc:
                     msg = f"{type(exc).__name__}: {exc}"
                     errors[src_name] = msg
                     print(f"  !! {src_name} FAILED (continuing): {msg}", flush=True)
 
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            set_meta(conn, "lateral_at", utc_now_iso())
-            touch_data_at(conn)
-            conn.execute("COMMIT")
-        except BaseException:
-            conn.execute("ROLLBACK")
-            raise
+        # Materialize normalized graph edges (`cwe<->capec`, `capec->attack`, `sigma->attack`, `exploitdb->cve`, etc.)
+        entity_links_summary = materialize_entity_links(conn)
+
+        # Also materialize Metasploit -> CVE links if Metasploit-Metadata is present
+        msf_links: list[tuple[str, str, str, str, str, float]] = []
+        for r in conn.execute(
+            "SELECT id, path, text FROM techniques WHERE source = 'Metasploit-Metadata'"
+        ).fetchall():
+            for cv in set(_CVE_RE.findall(str(r["text"] or ""))):
+                msf_links.append(("metasploit", str(r["id"]), "exploits_cve", "cve", cv.upper(), 1.0))
+        if msf_links:
+            entity_links_summary["Metasploit-Metadata"] = sync_entity_links_for_source(
+                conn, "Metasploit-Metadata", msf_links
+            )
+
+        if any_mutated:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                set_meta(conn, "lateral_at", utc_now_iso())
+                touch_data_at(conn)
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
 
         integrity = verify_db_integrity(conn)
         by_source = [
@@ -1102,9 +1481,12 @@ def ingest_lateral(
         db_mib = round((db_file.stat().st_size + (wal_file.stat().st_size if wal_file.exists() else 0)) / 1048576, 2)
 
         return {
+            "profile": profile,
             "inserted_this_run": total_inserted,
+            "any_mutated": any_mutated,
             "per_source": results,
             "errors": errors,
+            "entity_links": entity_links_summary,
             "techniques_by_source": by_source,
             "techniques_total": sum(x["entries"] for x in by_source),
             "db_mib": db_mib,

@@ -1,11 +1,14 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import Sheet from "@/components/Sheet";
 import { Meter, Sev } from "@/components/Bars";
 import ReceiptChip from "@/components/ReceiptChip";
+import PinToEngagementBtn from "@/components/PinToEngagementBtn";
 import { SkeletonLines } from "@/components/Skeleton";
 import Writeup from "@/components/Writeup";
 import { runTriage } from "@/lib/api";
+import { CVSS31_METRICS, DEFAULT_CVSS31, computeCvss31 } from "@/lib/cvss";
+import type { Cvss31Vector } from "@/lib/cvss";
 import {
   buildTriageDraftFallback,
   copyText,
@@ -14,8 +17,9 @@ import {
   safeSlug,
 } from "@/lib/export";
 import { money, pct } from "@/lib/format";
+import { useSystemHealth } from "@/lib/SystemContext";
 import { CLASSES, SEVERITIES } from "@/lib/taxonomy";
-import type { TriageResponse } from "@/lib/types";
+import type { TriageResponse, TriageTemplate } from "@/lib/types";
 import p from "@/styles/plain.module.css";
 import s from "./TriagePage.module.css";
 
@@ -27,6 +31,14 @@ const EXAMPLE = {
   weakness: "Server-Side Request Forgery (SSRF)",
   severity_claim: "high",
 };
+
+const TEMPLATE_OPTIONS: { id: TriageTemplate; label: string }[] = [
+  { id: "h1", label: "HackerOne" },
+  { id: "bugcrowd", label: "Bugcrowd" },
+  { id: "intigriti", label: "Intigriti" },
+  { id: "jira", label: "Jira Ticket" },
+  { id: "ghsa", label: "GitHub GHSA" },
+];
 
 function riskTone(v: number): "hot" | "amber" | "local" {
   if (v >= 0.65) return "hot";
@@ -50,17 +62,37 @@ function formatBountyRange(b: TriageResponse["estimated_bounty_usd"]): string {
 }
 
 export default function TriagePage() {
+  const { health } = useSystemHealth();
+  const embedderOnly = Boolean(health && health.asmie && !health.asmie.available);
+
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [program, setProgram] = useState("");
   const [weakness, setWeakness] = useState("");
   const [severityClaim, setSeverityClaim] = useState("high");
+  const [template, setTemplate] = useState<TriageTemplate>("h1");
+
+  // Offline CVSS 3.1 vector calculator state
+  const [showCvss, setShowCvss] = useState(false);
+  const [cvssVec, setCvssVec] = useState<Cvss31Vector>(DEFAULT_CVSS31);
+  const cvssCalc = useMemo(() => computeCvss31(cvssVec), [cvssVec]);
+
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [statusNote, setStatusNote] = useState("");
   const [result, setResult] = useState<TriageResponse | null>(null);
   const [activeTab, setActiveTab] = useState<"verdict" | "draft">("verdict");
   const [rawDraftMode, setRawDraftMode] = useState(false);
   const [copiedDraft, setCopiedDraft] = useState(false);
+
+  const updateCvssMetric = (key: keyof Cvss31Vector, val: string) => {
+    const next = { ...cvssVec, [key]: val } as Cvss31Vector;
+    setCvssVec(next);
+    const computed = computeCvss31(next);
+    if (computed.severity !== "none") {
+      setSeverityClaim(computed.severity);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -68,6 +100,7 @@ export default function TriagePage() {
     setLoading(true);
     setError(null);
     setActiveTab("verdict");
+    setStatusNote("Evaluating finding locally...");
     try {
       const res = await runTriage({
         title: title.trim(),
@@ -75,19 +108,35 @@ export default function TriagePage() {
         program: program.trim() || undefined,
         weakness: weakness.trim() || undefined,
         severity_claim: severityClaim || undefined,
+        template,
       });
       setResult(res);
+      setStatusNote(
+        `Triage complete (${res.mode === "deterministic" ? "deterministic heuristics" : "ASMIE LLM"}): duplicate risk ${pct(res.duplicate_risk, 0)}.`,
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Triage request failed");
+      setStatusNote("");
     } finally {
       setLoading(false);
     }
   };
 
+  const isDeterministic = result?.mode === "deterministic" || embedderOnly;
+
   const draftMd = result
     ? result.finding_draft_md?.trim() ||
       buildTriageDraftFallback(
-        { title, description, program, weakness, severity_claim: severityClaim },
+        {
+          title,
+          description,
+          program,
+          weakness,
+          severity_claim: severityClaim,
+          cvss_vector: showCvss ? cvssCalc.vector : undefined,
+          cvss_score: showCvss ? cvssCalc.score : undefined,
+          template,
+        },
         result,
       )
     : "";
@@ -97,19 +146,29 @@ export default function TriagePage() {
     const ok = await copyText(draftMd);
     if (ok) {
       setCopiedDraft(true);
+      setStatusNote("Copied submission draft Markdown to clipboard.");
       window.setTimeout(() => setCopiedDraft(false), 1600);
     }
   };
 
   const handleDownloadDraft = () => {
     if (!draftMd) return;
-    downloadText(`boresight-finding-${safeSlug(program || title)}.md`, draftMd);
+    downloadText(`boresight-finding-${template}-${safeSlug(program || title)}.md`, draftMd);
   };
 
   const handleDownloadJson = () => {
     if (!result) return;
     downloadJson(`boresight-triage-${safeSlug(program || title)}.json`, {
-      input: { title, description, program, weakness, severity_claim: severityClaim },
+      input: {
+        title,
+        description,
+        program,
+        weakness,
+        severity_claim: severityClaim,
+        template,
+        cvss_vector: showCvss ? cvssCalc.vector : undefined,
+        cvss_score: showCvss ? cvssCalc.score : undefined,
+      },
       result,
     });
   };
@@ -122,9 +181,25 @@ export default function TriagePage() {
       <h1>Pre-Report Triage Instrument</h1>
       <p className={p.lede}>
         Score duplicate &amp; informative risk before submitting. Combines local Int8 + BM25 nearest
-        neighbors, historical program rejection rates, bounty quartiles, submission-ready Markdown
-        draft generation, and ASMIE v0.4.0 RFC 8259 JSON-constrained impact analysis.
+        neighbors, historical program rejection rates, bounty quartiles, multi-platform submission
+        drafts, offline CVSS 3.1 scoring, and optional ASMIE v0.4.0 JSON-constrained synthesis.
       </p>
+
+      <span className="srOnly" aria-live="polite">
+        {statusNote}
+      </span>
+
+      {embedderOnly && (
+        <div className={p.plate} data-amber="" role="status">
+          <p>
+            <b>Deterministic Heuristic Triage Mode:</b> Local ASMIE GGUF LLM is not loaded
+            (<code>--embedder-only</code>). Triage still computes full duplicate/informative
+            heuristics, bounty quartiles, program history, OWASP fixes, and submission drafts 100%
+            offline.
+          </p>
+        </div>
+      )}
+
       <div className={p.acts}>
         <button
           type="button"
@@ -137,6 +212,13 @@ export default function TriagePage() {
           }}
         >
           Load Example SSRF Finding
+        </button>
+        <button
+          type="button"
+          aria-pressed={showCvss}
+          onClick={() => setShowCvss((v) => !v)}
+        >
+          {showCvss ? `Hide CVSS 3.1 (${cvssCalc.score.toFixed(1)})` : "CVSS 3.1 Calculator"}
         </button>
       </div>
 
@@ -190,28 +272,80 @@ export default function TriagePage() {
             </div>
           </div>
 
-          <div className={s.field}>
-            <label htmlFor="t-weak">Weakness / Class (optional)</label>
-            <input
-              id="t-weak"
-              list="boresight-classes"
-              value={weakness}
-              onChange={(e) => setWeakness(e.target.value)}
-              placeholder="e.g. Server-Side Request Forgery (SSRF)"
-            />
-            <datalist id="boresight-classes">
-              {CLASSES.map((c) => (
-                <option key={c.id} value={c.name} />
-              ))}
-            </datalist>
+          <div className={s.row2}>
+            <div className={s.field}>
+              <label htmlFor="t-weak">Weakness / Class (optional)</label>
+              <input
+                id="t-weak"
+                list="boresight-classes"
+                value={weakness}
+                onChange={(e) => setWeakness(e.target.value)}
+                placeholder="e.g. Server-Side Request Forgery (SSRF)"
+              />
+              <datalist id="boresight-classes">
+                {CLASSES.map((c) => (
+                  <option key={c.id} value={c.name} />
+                ))}
+              </datalist>
+            </div>
+            <div className={s.field}>
+              <label htmlFor="t-tpl">Submission Draft Template</label>
+              <select
+                id="t-tpl"
+                value={template}
+                onChange={(e) => setTemplate(e.target.value as TriageTemplate)}
+              >
+                {TEMPLATE_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
+          {/* Interactive Offline CVSS 3.1 Calculator */}
+          {showCvss && (
+            <section className={s.cvssBox} aria-label="Offline CVSS 3.1 Base Score Calculator">
+              <div className={s.cvssHead}>
+                <span>CVSS 3.1 BASE CALCULATOR</span>
+                <strong style={{ color: cvssCalc.score >= 7 ? "var(--kev)" : "var(--signal)" }}>
+                  {cvssCalc.score.toFixed(1)} ({cvssCalc.severity.toUpperCase()})
+                </strong>
+              </div>
+              <code className={s.cvssVec}>{cvssCalc.vector}</code>
+              <div className={s.cvssGrid}>
+                {CVSS31_METRICS.map((m) => (
+                  <div key={m.key} className={s.cvssMetric}>
+                    <span>{m.label}</span>
+                    <div className={s.cvssBtns} role="group" aria-label={m.label}>
+                      {m.options.map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          aria-pressed={cvssVec[m.key] === opt.value}
+                          onClick={() => updateCvssMetric(m.key, opt.value)}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
           <button type="submit" className={s.submitBtn} disabled={loading || !title.trim() || !description.trim()}>
-            {loading ? "Evaluating via Local ASMIE + Hybrid Retrieval..." : "Run Pre-Report Triage →"}
+            {loading
+              ? embedderOnly
+                ? "Running Deterministic Local Triage..."
+                : "Evaluating via Local ASMIE + Hybrid Retrieval..."
+              : "Run Pre-Report Triage →"}
           </button>
 
           {error && (
-            <div className={p.plate} data-hot="">
+            <div className={p.plate} data-hot="" role="alert">
               <p>
                 <b>Triage Error:</b> {error}
               </p>
@@ -237,6 +371,16 @@ export default function TriagePage() {
 
           {result && (
             <>
+              {isDeterministic && (
+                <div className={p.plate} data-amber="" style={{ margin: 0 }}>
+                  <p>
+                    <b>Deterministic Verdict:</b> Computed directly from local Int8 vector neighbors,
+                    program closure statistics, bounty quartiles, and OWASP checklists (no LLM GGUF
+                    required).
+                  </p>
+                </div>
+              )}
+
               <div className={s.resultBar}>
                 <div className={s.tabSeg} role="tablist" aria-label="Triage output views">
                   <button
@@ -253,10 +397,18 @@ export default function TriagePage() {
                     aria-selected={activeTab === "draft"}
                     onClick={() => setActiveTab("draft")}
                   >
-                    Submission-Ready Draft (.md)
+                    Submission-Ready Draft ({template.toUpperCase()})
                   </button>
                 </div>
                 <div className={s.exportActions}>
+                  <PinToEngagementBtn
+                    compact
+                    kind="triage"
+                    title={`Triage (${result.predicted_class}): ${title}`}
+                    contentMd={draftMd}
+                    payload={{ input: { title, program, severityClaim, template }, result }}
+                    defaultProgram={program}
+                  />
                   <button type="button" className={s.exportBtn} onClick={handleCopyDraft}>
                     {copiedDraft ? "Copied .md" : "Copy Draft .md"}
                   </button>
@@ -272,7 +424,7 @@ export default function TriagePage() {
               {activeTab === "draft" ? (
                 <section className={s.draftBox}>
                   <div className={s.draftHead}>
-                    <span>SUBMISSION-READY MARKDOWN FINDING DRAFT</span>
+                    <span>SUBMISSION-READY {template.toUpperCase()} FINDING DRAFT</span>
                     <button
                       type="button"
                       className={s.exportBtn}
@@ -332,22 +484,25 @@ export default function TriagePage() {
                     </div>
                   </div>
 
-                  {result.receipt && (
-                    <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-                      <ReceiptChip receipt={result.receipt} />
-                      {result.tok_per_sec && (
-                        <span className={p.badge}>{result.tok_per_sec.toFixed(1)} tok/s</span>
-                      )}
-                      <Link
-                        to={`/analyst?prompt=${encodeURIComponent(`Deep-dive triage & exploitation strengthening plan for: ${title}\n\n${description}`)}${program ? `&program=${encodeURIComponent(program)}` : ""}`}
-                        className={p.badge}
-                        data-tone="signal"
-                        style={{ textDecoration: "none" }}
-                      >
-                        Deep-Dive in Local Workbench →
-                      </Link>
-                    </div>
-                  )}
+                  <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                    {result.receipt && <ReceiptChip receipt={result.receipt} />}
+                    {result.mode && (
+                      <span className={p.badge} data-tone={result.mode === "deterministic" ? "amber" : "local"}>
+                        mode: {result.mode}
+                      </span>
+                    )}
+                    {result.tok_per_sec && (
+                      <span className={p.badge}>{result.tok_per_sec.toFixed(1)} tok/s</span>
+                    )}
+                    <Link
+                      to={`/analyst?prompt=${encodeURIComponent(`Deep-dive triage & exploitation strengthening plan for: ${title}\n\n${description}`)}${program ? `&program=${encodeURIComponent(program)}` : ""}`}
+                      className={p.badge}
+                      data-tone="signal"
+                      style={{ textDecoration: "none" }}
+                    >
+                      Deep-Dive in Local Workbench →
+                    </Link>
+                  </div>
 
                   {(result.verdict_summary || result.rationale) && (
                     <div className={p.plate} data-local="">

@@ -1,18 +1,25 @@
 """OpenAI-compatible 100% local API (`/v1/models`, `/v1/chat/completions`, `/v1/embeddings`).
 
-Supports function/tool calling (`tools`, `tool_choice`, `tool_calls`, `role="tool"`),
-`stop` sequences, `stream_options.include_usage`, and clean SSE disconnect cancellation.
+Supports function/tool calling (`tools`, `tool_choice`, incremental streaming `tool_calls` deltas,
+`role="tool"`), `response_format` (`json_object` & `json_schema`), `max_completion_tokens`,
+`stop` sequences, trailing `stream_options.include_usage` chunk (`choices: []`),
+`encoding_format="base64"` embeddings with exact WordPiece token counts and strict 404 on unknown
+models, thread-safe embedder caching, event-loop offloading, and clean SSE disconnect cancellation.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import functools
+import inspect
 import json
 import threading
 import time
 import uuid
-from typing import Any, AsyncIterator, Dict, List, Optional, Union
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
+import numpy as np
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -25,6 +32,15 @@ from ..engine.embeddings import HybridSearchEngine, OnnxEmbedder
 _MAX_EMBED_ITEMS = 256
 _MAX_EMBED_CHARS = 8_192
 _MAX_PROMPT_CHARS = 32_768
+_MAX_MESSAGES = 64
+_MAX_TOOLS = 32
+_MAX_TOOLS_BYTES = 32 * 1024
+
+
+async def _run_read(request: Request, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    loop = asyncio.get_running_loop()
+    executor = getattr(request.app.state, "read_executor", None)
+    return await loop.run_in_executor(executor, functools.partial(fn, *args, **kwargs))
 
 
 def _resolve_embedder_preset(req_model: str) -> Optional[str]:
@@ -59,6 +75,92 @@ def _openai_finish_reason(fr: str) -> str:
     return "stop"
 
 
+def _validate_tools_bound(tools: Optional[List[Dict[str, Any]]]) -> None:
+    if not tools:
+        return
+    if len(tools) > _MAX_TOOLS:
+        raise HTTPException(status_code=400, detail=f"tools exceeds maximum of {_MAX_TOOLS} items.")
+    raw_sz = len(json.dumps(tools, ensure_ascii=False).encode("utf-8"))
+    if raw_sz > _MAX_TOOLS_BYTES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"tools serialized payload ({raw_sz} bytes) exceeds maximum of {_MAX_TOOLS_BYTES} bytes.",
+        )
+
+
+def _apply_response_format(
+    msgs: List[Dict[str, str]],
+    response_format: Optional[Dict[str, Any]],
+) -> Tuple[List[Dict[str, str]], bool, Optional[Dict[str, Any]]]:
+    """Handle OpenAI `response_format` (`text` | `json_object` | `json_schema`)."""
+    if not response_format:
+        return msgs, False, None
+    rf_type = str(response_format.get("type") or "text").strip().lower()
+    if rf_type == "text":
+        return msgs, False, None
+    if rf_type == "json_object":
+        patched = list(msgs)
+        note = "Return ONLY a valid RFC 8259 JSON object with no markdown code fences."
+        if patched and patched[0]["role"] == "system":
+            if "json" not in patched[0]["content"].lower():
+                patched[0] = {"role": "system", "content": f"{patched[0]['content']}\n\n{note}"}
+        else:
+            patched.insert(0, {"role": "system", "content": note})
+        return patched, True, None
+    if rf_type == "json_schema":
+        js_spec = response_format.get("json_schema")
+        if not isinstance(js_spec, dict) or not isinstance(js_spec.get("schema"), dict):
+            raise HTTPException(
+                status_code=400,
+                detail="response_format.json_schema.schema must be a JSON Schema object.",
+            )
+        schema = js_spec["schema"]
+        schema_str = json.dumps(schema, ensure_ascii=False)[:4096]
+        note = (
+            "Output ONLY a single valid JSON object conforming strictly to this JSON Schema "
+            f"(no markdown fences):\n{schema_str}"
+        )
+        patched = list(msgs)
+        if patched and patched[0]["role"] == "system":
+            patched[0] = {"role": "system", "content": f"{patched[0]['content']}\n\n{note}"}
+        else:
+            patched.insert(0, {"role": "system", "content": note})
+        return patched, True, schema
+    raise HTTPException(
+        status_code=400,
+        detail=f"Unsupported response_format.type '{rf_type}'. Expected 'text', 'json_object', or 'json_schema'.",
+    )
+
+
+def _encode_with_exact_counts(embedder: OnnxEmbedder, texts: Sequence[str]) -> Tuple[np.ndarray, int]:
+    """Encode texts and compute exact WordPiece token counts via encode_with_counts() or tokenizer."""
+    ewc = getattr(embedder, "encode_with_counts", None)
+    if callable(ewc):
+        res = ewc(texts, is_query=False)
+        if isinstance(res, tuple) and len(res) >= 2:
+            vecs, counts = res[0], res[1]
+            total_toks = int(sum(counts)) if isinstance(counts, (list, tuple)) else int(counts)
+            return np.asarray(vecs, dtype=np.float32), max(1, total_toks)
+    vecs = embedder.encode(texts, is_query=False)
+    tok = getattr(embedder, "_tokenizer", None)
+    if tok is not None:
+        try:
+            with embedder._lock:
+                encs = tok.encode_batch(list(texts))
+            total_toks = sum(int(sum(e.attention_mask)) for e in encs)
+            return vecs, max(1, total_toks)
+        except Exception:
+            pass
+    approx = sum(max(1, len((t or "").split())) for t in texts)
+    return vecs, approx
+
+
+def _chunk_str(text: str, step: int = 24) -> List[str]:
+    if not text:
+        return []
+    return [text[i : i + step] for i in range(0, len(text), step)]
+
+
 class ChatMessage(BaseModel):
     role: str
     content: Optional[Union[str, List[Dict[str, Any]]]] = ""
@@ -72,18 +174,23 @@ class ChatCompletionRequest(BaseModel):
     messages: List[ChatMessage]
     temperature: float = Field(default=0.15, ge=0.0, le=2.0)
     top_p: float = Field(default=0.9, gt=0.0, le=1.0)
-    max_tokens: Optional[int] = Field(default=512, ge=1, le=4096)
+    max_tokens: Optional[int] = Field(default=None, ge=1, le=4096)
+    max_completion_tokens: Optional[int] = Field(default=None, ge=1, le=4096)
     stream: bool = False
     seed: int = 42
     stop: Optional[Union[str, List[str]]] = None
     tools: Optional[List[Dict[str, Any]]] = None
     tool_choice: Optional[Union[str, Dict[str, Any]]] = None
+    parallel_tool_calls: Optional[bool] = None
+    response_format: Optional[Dict[str, Any]] = None
     stream_options: Optional[Dict[str, Any]] = None
 
 
 class EmbeddingsRequest(BaseModel):
     model: str = "all-MiniLM-L6-v2"
     input: Union[str, List[str]]
+    encoding_format: str = "float"
+    dimensions: Optional[int] = Field(default=None, ge=1, le=4096)
 
 
 async def _watch_disconnect(request: Request, cancel: threading.Event) -> None:
@@ -102,6 +209,7 @@ async def _watch_disconnect(request: Request, cancel: threading.Event) -> None:
 def build_openai_router() -> APIRouter:
     router = APIRouter(prefix="/v1", tags=["openai-compat"])
     _extra_embedders: Dict[str, OnnxEmbedder] = {}
+    _extra_embedders_lock = threading.Lock()
 
     @router.get("/models")
     async def list_models(request: Request) -> Dict[str, Any]:
@@ -143,24 +251,264 @@ def build_openai_router() -> APIRouter:
             raise HTTPException(status_code=503, detail="Local ASMIE LLM model files are not available.")
         if not body.messages:
             raise HTTPException(status_code=400, detail="messages must be non-empty.")
+        if len(body.messages) > _MAX_MESSAGES:
+            raise HTTPException(status_code=400, detail=f"messages exceeds maximum of {_MAX_MESSAGES} items.")
+        _validate_tools_bound(body.tools)
 
         raw_msgs = [m.model_dump() for m in body.messages]
-        msgs = prepare_openai_messages(rt, body.model, raw_msgs)
+        msgs = await _run_read(request, prepare_openai_messages, rt, body.model, raw_msgs)
         if not any(m["content"].strip() for m in msgs):
             raise HTTPException(status_code=400, detail="messages must contain non-empty content.")
         if sum(len(m["content"]) for m in msgs) > _MAX_PROMPT_CHARS:
             raise HTTPException(status_code=400, detail=f"messages exceed maximum length of {_MAX_PROMPT_CHARS} characters.")
+
+        msgs, json_mode, _json_schema = _apply_response_format(msgs, body.response_format)
+
         comp_id = f"chatcmpl-{uuid.uuid4().hex[:20]}"
         created = int(time.time())
-        max_tok = body.max_tokens or 512
+        max_tok = body.max_completion_tokens or body.max_tokens or 512
         stop_seqs = _norm_stop(body.stop)
-        include_usage = True
-        if isinstance(body.stream_options, dict) and "include_usage" in body.stream_options:
-            include_usage = bool(body.stream_options["include_usage"])
+        include_usage = bool(isinstance(body.stream_options, dict) and body.stream_options.get("include_usage"))
 
         # Tool-calling branch (OpenAI `tools` + `tool_choice` via ASMIE JSON-mode decoding)
         use_tools = bool(body.tools) and body.tool_choice != "none"
         if use_tools:
+            tc_choice = body.tool_choice if body.tool_choice is not None else "auto"
+            tc_stream_fn = getattr(llm, "generate_tool_call_stream", None)
+
+            if body.stream:
+                async def _sse_tc() -> AsyncIterator[str]:
+                    cancel = threading.Event()
+                    watcher = asyncio.create_task(_watch_disconnect(request, cancel))
+                    usage_final: Optional[Dict[str, int]] = None
+                    finish_r = "tool_calls"
+                    try:
+                        if callable(tc_stream_fn):
+                            emitted_any = False
+                            kw_stream: Dict[str, Any] = {
+                                "tool_choice": tc_choice,
+                                "max_tokens": max_tok,
+                                "temperature": body.temperature,
+                                "top_p": body.top_p,
+                                "seed": body.seed,
+                                "cancel_event": cancel,
+                            }
+                            try:
+                                tc_sig = inspect.signature(tc_stream_fn).parameters
+                                if "stop_sequences" in tc_sig:
+                                    kw_stream["stop_sequences"] = stop_seqs
+                                if "parallel_tool_calls" in tc_sig and body.parallel_tool_calls is not None:
+                                    kw_stream["parallel_tool_calls"] = bool(body.parallel_tool_calls)
+                            except Exception:
+                                pass
+
+                            call_ids: Dict[int, str] = {}
+                            args_emitted: Dict[int, bool] = {}
+                            sent_role = False
+                            async for ev in tc_stream_fn(msgs, body.tools or [], **kw_stream):
+                                if cancel.is_set():
+                                    break
+                                etype = ev.get("type")
+                                if etype == "tool_call_start":
+                                    idx = int(ev.get("index", 0))
+                                    cid = str(ev.get("id") or f"call_{uuid.uuid4().hex[:16]}")
+                                    call_ids[idx] = cid
+                                    args_emitted.setdefault(idx, False)
+                                    emitted_any = True
+                                    delta_obj: Dict[str, Any] = {
+                                        "tool_calls": [
+                                            {
+                                                "index": idx,
+                                                "id": cid,
+                                                "type": "function",
+                                                "function": {"name": str(ev.get("name") or ""), "arguments": ""},
+                                            }
+                                        ]
+                                    }
+                                    if not sent_role:
+                                        delta_obj["role"] = "assistant"
+                                        delta_obj["content"] = None
+                                        sent_role = True
+                                    chunk = {
+                                        "id": comp_id,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": body.model,
+                                        "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
+                                    }
+                                    yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                                elif etype in ("tool_call_args_delta", "tool_call_delta", "arguments_delta"):
+                                    idx = int(ev.get("index", 0))
+                                    piece = str(ev.get("delta") or ev.get("arguments") or ev.get("partial_json") or "")
+                                    if piece:
+                                        emitted_any = True
+                                        args_emitted[idx] = True
+                                        chunk = {
+                                            "id": comp_id,
+                                            "object": "chat.completion.chunk",
+                                            "created": created,
+                                            "model": body.model,
+                                            "choices": [
+                                                {
+                                                    "index": 0,
+                                                    "delta": {
+                                                        "tool_calls": [{"index": idx, "function": {"arguments": piece}}]
+                                                    },
+                                                    "finish_reason": None,
+                                                }
+                                            ],
+                                        }
+                                        yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                                elif etype in ("text_delta", "token"):
+                                    txt = str(ev.get("text") or "")
+                                    if txt:
+                                        emitted_any = True
+                                        delta_obj = {"content": txt}
+                                        if not sent_role:
+                                            delta_obj["role"] = "assistant"
+                                            sent_role = True
+                                        finish_r = "stop"
+                                        chunk = {
+                                            "id": comp_id,
+                                            "object": "chat.completion.chunk",
+                                            "created": created,
+                                            "model": body.model,
+                                            "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
+                                        }
+                                        yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                                elif etype == "done":
+                                    res_obj = ev.get("result")
+                                    if isinstance(res_obj, dict) and "gen" in res_obj:
+                                        gen_d: GenerationResult = res_obj["gen"]
+                                        if res_obj.get("kind") == "tool_calls" and res_obj.get("tool_calls"):
+                                            for idx, tc in enumerate(res_obj["tool_calls"]):
+                                                if idx not in call_ids:
+                                                    cid = f"call_{uuid.uuid4().hex[:16]}"
+                                                    call_ids[idx] = cid
+                                                    hdr_delta: Dict[str, Any] = {
+                                                        "tool_calls": [
+                                                            {
+                                                                "index": idx,
+                                                                "id": cid,
+                                                                "type": "function",
+                                                                "function": {"name": tc["name"], "arguments": ""},
+                                                            }
+                                                        ]
+                                                    }
+                                                    if not sent_role:
+                                                        hdr_delta["role"] = "assistant"
+                                                        hdr_delta["content"] = None
+                                                        sent_role = True
+                                                    yield f"data: {json.dumps({'id': comp_id, 'object': 'chat.completion.chunk', 'created': created, 'model': body.model, 'choices': [{'index': 0, 'delta': hdr_delta, 'finish_reason': None}]}, ensure_ascii=False)}\n\n"
+                                                if not args_emitted.get(idx):
+                                                    arg_str = json.dumps(tc.get("arguments") or {}, ensure_ascii=False)
+                                                    for piece in _chunk_str(arg_str):
+                                                        yield f"data: {json.dumps({'id': comp_id, 'object': 'chat.completion.chunk', 'created': created, 'model': body.model, 'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': idx, 'function': {'arguments': piece}}]}, 'finish_reason': None}]}, ensure_ascii=False)}\n\n"
+                                                    args_emitted[idx] = True
+                                            finish_r = "tool_calls"
+                                        elif not emitted_any:
+                                            txt = str(res_obj.get("content") or gen_d.text or "")
+                                            yield f"data: {json.dumps({'id': comp_id, 'object': 'chat.completion.chunk', 'created': created, 'model': body.model, 'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': txt}, 'finish_reason': None}]}, ensure_ascii=False)}\n\n"
+                                            finish_r = _openai_finish_reason(gen_d.finish_reason)
+                                        else:
+                                            finish_r = "tool_calls" if res_obj.get("kind") == "tool_calls" else _openai_finish_reason(gen_d.finish_reason)
+                                        usage_final = {
+                                            "prompt_tokens": gen_d.prompt_tokens,
+                                            "completion_tokens": gen_d.completion_tokens,
+                                            "total_tokens": gen_d.prompt_tokens + gen_d.completion_tokens,
+                                        }
+                                    elif isinstance(res_obj, GenerationResult):
+                                        usage_final = {
+                                            "prompt_tokens": res_obj.prompt_tokens,
+                                            "completion_tokens": res_obj.completion_tokens,
+                                            "total_tokens": res_obj.prompt_tokens + res_obj.completion_tokens,
+                                        }
+                                        if not call_ids:
+                                            finish_r = _openai_finish_reason(res_obj.finish_reason)
+                                elif etype == "error":
+                                    yield f"data: {json.dumps({'error': {'message': str(ev.get('error') or 'Inference error'), 'type': 'server_error'}}, ensure_ascii=False)}\n\n"
+                                    return
+                        else:
+                            loop = asyncio.get_running_loop()
+                            tc_res = await loop.run_in_executor(
+                                None,
+                                lambda: llm.generate_tool_call_sync(
+                                    msgs,
+                                    body.tools or [],
+                                    tool_choice=tc_choice,
+                                    max_tokens=max_tok,
+                                    temperature=body.temperature,
+                                    top_p=body.top_p,
+                                    seed=body.seed,
+                                    cancel_event=cancel,
+                                ),
+                            )
+                            if cancel.is_set():
+                                return
+                            gen_s: GenerationResult = tc_res["gen"]
+                            usage_final = {
+                                "prompt_tokens": gen_s.prompt_tokens,
+                                "completion_tokens": gen_s.completion_tokens,
+                                "total_tokens": gen_s.prompt_tokens + gen_s.completion_tokens,
+                            }
+                            if tc_res["kind"] == "tool_calls" and tc_res["tool_calls"]:
+                                finish_r = "tool_calls"
+                                for idx, tc in enumerate(tc_res["tool_calls"]):
+                                    cid = f"call_{uuid.uuid4().hex[:16]}"
+                                    hdr_delta: Dict[str, Any] = {
+                                        "tool_calls": [
+                                            {
+                                                "index": idx,
+                                                "id": cid,
+                                                "type": "function",
+                                                "function": {"name": tc["name"], "arguments": ""},
+                                            }
+                                        ]
+                                    }
+                                    if idx == 0:
+                                        hdr_delta["role"] = "assistant"
+                                        hdr_delta["content"] = None
+                                    yield f"data: {json.dumps({'id': comp_id, 'object': 'chat.completion.chunk', 'created': created, 'model': body.model, 'choices': [{'index': 0, 'delta': hdr_delta, 'finish_reason': None}]}, ensure_ascii=False)}\n\n"
+                                    arg_str = json.dumps(tc.get("arguments") or {}, ensure_ascii=False)
+                                    for piece in _chunk_str(arg_str):
+                                        if cancel.is_set():
+                                            return
+                                        yield f"data: {json.dumps({'id': comp_id, 'object': 'chat.completion.chunk', 'created': created, 'model': body.model, 'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': idx, 'function': {'arguments': piece}}]}, 'finish_reason': None}]}, ensure_ascii=False)}\n\n"
+                            else:
+                                finish_r = _openai_finish_reason(gen_s.finish_reason)
+                                msg_text = tc_res.get("content") or gen_s.text
+                                yield f"data: {json.dumps({'id': comp_id, 'object': 'chat.completion.chunk', 'created': created, 'model': body.model, 'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': msg_text}, 'finish_reason': None}]}, ensure_ascii=False)}\n\n"
+
+                        if not cancel.is_set():
+                            end_chunk = {
+                                "id": comp_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": body.model,
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": finish_r}],
+                            }
+                            yield f"data: {json.dumps(end_chunk, ensure_ascii=False)}\n\n"
+                            if include_usage and usage_final is not None:
+                                usage_chunk = {
+                                    "id": comp_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": body.model,
+                                    "choices": [],
+                                    "usage": usage_final,
+                                }
+                                yield f"data: {json.dumps(usage_chunk, ensure_ascii=False)}\n\n"
+                            yield "data: [DONE]\n\n"
+                    except AsmiePoolTimeoutError as exc:
+                        yield f"data: {json.dumps({'error': {'message': str(exc), 'type': 'server_error', 'code': 'service_unavailable'}}, ensure_ascii=False)}\n\n"
+                    finally:
+                        cancel.set()
+                        watcher.cancel()
+
+                return StreamingResponse(_sse_tc(), media_type="text/event-stream")
+
+            cancel = threading.Event()
+            watcher = asyncio.create_task(_watch_disconnect(request, cancel))
             loop = asyncio.get_running_loop()
             try:
                 tc_res = await loop.run_in_executor(
@@ -168,15 +516,19 @@ def build_openai_router() -> APIRouter:
                     lambda: llm.generate_tool_call_sync(
                         msgs,
                         body.tools or [],
-                        tool_choice=body.tool_choice if body.tool_choice is not None else "auto",
+                        tool_choice=tc_choice,
                         max_tokens=max_tok,
                         temperature=body.temperature,
                         top_p=body.top_p,
                         seed=body.seed,
+                        cancel_event=cancel,
                     ),
                 )
             except AsmiePoolTimeoutError as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
+            finally:
+                cancel.set()
+                watcher.cancel()
 
             gen: GenerationResult = tc_res["gen"]
             usage = {
@@ -196,43 +548,30 @@ def build_openai_router() -> APIRouter:
                     }
                     for tc in tc_res["tool_calls"]
                 ]
-                if body.stream:
-                    async def _sse_tc() -> AsyncIterator[str]:
-                        first = {
-                            "id": comp_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": body.model,
-                            "choices": [
-                                {
-                                    "index": 0,
-                                    "delta": {
-                                        "role": "assistant",
-                                        "content": None,
-                                        "tool_calls": [
-                                            {"index": i, **call} for i, call in enumerate(formatted_calls)
-                                        ],
-                                    },
-                                    "finish_reason": None,
-                                }
-                            ],
-                        }
-                        yield f"data: {json.dumps(first, ensure_ascii=False)}\n\n"
-                        end_chunk: Dict[str, Any] = {
-                            "id": comp_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": body.model,
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
-                        }
-                        if include_usage:
-                            end_chunk["usage"] = usage
-                        yield f"data: {json.dumps(end_chunk, ensure_ascii=False)}\n\n"
-                        yield "data: [DONE]\n\n"
+                return JSONResponse(
+                    {
+                        "id": comp_id,
+                        "object": "chat.completion",
+                        "created": created,
+                        "model": body.model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": None,
+                                    "tool_calls": formatted_calls,
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ],
+                        "usage": usage,
+                    }
+                )
 
-                    return StreamingResponse(_sse_tc(), media_type="text/event-stream")
-
-                return JSONResponse({
+            msg_text = tc_res.get("content") or gen.text
+            return JSONResponse(
+                {
                     "id": comp_id,
                     "object": "chat.completion",
                     "created": created,
@@ -240,57 +579,13 @@ def build_openai_router() -> APIRouter:
                     "choices": [
                         {
                             "index": 0,
-                            "message": {
-                                "role": "assistant",
-                                "content": None,
-                                "tool_calls": formatted_calls,
-                            },
-                            "finish_reason": "tool_calls",
+                            "message": {"role": "assistant", "content": msg_text},
+                            "finish_reason": _openai_finish_reason(gen.finish_reason),
                         }
                     ],
                     "usage": usage,
-                })
-
-            # Model chose a direct text answer despite tools being available
-            msg_text = tc_res.get("content") or gen.text
-            if body.stream:
-                async def _sse_direct() -> AsyncIterator[str]:
-                    c1 = {
-                        "id": comp_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": body.model,
-                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": msg_text}, "finish_reason": None}],
-                    }
-                    yield f"data: {json.dumps(c1, ensure_ascii=False)}\n\n"
-                    end_c: Dict[str, Any] = {
-                        "id": comp_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": body.model,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": _openai_finish_reason(gen.finish_reason)}],
-                    }
-                    if include_usage:
-                        end_c["usage"] = usage
-                    yield f"data: {json.dumps(end_c, ensure_ascii=False)}\n\n"
-                    yield "data: [DONE]\n\n"
-
-                return StreamingResponse(_sse_direct(), media_type="text/event-stream")
-
-            return JSONResponse({
-                "id": comp_id,
-                "object": "chat.completion",
-                "created": created,
-                "model": body.model,
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": msg_text},
-                        "finish_reason": _openai_finish_reason(gen.finish_reason),
-                    }
-                ],
-                "usage": usage,
-            })
+                }
+            )
 
         if body.stream:
             async def _sse() -> AsyncIterator[str]:
@@ -311,6 +606,7 @@ def build_openai_router() -> APIRouter:
                         temperature=body.temperature,
                         top_p=body.top_p,
                         seed=body.seed,
+                        json_mode=json_mode,
                         stop_sequences=stop_seqs,
                         cancel_event=cancel,
                     ):
@@ -340,15 +636,23 @@ def build_openai_router() -> APIRouter:
                                     }
                                 ],
                             }
-                            if include_usage:
-                                end_chunk["usage"] = {
-                                    "prompt_tokens": gen_done.prompt_tokens,
-                                    "completion_tokens": gen_done.completion_tokens,
-                                    "total_tokens": gen_done.prompt_tokens + gen_done.completion_tokens,
-                                }
                             yield f"data: {json.dumps(end_chunk)}\n\n"
+                            if include_usage:
+                                usage_chunk = {
+                                    "id": comp_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": body.model,
+                                    "choices": [],
+                                    "usage": {
+                                        "prompt_tokens": gen_done.prompt_tokens,
+                                        "completion_tokens": gen_done.completion_tokens,
+                                        "total_tokens": gen_done.prompt_tokens + gen_done.completion_tokens,
+                                    },
+                                }
+                                yield f"data: {json.dumps(usage_chunk)}\n\n"
                         elif ev["type"] == "error":
-                            yield f"data: {json.dumps({'error': {'message': ev['error']}})}\n\n"
+                            yield f"data: {json.dumps({'error': {'message': ev['error'], 'type': 'server_error'}})}\n\n"
                     if not cancel.is_set():
                         yield "data: [DONE]\n\n"
                 finally:
@@ -357,6 +661,8 @@ def build_openai_router() -> APIRouter:
 
             return StreamingResponse(_sse(), media_type="text/event-stream")
 
+        cancel = threading.Event()
+        watcher = asyncio.create_task(_watch_disconnect(request, cancel))
         try:
             gen = await llm.generate_async(
                 msgs,
@@ -364,29 +670,36 @@ def build_openai_router() -> APIRouter:
                 temperature=body.temperature,
                 top_p=body.top_p,
                 seed=body.seed,
+                json_mode=json_mode,
                 stop_sequences=stop_seqs,
+                cancel_event=cancel,
             )
         except AsmiePoolTimeoutError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+        finally:
+            cancel.set()
+            watcher.cancel()
 
-        return JSONResponse({
-            "id": comp_id,
-            "object": "chat.completion",
-            "created": created,
-            "model": body.model,
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {"role": "assistant", "content": gen.text},
-                    "finish_reason": _openai_finish_reason(gen.finish_reason),
-                }
-            ],
-            "usage": {
-                "prompt_tokens": gen.prompt_tokens,
-                "completion_tokens": gen.completion_tokens,
-                "total_tokens": gen.prompt_tokens + gen.completion_tokens,
-            },
-        })
+        return JSONResponse(
+            {
+                "id": comp_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": body.model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": gen.text},
+                        "finish_reason": _openai_finish_reason(gen.finish_reason),
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": gen.prompt_tokens,
+                    "completion_tokens": gen.completion_tokens,
+                    "total_tokens": gen.prompt_tokens + gen.completion_tokens,
+                },
+            }
+        )
 
     @router.post("/embeddings")
     async def create_embeddings(body: EmbeddingsRequest, request: Request) -> Dict[str, Any]:
@@ -400,38 +713,65 @@ def build_openai_router() -> APIRouter:
         if any(len(t or "") > _MAX_EMBED_CHARS for t in texts):
             raise HTTPException(status_code=400, detail=f"input text exceeds maximum of {_MAX_EMBED_CHARS} characters.")
 
+        enc_fmt = (body.encoding_format or "float").strip().lower()
+        if enc_fmt not in ("float", "base64"):
+            raise HTTPException(status_code=400, detail="encoding_format must be 'float' or 'base64'.")
+
         req_model = (body.model or settings.embedder_name).strip()
         if any(bad in req_model for bad in ("..", "/", "\\", "\x00")):
             raise HTTPException(status_code=400, detail="Invalid embedding model name.")
 
-        embedder = search_engine.embedder
         preset_name = _resolve_embedder_preset(req_model)
-        if preset_name and preset_name != embedder.name:
+        if preset_name is None:
+            raise HTTPException(status_code=404, detail=f"The model '{req_model}' does not exist.")
+
+        embedder = search_engine.embedder
+        if preset_name != embedder.name:
             embedders_root = (settings.models_dir / "embedders").resolve()
             alt_dir = (embedders_root / preset_name).resolve()
             try:
                 alt_dir.relative_to(embedders_root)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail="Invalid embedding model name.") from exc
-            if alt_dir.exists():
-                if preset_name not in _extra_embedders:
-                    _extra_embedders[preset_name] = OnnxEmbedder(alt_dir, threads=min(6, settings.threads))
-                embedder = _extra_embedders[preset_name]
+            if not alt_dir.exists():
+                raise HTTPException(status_code=404, detail=f"Embedding model '{req_model}' is not provisioned locally.")
+            with _extra_embedders_lock:
+                cached_emb = _extra_embedders.get(preset_name)
+                if cached_emb is None:
+                    cached_emb = OnnxEmbedder(alt_dir, threads=min(6, settings.threads))
+                    _extra_embedders[preset_name] = cached_emb
+                embedder = cached_emb
 
         if not embedder.available:
             raise HTTPException(status_code=503, detail=f"Offline ONNX embedder not found at {embedder.embedder_dir}")
 
-        vecs = embedder.encode(texts, is_query=False)
-        data = [
-            {"object": "embedding", "index": i, "embedding": [float(x) for x in vecs[i].tolist()]}
-            for i in range(len(texts))
-        ]
-        approx_tokens = sum(max(1, len(t.split())) for t in texts)
+        if body.dimensions is not None and body.dimensions > embedder.dim:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Requested dimensions ({body.dimensions}) exceed model dimension ({embedder.dim}).",
+            )
+
+        vecs, total_tokens = await _run_read(request, _encode_with_exact_counts, embedder, texts)
+
+        data: List[Dict[str, Any]] = []
+        for i in range(len(texts)):
+            vec = np.asarray(vecs[i], dtype="<f4")
+            if body.dimensions is not None and body.dimensions < vec.shape[0]:
+                vec = vec[: body.dimensions]
+                norm = float(np.linalg.norm(vec))
+                if norm > 1e-12:
+                    vec = (vec / norm).astype("<f4")
+            if enc_fmt == "base64":
+                emb_val: Any = base64.b64encode(vec.tobytes()).decode("ascii")
+            else:
+                emb_val = [float(x) for x in vec.tolist()]
+            data.append({"object": "embedding", "index": i, "embedding": emb_val})
+
         return {
             "object": "list",
             "data": data,
             "model": embedder.name,
-            "usage": {"prompt_tokens": approx_tokens, "total_tokens": approx_tokens},
+            "usage": {"prompt_tokens": total_tokens, "total_tokens": total_tokens},
         }
 
     return router

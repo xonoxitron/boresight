@@ -11,6 +11,7 @@
   flex: 1;
   width: 100%;
   z-index: 1;
+  outline: none;
 }
 
 /* Ambient calibration tick dial clipped top-right */
@@ -132,6 +133,13 @@
   border-radius: 7px;
   padding: 2px;
   gap: 2px;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.nav::-webkit-scrollbar {
+  display: none;
 }
 
 .nav a {
@@ -160,6 +168,8 @@
   justify-self: end;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 6px;
   font-size: 0.75rem;
 }
@@ -189,6 +199,22 @@
 .right button:hover {
   background: var(--line);
   border-color: var(--line-hi);
+}
+
+.readonlyPill {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  font-variation-settings: "MONO" 0.65;
+  letter-spacing: 0.04em;
+  color: var(--amber);
+  background: rgba(var(--amber-rgb), 0.12);
+  border: 1px solid rgba(var(--amber-rgb), 0.5);
+  white-space: nowrap;
 }
 
 .iconBtn kbd {
@@ -256,7 +282,9 @@
 
 .foot nav {
   display: flex;
-  gap: 14px;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px 14px;
   justify-self: end;
 }
 
@@ -288,7 +316,7 @@
   white-space: nowrap;
 }
 
-@media (max-width: 1280px) {
+@media (max-width: 1360px) {
   .top {
     grid-template-columns: 1fr auto;
     padding: 14px 18px;
@@ -305,8 +333,6 @@
   .nav {
     grid-column: 1 / -1;
     grid-row: 2;
-    max-width: 100%;
-    overflow-x: auto;
   }
   .dial {
     width: 560px;
@@ -322,5 +348,35 @@
   }
   .foot nav {
     justify-self: center;
+  }
+}
+
+@media (max-width: 640px) {
+  .top {
+    grid-template-columns: 1fr;
+    gap: 8px;
+    padding: 10px 12px;
+  }
+  .brand {
+    grid-column: 1;
+    grid-row: 1;
+    font-size: 0.96rem;
+    letter-spacing: 0.2em;
+  }
+  .right {
+    grid-column: 1;
+    grid-row: 2;
+    justify-self: stretch;
+    justify-content: flex-start;
+  }
+  .nav {
+    grid-column: 1;
+    grid-row: 3;
+    width: 100%;
+  }
+  .attest,
+  .embedderFoot {
+    white-space: normal;
+    text-align: center;
   }
 }

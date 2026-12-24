@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { getCveDetail, getReportDetail, getReports } from "@/lib/api";
-import { buildRailMarkdown, copyText, downloadText } from "@/lib/export";
+import { buildRailMarkdown, copyText, downloadJson, downloadText } from "@/lib/export";
 import { classPath, day, money, num, pct, programPath } from "@/lib/format";
+import { useTheme } from "@/lib/ThemeContext";
 import { SkeletonLines } from "@/components/Skeleton";
 import type {
   ChainsResponse,
@@ -16,7 +17,7 @@ import type {
   SemanticNeighborsResponse,
 } from "@/lib/types";
 import type { AtlasContextSummary } from "@/components/AnalystDrawer";
-import { CLASS_PALETTE, SEV_COLORS, SEV_LABELS, classColor, compactMoney } from "./palette";
+import { CLASS_PALETTE, SEV_LABELS, classColor, compactMoney, sevColor } from "./palette";
 import s from "./deck.module.css";
 
 function lateralHref(item: LateralLinkItem): string {
@@ -137,6 +138,7 @@ export default function IntelligenceRail({
   onSelect: (sel: DeckSelection) => void;
   onAnalyze: (ctx: AtlasContextSummary) => void;
 }) {
+  const { theme } = useTheme();
   const [reportDetail, setReportDetail] = useState<ReportDetail | null>(null);
   const [reportLoading, setReportLoading] = useState(false);
   const [cveDetail, setCveDetail] = useState<CveDetail | null>(null);
@@ -155,50 +157,48 @@ export default function IntelligenceRail({
     [graph.classes],
   );
 
-  // Load full report detail when a report is selected
+  // Load full report detail with AbortController cleanup
   useEffect(() => {
     if (!selection || selection.kind !== "report") {
       setReportDetail(null);
       return;
     }
-    let live = true;
+    const ctrl = new AbortController();
     setReportLoading(true);
-    getReportDetail(selection.id)
+    getReportDetail(selection.id, ctrl.signal)
       .then((d) => {
-        if (live) setReportDetail(d);
+        if (!ctrl.signal.aborted) setReportDetail(d);
       })
-      .catch(() => {
-        if (live) setReportDetail(null);
+      .catch((err) => {
+        if ((err as Error)?.name === "AbortError") return;
+        if (!ctrl.signal.aborted) setReportDetail(null);
       })
       .finally(() => {
-        if (live) setReportLoading(false);
+        if (!ctrl.signal.aborted) setReportLoading(false);
       });
-    return () => {
-      live = false;
-    };
+    return () => ctrl.abort();
   }, [selection]);
 
-  // Load full CVE detail when a CVE is selected
+  // Load full CVE detail with AbortController cleanup
   useEffect(() => {
     if (!selection || selection.kind !== "cve") {
       setCveDetail(null);
       return;
     }
-    let live = true;
+    const ctrl = new AbortController();
     setCveLoading(true);
-    getCveDetail(selection.id)
+    getCveDetail(selection.id, ctrl.signal)
       .then((d) => {
-        if (live) setCveDetail(d);
+        if (!ctrl.signal.aborted) setCveDetail(d);
       })
-      .catch(() => {
-        if (live) setCveDetail(null);
+      .catch((err) => {
+        if ((err as Error)?.name === "AbortError") return;
+        if (!ctrl.signal.aborted) setCveDetail(null);
       })
       .finally(() => {
-        if (live) setCveLoading(false);
+        if (!ctrl.signal.aborted) setCveLoading(false);
       });
-    return () => {
-      live = false;
-    };
+    return () => ctrl.abort();
   }, [selection]);
 
   // Load filtered H1 reports list for class / weakness / program / lateral / chain_edge
@@ -216,23 +216,25 @@ export default function IntelligenceRail({
 
   useEffect(() => {
     if (!listQuery) return;
-    let live = true;
-    getReports({
-      cls: listQuery.cls,
-      weakness: listQuery.weakness,
-      program: listQuery.program,
-      sort: listSort,
-      limit: 16,
-    })
+    const ctrl = new AbortController();
+    getReports(
+      {
+        cls: listQuery.cls,
+        weakness: listQuery.weakness,
+        program: listQuery.program,
+        sort: listSort,
+        limit: 16,
+      },
+      ctrl.signal,
+    )
       .then((res) => {
-        if (live) setReportsList({ key: listQuery.key, total: res.total, rows: res.rows });
+        if (!ctrl.signal.aborted) setReportsList({ key: listQuery.key, total: res.total, rows: res.rows });
       })
-      .catch(() => {
-        if (live) setReportsList({ key: listQuery.key, total: 0, rows: [] });
+      .catch((err) => {
+        if ((err as Error)?.name === "AbortError") return;
+        if (!ctrl.signal.aborted) setReportsList({ key: listQuery.key, total: 0, rows: [] });
       });
-    return () => {
-      live = false;
-    };
+    return () => ctrl.abort();
   }, [listQuery, listSort]);
 
   if (!selection) return null;
@@ -272,6 +274,15 @@ export default function IntelligenceRail({
     >
       {exportedMd ? "Saved .md" : "Export .md"}
     </button>
+  );
+
+  const renderRailShell = (content: React.ReactNode) => (
+    <>
+      <div className={s.railBackdrop} onClick={onClose} aria-hidden="true" />
+      <aside className={s.rail} aria-label="Live Intelligence Rail">
+        {content}
+      </aside>
+    </>
   );
 
   const renderReportsSection = (heading: string, showProgram = true) => (
@@ -318,6 +329,180 @@ export default function IntelligenceRail({
     </div>
   );
 
+  // --- 0. LASSO MULTI-SELECT NEIGHBORHOOD ---
+  if (selection.kind === "lasso") {
+    const pts = selection.points;
+    const reports = pts.filter((pt) => pt.kind === 0);
+    const lateral = pts.filter((pt) => pt.kind === 1);
+    const kevs = pts.filter((pt) => pt.kind === 2);
+    const totalBounty = reports.reduce((acc, pt) => acc + (pt.bounty || 0), 0);
+    const byClass = new Map<string, number>();
+    const progs = new Set<string>();
+    for (const pt of pts) {
+      byClass.set(pt.clsId, (byClass.get(pt.clsId) || 0) + 1);
+      if (pt.kind === 0 && pt.prog) progs.add(pt.prog);
+    }
+    const classBreakdown = [...byClass.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8);
+    const maxCls = classBreakdown[0]?.[1] || 1;
+    const topReports = [...reports]
+      .sort((a, b) => (b.bounty || 0) - (a.bounty || 0) || b.votes - a.votes)
+      .slice(0, 10);
+    const topClassId = classBreakdown[0]?.[0];
+
+    return renderRailShell(
+      <>
+        <div className={s.railHead}>
+          <div className={s.railHeadRow}>
+            <span className={s.railTypeBadge} data-tone="signal">
+              LASSO NEIGHBORHOOD · {num(pts.length)} PTS
+            </span>
+            <button type="button" className={s.railClose} onClick={onClose} aria-label="Close rail">
+              ×
+            </button>
+          </div>
+          <h2 className={s.railTitle}>Semantic Region Selection</h2>
+          <div className={s.railSub}>
+            {num(reports.length)} H1 reports · {num(lateral.length)} lateral · {num(kevs.length)} KEV
+          </div>
+          <div className={s.railActions}>
+            <button
+              type="button"
+              className={s.railBtnPrimary}
+              onClick={() =>
+                onAnalyze({
+                  label: `Lasso Selection (${num(pts.length)} pts, top ${topClassId || "mixed"}, ${compactMoney(totalBounty)})`,
+                  classId: topClassId,
+                })
+              }
+            >
+              Analyze Selection
+            </button>
+            {exportBtn}
+            <button
+              type="button"
+              className={s.railBtnGhost}
+              onClick={() => downloadJson(`boresight-lasso-${pts.length}.json`, pts)}
+            >
+              JSON
+            </button>
+          </div>
+        </div>
+
+        <div className={s.railBody}>
+          <div className={s.kpiGrid}>
+            <div className={s.kpiCell}>
+              <b>{num(reports.length)}</b>
+              <span>H1 Reports</span>
+            </div>
+            <div className={s.kpiCell}>
+              <b data-tone="signal">{compactMoney(totalBounty)}</b>
+              <span>Combined Bounties</span>
+            </div>
+            <div className={s.kpiCell}>
+              <b data-tone="kev">{num(kevs.length)}</b>
+              <span>CISA KEV CVEs</span>
+            </div>
+            <div className={s.kpiCell}>
+              <b data-tone="local">{num(progs.size)}</b>
+              <span>Unique Programs</span>
+            </div>
+          </div>
+
+          {classBreakdown.length > 0 && (
+            <div className={s.railSection}>
+              <div className={s.railSecHead}>
+                <span>Class Breakdown</span>
+                <span>Click to focus</span>
+              </div>
+              <div className={s.cardList}>
+                {classBreakdown.map(([cid, cnt]) => (
+                  <button
+                    key={cid}
+                    type="button"
+                    className={s.barRow}
+                    onClick={() => onSelect({ kind: "class", id: cid, name: CLASS_PALETTE[cid]?.name })}
+                  >
+                    <div className={s.barRowTop}>
+                      <span>{cid} · {CLASS_PALETTE[cid]?.name || cid}</span>
+                      <small>{num(cnt)}</small>
+                    </div>
+                    <div className={s.barTrack}>
+                      <div
+                        className={s.barFill}
+                        style={{
+                          width: `${Math.max(4, (cnt / maxCls) * 100)}%`,
+                          background: classColor(cid, theme),
+                        }}
+                      />
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {kevs.length > 0 && (
+            <div className={s.railSection}>
+              <div className={s.railSecHead} data-tone="signal">
+                <span>Selected CISA KEV CVEs ({num(kevs.length)})</span>
+              </div>
+              <div className={s.cardList}>
+                {kevs.slice(0, 6).map((k) => (
+                  <button
+                    key={String(k.id)}
+                    type="button"
+                    className={s.reportRow}
+                    onClick={() => onSelect({ kind: "cve", id: String(k.id) })}
+                  >
+                    <span className={s.reportRowTitle}>{String(k.id)} · {k.title}</span>
+                    <span className={s.reportRowMeta}>
+                      <span style={{ color: "var(--kev)" }}>CISA KEV</span>
+                      <span>{k.clsId}</span>
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {topReports.length > 0 && (
+            <div className={s.railSection}>
+              <div className={s.railSecHead}>
+                <span>Top Reports in Selection</span>
+              </div>
+              <div className={s.cardList}>
+                {topReports.map((r) => (
+                  <button
+                    key={String(r.id)}
+                    type="button"
+                    className={s.reportRow}
+                    onClick={() =>
+                      onSelect({
+                        kind: "report",
+                        id: Number(r.id),
+                        title: r.title,
+                        program: r.prog,
+                        classId: r.clsId,
+                        x: r.x,
+                        y: r.y,
+                      })
+                    }
+                  >
+                    <span className={s.reportRowTitle}>{r.title}</span>
+                    <span className={s.reportRowMeta}>
+                      <span>#{r.id} · {r.prog || "H1"} · {r.clsId}</span>
+                      <span>{money(r.bounty) || `${r.votes} votes`}</span>
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </>,
+    );
+  }
+
   // --- 1. REPORT SELECTION ---
   if (selection.kind === "report") {
     const cid = (reportDetail?.class_id || selection.classId || "OTHER").toUpperCase();
@@ -326,12 +511,12 @@ export default function IntelligenceRail({
     const prog = reportDetail?.program_name || reportDetail?.program || selection.program || "Unknown";
     const summaryText = (reportDetail?.summary || reportDetail?.body || "").replace(/\s+/g, " ").trim().slice(0, 320);
 
-    return (
-      <aside className={s.rail} aria-label="Live Intelligence Rail">
+    return renderRailShell(
+      <>
         <div className={s.railHead}>
           <div className={s.railHeadRow}>
             <span className={s.railTypeBadge} data-tone="signal">
-              <span className={s.sevDot} style={{ background: classColor(cid) }} />
+              <span className={s.sevDot} style={{ background: classColor(cid, theme) }} />
               REPORT #{selection.id} · {cid}
             </span>
             <button type="button" className={s.railClose} onClick={onClose} aria-label="Close rail">
@@ -451,7 +636,7 @@ export default function IntelligenceRail({
             extra={neighborsData?.lateral ?? []}
           />
         </div>
-      </aside>
+      </>,
     );
   }
 
@@ -472,12 +657,12 @@ export default function IntelligenceRail({
     const chainPartnerCount =
       chains?.class_links.filter((e) => e.source.toUpperCase() === cid || e.target.toUpperCase() === cid).length ?? 0;
 
-    return (
-      <aside className={s.rail} aria-label="Live Intelligence Rail">
+    return renderRailShell(
+      <>
         <div className={s.railHead}>
           <div className={s.railHeadRow}>
             <span className={s.railTypeBadge} data-tone="signal">
-              <span className={s.sevDot} style={{ background: classColor(cid) }} />
+              <span className={s.sevDot} style={{ background: classColor(cid, theme) }} />
               CLASS · {cid}
             </span>
             <button type="button" className={s.railClose} onClick={onClose} aria-label="Close rail">
@@ -561,7 +746,7 @@ export default function IntelligenceRail({
                         className={s.barFill}
                         style={{
                           width: `${Math.max(4, (w.count / maxW) * 100)}%`,
-                          background: classColor(cid),
+                          background: classColor(cid, theme),
                         }}
                       />
                     </div>
@@ -595,7 +780,7 @@ export default function IntelligenceRail({
 
           {renderReportsSection(`Top ${cid} Reports`)}
         </div>
-      </aside>
+      </>,
     );
   }
 
@@ -608,12 +793,12 @@ export default function IntelligenceRail({
     const count = selection.count ?? wInfo?.count ?? 0;
     const bounty = selection.bounty ?? wInfo?.bounty ?? 0;
 
-    return (
-      <aside className={s.rail} aria-label="Live Intelligence Rail">
+    return renderRailShell(
+      <>
         <div className={s.railHead}>
           <div className={s.railHeadRow}>
             <span className={s.railTypeBadge} data-tone="signal">
-              <span className={s.sevDot} style={{ background: classColor(cid) }} />
+              <span className={s.sevDot} style={{ background: classColor(cid, theme) }} />
               WEAKNESS · {cid}
             </span>
             <button type="button" className={s.railClose} onClick={onClose} aria-label="Close rail">
@@ -669,7 +854,7 @@ export default function IntelligenceRail({
 
           {renderReportsSection("Disclosed Reports")}
         </div>
-      </aside>
+      </>,
     );
   }
 
@@ -690,8 +875,8 @@ export default function IntelligenceRail({
           fc.report_class === tgtId,
       ) ?? [];
 
-    return (
-      <aside className={s.rail} aria-label="Live Intelligence Rail">
+    return renderRailShell(
+      <>
         <div className={s.railHead}>
           <div className={s.railHeadRow}>
             <span className={s.railTypeBadge} data-tone="signal">
@@ -750,7 +935,7 @@ export default function IntelligenceRail({
                 onClick={() => onSelect({ kind: "class", id: srcId, name: srcName })}
               >
                 <span>
-                  <span className={s.sevDot} style={{ background: classColor(srcId), marginRight: 6 }} />
+                  <span className={s.sevDot} style={{ background: classColor(srcId, theme), marginRight: 6 }} />
                   {srcId} · {srcName}
                 </span>
                 <span style={{ color: "var(--dim)" }}>Inspect →</span>
@@ -761,7 +946,7 @@ export default function IntelligenceRail({
                 onClick={() => onSelect({ kind: "class", id: tgtId, name: tgtName })}
               >
                 <span>
-                  <span className={s.sevDot} style={{ background: classColor(tgtId), marginRight: 6 }} />
+                  <span className={s.sevDot} style={{ background: classColor(tgtId, theme), marginRight: 6 }} />
                   {tgtId} · {tgtName}
                 </span>
                 <span style={{ color: "var(--dim)" }}>Inspect →</span>
@@ -798,7 +983,7 @@ export default function IntelligenceRail({
 
           {renderReportsSection(`Representative ${srcId} Reports`)}
         </div>
-      </aside>
+      </>,
     );
   }
 
@@ -818,8 +1003,8 @@ export default function IntelligenceRail({
     const progClasses = (row?.classes?.length ? row.classes : gp?.classes ?? []).slice(0, 6);
     const maxProgCls = progClasses[0]?.[1] || 1;
 
-    return (
-      <aside className={s.rail} aria-label="Live Intelligence Rail">
+    return renderRailShell(
+      <>
         <div className={s.railHead}>
           <div className={s.railHeadRow}>
             <span className={s.railTypeBadge} data-tone="signal">
@@ -887,7 +1072,7 @@ export default function IntelligenceRail({
                   cnt > 0 ? (
                     <div
                       key={idx}
-                      style={{ width: `${(cnt / sevTotal) * 100}%`, background: SEV_COLORS[idx] }}
+                      style={{ width: `${(cnt / sevTotal) * 100}%`, background: sevColor(idx, theme) }}
                       title={`${SEV_LABELS[idx]}: ${cnt}`}
                     />
                   ) : null,
@@ -923,7 +1108,7 @@ export default function IntelligenceRail({
                           className={s.barFill}
                           style={{
                             width: `${Math.max(5, (cnt / maxProgCls) * 100)}%`,
-                            background: classColor(key),
+                            background: classColor(key, theme),
                           }}
                         />
                       </div>
@@ -942,7 +1127,7 @@ export default function IntelligenceRail({
 
           {renderReportsSection(`Top ${selection.name} Reports`, false)}
         </div>
-      </aside>
+      </>,
     );
   }
 
@@ -958,8 +1143,8 @@ export default function IntelligenceRail({
       "Unclassified product";
     const nucleiCmd = `nuclei -id ${selection.id} -u <target>`;
 
-    return (
-      <aside className={s.rail} aria-label="Live Intelligence Rail">
+    return renderRailShell(
+      <>
         <div className={s.railHead}>
           <div className={s.railHeadRow}>
             <span className={s.railTypeBadge} data-tone={isKev ? "kev" : "signal"}>
@@ -1061,7 +1246,7 @@ export default function IntelligenceRail({
             </>
           )}
         </div>
-      </aside>
+      </>,
     );
   }
 
@@ -1069,8 +1254,8 @@ export default function IntelligenceRail({
   const cid = (selection.classId || "OTHER").toUpperCase();
   const cl = clusterById.get(cid);
 
-  return (
-    <aside className={s.rail} aria-label="Live Intelligence Rail">
+  return renderRailShell(
+    <>
       <div className={s.railHead}>
         <div className={s.railHeadRow}>
           <span className={s.railTypeBadge} data-tone="local">
@@ -1120,6 +1305,6 @@ export default function IntelligenceRail({
         />
         {selection.classId && renderReportsSection(`Related ${cid} H1 Reports`)}
       </div>
-    </aside>
+    </>,
   );
 }

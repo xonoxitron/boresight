@@ -1,6 +1,6 @@
 # Boresight: Brand Identity, Visual System & GitHub SEO/SEM Guide
 
-This guide codifies the visual identity, dark/light color system, `assets/` inventory, GitHub metadata (`gh repo edit`), cross-repo `xonoxitron` positioning, and launch copy for **Boresight** (`v0.3.0`, `https://github.com/xonoxitron/boresight`). For the original brand collision audit and UI token derivations, see [`docs/BRANDING.md`](BRANDING.md).
+This guide codifies the visual identity, dark/light color system, `assets/` inventory, GitHub metadata (`gh repo edit`), cross-repo `xonoxitron` positioning, and launch copy for **Boresight** (`v0.4.0`, `https://github.com/xonoxitron/boresight`). For the original brand collision audit and UI token derivations, see [`docs/BRANDING.md`](BRANDING.md).
 
 ---
 
@@ -64,7 +64,7 @@ Every vector SVG is XML-validated (`viewBox`, explicit `width`/`height`, zero re
 
 - **Label Background (`labelColor`)**: `171612`
 - **Neutral Value Background (`color`)**: `201E18` (CI, License, Corpus, Vectors, Trainset)
-- **Focal Accent (`color`)**: `FF622E` (Version `v0.3.0`, Engine `ASMIE v0.4.0`)
+- **Focal Accent (`color`)**: `FF622E` (Version `v0.4.0`, Engine `ASMIE v0.4.0`)
 - **Offline Lock Accent (`color`)**: `5EC98B` (Runtime `100% Offline · 0 Cloud`)
 
 ### 3.3 Self-Hosted Typography
@@ -119,7 +119,7 @@ gh repo edit xonoxitron/boresight \
 | Repository | Layer | Relationship to Boresight |
 | :--- | :--- | :--- |
 | [**`xonoxitron/asmie`**](https://github.com/xonoxitron/asmie) (`v0.4.0`, MIT) | Bare-Metal Inference Engine | Pinned submodule powering Boresight's local LLM decode (`33.44 / 11.61 tok/s`), `89.8x` `ASPX` prefix restore, `1.32 us` `.asml` LoRA, JSON/ENUM FSMs, and `ARAG v1` vector conventions |
-| [**`xonoxitron/boresight`**](https://github.com/xonoxitron/boresight) (`v0.3.0`, MIT) | Local Security Intelligence Hub | Unifies `15,316` HackerOne reports, `11` lateral feeds, `6,354` CVEs, `74,840` Int8 vectors, Retrieval v2, 5-Lens Command Deck & `/enrich`, 16-tool Dual MCP + 5 Resources, OpenAI/Ollama/Anthropic tool calling, 1-cmd `init`/`hunt`/`enrich`, Rust/C99/Go/Node `ARAG v1`, and 60K LoRA trainsets |
+| [**`xonoxitron/boresight`**](https://github.com/xonoxitron/boresight) (`v0.4.0`, MIT) | Local Security Intelligence Hub | Unifies `15,316` HackerOne reports (`14,900` CWEs, `28,367` `entity_links`), `11` lateral feeds, `6,354` CVEs, `74,840` Int8 vectors (`29.04 MB` C99 SIMD), Retrieval v3 (`0.9675` MRR), `439.5x` JSON bitset, WCAG 2.1 AA Command Deck + `/enrich` + `/workspace`, MCP `2025-06-18` (16 tools + 5 Resources), streaming OpenAI/Ollama/Anthropic tools, Rust/C99/Go/Node `ARAG v1`, and 61.6K zero-drift LoRA trainsets |
 | [**`xonoxitron/metamorph`**](https://github.com/xonoxitron/metamorph) (`v2.5.0`, Apache-2.0) | Zero-Day Research Agent Skill | Queries Boresight via Stdio/HTTP MCP for CVE/KEV mapping, prior-art duplicate sweeps, and defense-bypass playbooks |
 | [**`xonoxitron/bounty-report-studio`**](https://github.com/xonoxitron/bounty-report-studio) (MIT) | Offline Disclosure Workbench | Downstream drafting companion after Boresight pre-report triage & duplicate-risk scoring |
 | [**`xonoxitron/ebpf-sentinel`**](https://github.com/xonoxitron/ebpf-sentinel) (MIT) | Rust eBPF Runtime Detection | Defensive telemetry counterpart to Boresight's `MITRE-ATTACK` and `SigmaHQ` corpus |

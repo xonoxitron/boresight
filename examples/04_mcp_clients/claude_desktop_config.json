@@ -1,13 +1,13 @@
 {
   "mcpServers": {
     "boresight": {
-      "command": "/home/matteo/Development/cyber-asmie/.venv/bin/boresight",
+      "command": "/path/to/boresight/.venv/bin/boresight",
       "args": [
         "mcp-stdio",
         "--readonly"
       ],
       "env": {
-        "BORESIGHT_DB": "/home/matteo/Development/cyber-asmie/data/boresight.db",
+        "BORESIGHT_DB": "/path/to/boresight/data/boresight.db",
         "BORESIGHT_OFFLINE": "1"
       }
     }

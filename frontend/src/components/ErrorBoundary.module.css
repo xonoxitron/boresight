@@ -1,0 +1,83 @@
+.wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px 20px;
+  min-height: 220px;
+  width: 100%;
+  background: var(--bg);
+}
+
+.compact {
+  min-height: 0;
+  padding: 14px;
+}
+
+.card {
+  width: min(560px, 100%);
+  padding: 18px 20px;
+  background: var(--panel);
+  border: 1px solid var(--line-hi);
+  border-top: 2px solid var(--kev);
+  border-radius: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.eyebrow {
+  font-size: 0.68rem;
+  letter-spacing: 0.1em;
+  color: var(--kev);
+  font-variation-settings: "MONO" 0.65;
+}
+
+.title {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.msg {
+  margin: 0;
+  font-size: 0.84rem;
+  line-height: 1.48;
+  color: var(--dim);
+  font-variation-settings: "MONO" 0.5;
+  overflow-wrap: anywhere;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.primary {
+  height: 32px;
+  padding: 0 13px;
+  border-radius: 5px;
+  background: var(--signal);
+  color: var(--signal-ink);
+  font-size: 0.78rem;
+  font-weight: 600;
+  font-variation-settings: "MONO" 0.55;
+}
+
+.btn {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 5px;
+  background: var(--raise);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  font-size: 0.78rem;
+  font-variation-settings: "MONO" 0.5;
+}
+
+.btn:hover {
+  border-color: var(--line-hi);
+  background: var(--line);
+}

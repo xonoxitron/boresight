@@ -4,13 +4,14 @@
 Spawns `.venv/bin/boresight mcp-stdio --readonly` over stdin/stdout (zero TCP
 ports, 100% offline) and walks through the complete MCP JSON-RPC 2.0 lifecycle:
   1. `initialize` + `notifications/initialized` + `ping`
-  2. `tools/list` (verifies all 14 read-only `boresight_*` tools)
-  3. `tools/call` on canonical `boresight_list_classes` & `boresight_get_program_history`
-  4. `tools/call` via transparent `hexbrain_*` alias (`hexbrain_find_bypasses`)
-  5. `tools/call` on source-filtered lateral infosec queries (`MITRE-ATTACK`,
+  2. `tools/list` (verifies all 16 read-only `boresight_*` tools + `outputSchema`)
+  3. `resources/list`, `resources/templates/list`, and `resources/read` across all 5 `boresight://*` URIs
+  4. `tools/call` on canonical `boresight_list_classes` & `boresight_get_program_history`
+  5. `tools/call` via transparent `hexbrain_*` alias (`hexbrain_find_bypasses`)
+  6. `tools/call` on source-filtered lateral infosec queries (`MITRE-ATTACK`,
      `OWASP-CheatSheets`, `GTFOBins`) via `boresight_semantic_search` & `boresight_find_payloads`
-  6. `prompts/list` & `prompts/get` (`hunt_program`)
-  7. Inspects tamper-evident HMAC-SHA256 receipts attached to every tool call.
+  7. `prompts/list` & `prompts/get` (`hunt_program`)
+  8. Inspects tamper-evident HMAC-SHA256 receipts attached to every tool call.
 
 Run:
     python3 examples/04_mcp_clients/stdio_mcp_client.py
@@ -29,7 +30,8 @@ from typing import Any, Dict, List, Optional
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_BIN = REPO_ROOT / ".venv" / "bin" / "boresight"
+_VENV_BIN = REPO_ROOT / ".venv" / ("Scripts" if os.name == "nt" else "bin")
+DEFAULT_BIN = _VENV_BIN / ("boresight.exe" if os.name == "nt" else "boresight")
 DEFAULT_DB = REPO_ROOT / "data" / "boresight.db"
 
 
@@ -159,14 +161,28 @@ def main() -> int:
         print(f"Protocol: {init['protocolVersion']}")
         print(f"Ping:     {pong}")
 
-        # 2. List all 14 tools
-        _section("2. tools/list (14 Canonical Read-Only Tools)")
+        # 2. List all 16 tools + outputSchema metadata
+        _section("2. tools/list (16 Canonical Read-Only Tools + outputSchema)")
         tools_res = mcp.request("tools/list")
         tools: List[Dict[str, Any]] = tools_res["tools"]
-        print(f"Advertised {len(tools)} tools:")
+        assert len(tools) == 16, f"Expected 16 MCP tools, got {len(tools)}"
+        with_out_schema = sum(1 for t in tools if isinstance(t.get("outputSchema"), dict))
+        print(f"Advertised {len(tools)} tools (outputSchema present on {with_out_schema}/{len(tools)}):")
         for t in tools:
             ro = t.get("annotations", {}).get("readOnlyHint")
-            print(f"  - {t['name']:<32} readOnly={ro}  | {t['title']}")
+            has_os = "yes" if isinstance(t.get("outputSchema"), dict) else "no"
+            print(f"  - {t['name']:<32} readOnly={ro} outputSchema={has_os:<3} | {t['title']}")
+
+        # 2b. MCP Resources (2 static + 3 URI templates)
+        _section("2b. MCP Resources (resources/list, resources/templates/list, resources/read)")
+        r_list = mcp.request("resources/list")["resources"]
+        r_tpls = mcp.request("resources/templates/list")["resourceTemplates"]
+        print(f"Static resources ({len(r_list)}): {[r['uri'] for r in r_list]}")
+        print(f"Templates ({len(r_tpls)}): {[t['uriTemplate'] for t in r_tpls]}")
+        for uri in ("boresight://stats", "boresight://classes", "boresight://cve/CVE-2021-41773"):
+            rr = mcp.request("resources/read", {"uri": uri})
+            text = rr["contents"][0]["text"]
+            print(f"  - read {uri:<32} -> {len(text):,} chars ({rr['contents'][0].get('mimeType')})")
 
         # 3. Canonical boresight_* calls
         _section(f"3. Canonical boresight_* Calls (classes + {args.program} history)")

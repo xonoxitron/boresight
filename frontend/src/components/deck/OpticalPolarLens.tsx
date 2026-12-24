@@ -43,7 +43,7 @@ function polarToCartesian(cx: number, cy: number, r: number, angleRad: number): 
   return [cx + Math.cos(angleRad) * r, cy + Math.sin(angleRad) * r];
 }
 
-function annularArcPath(
+export function annularArcPath(
   cx: number,
   cy: number,
   rIn: number,
@@ -69,7 +69,6 @@ function meanSevIndex(c: GraphClass): number {
   for (const w of c.weaknesses) {
     const wt = Math.max(1, w.count);
     wSum += wt;
-    // w.sev is a string of digits '0'..'4' or single severity
     if (w.sev && /^[0-4]+$/.test(w.sev)) {
       let avg = 0;
       for (let i = 0; i < w.sev.length; i++) avg += Number(w.sev[i]);
@@ -122,6 +121,7 @@ export default function OpticalPolarLens({
   selection,
   onFocusClass,
   onSelect,
+  onRetry,
 }: {
   graph: Graph;
   loading?: boolean;
@@ -132,6 +132,7 @@ export default function OpticalPolarLens({
   selection: DeckSelection;
   onFocusClass: (classId: string | null) => void;
   onSelect: (sel: DeckSelection) => void;
+  onRetry?: () => void;
 }) {
   const { theme } = useTheme();
   const pal = useMemo(() => getOpticalCanvasColors(theme), [theme]);
@@ -139,7 +140,6 @@ export default function OpticalPolarLens({
   const [size, setSize] = useState({ w: 1000, h: 680 });
   const [hovered, setHovered] = useState<ArcSeg | null>(null);
 
-  // Clear stale hover state whenever focus/selection changes (unmounted SVG arc won't fire mouseleave)
   useEffect(() => {
     setHovered(null);
   }, [focusedClassId, selection]);
@@ -162,7 +162,6 @@ export default function OpticalPolarLens({
   const railOpen = selection !== null;
   const maxR = Math.max(136, Math.min(size.w * (railOpen ? 0.305 : 0.335), size.h * 0.405));
 
-  // Concentric precision radii echoing assets/boresight-logo.svg
   const rBezel = maxR * 0.99;
   const rOuter2 = maxR * 0.89;
   const rInner2 = maxR * 0.72;
@@ -178,7 +177,6 @@ export default function OpticalPolarLens({
     [graph.classes, focusedClassId],
   );
 
-  // Build inner & outer arcs
   const { innerArcs, outerArcs, totalMetric } = useMemo(() => {
     const classes = [...graph.classes].sort((a, b) =>
       metric === "bounty" ? b.bounty - a.bounty : b.count - a.count,
@@ -191,8 +189,6 @@ export default function OpticalPolarLens({
     const startOffset = -Math.PI / 2;
 
     if (focusedClass) {
-      // Zoomed single-class mode: Inner ring shows focused class + faint step-out indicator;
-      // Outer ring expands ALL weaknesses of focusedClass cleanly across 360 deg!
       const weaks = [...focusedClass.weaknesses].sort((a, b) => valOfWeak(b) - valOfWeak(a));
       const total = weaks.reduce((t, w) => t + valOfWeak(w), 0) || 1;
       const baseCol = colorMode === "severity" ? sevColor(meanSevIndex(focusedClass), theme) : classColor(focusedClass.id, theme);
@@ -237,7 +233,6 @@ export default function OpticalPolarLens({
       return { innerArcs: inner, outerArcs: outer, totalMetric: total };
     }
 
-    // Overview mode: 18 precision-spaced class arcs on Inner Ring, proportional top weaknesses on Outer Ring
     const total = classes.reduce((t, c) => t + valOfClass(c), 0) || 1;
     const pad = 0.022;
     const usable = Math.PI * 2 - pad * classes.length;
@@ -264,7 +259,6 @@ export default function OpticalPolarLens({
         shortLabel: c.id,
       });
 
-      // Top weaknesses inside this class angular sector (keep crisp >= 1.5 deg slices)
       const weaks = [...c.weaknesses].sort((a, b) => valOfWeak(b) - valOfWeak(a));
       const wTotal = weaks.reduce((t, w) => t + valOfWeak(w), 0) || 1;
       const shown = weaks.slice(0, 6);
@@ -298,7 +292,6 @@ export default function OpticalPolarLens({
     return { innerArcs: inner, outerArcs: outer, totalMetric: total };
   }, [graph.classes, metric, colorMode, focusedClass, theme]);
 
-  // Collision-resolved radial callouts on prominent arcs (strictly clamped inside viewport, never overlapping 000/180 deg)
   const callouts = useMemo<CalloutItem[]>(() => {
     if (focusedClass && outerArcs.length <= 1) return [];
     const sourceArcs = focusedClass
@@ -357,13 +350,11 @@ export default function OpticalPolarLens({
         })
         .sort((a, b) => a.y - b.y);
 
-      // Push down overlaps
       for (let i = 1; i < items.length; i++) {
         if (items[i].y - items[i - 1].y < minGap) {
           items[i].y = items[i - 1].y + minGap;
         }
       }
-      // Pull up if overflowing bottom
       if (items.length && items[items.length - 1].y > maxY) {
         items[items.length - 1].y = maxY;
         for (let i = items.length - 2; i >= 0; i--) {
@@ -391,7 +382,6 @@ export default function OpticalPolarLens({
     hovered,
   ]);
 
-  // 72 graduated bezel ticks (every 5 deg; major every 15 deg; cardinal at 0/90/180/270)
   const bezelTicks = useMemo(() => {
     const minor: string[] = [];
     const major: string[] = [];
@@ -410,7 +400,6 @@ export default function OpticalPolarLens({
     return { minor: minor.join(" "), major: major.join(" ") };
   }, [cx, cy, rBezel]);
 
-  // Active Center Aperture HUD data
   const aperture = useMemo(() => {
     if (hovered) {
       const cnt = hovered.weakness ? hovered.weakness.count : hovered.cls.count;
@@ -479,25 +468,37 @@ export default function OpticalPolarLens({
     }
   };
 
+  const handleArcKey = (e: React.KeyboardEvent, seg: ArcSeg) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      handleArcClick(seg);
+    }
+  };
+
   return (
     <div ref={wrapRef} className={s.stage}>
       <div className={s.svgWrap}>
         {loading && graph.classes.length === 0 && (
-          <div className={s.lensCenterMsg}>
+          <div className={s.lensCenterMsg} role="status" aria-live="polite">
             <strong>Calibrating Concentric Optical Polar Reticle...</strong>
             <span>Aggregating 18 vulnerability classes and weakness arcs from local SQLite</span>
           </div>
         )}
         {!loading && error && graph.classes.length === 0 && (
-          <div className={s.lensCenterMsg}>
+          <div className={`${s.lensCenterMsg} ${s.lensCenterMsgInteractive}`} role="alert">
             <strong style={{ color: "var(--kev)" }}>Optical Polar Error</strong>
             <span>{error}</span>
+            {onRetry && (
+              <button type="button" className={s.retryBtn} onClick={onRetry}>
+                Retry
+              </button>
+            )}
           </div>
         )}
         <svg
           className={s.svgCanvas}
           viewBox={`0 0 ${size.w} ${size.h}`}
-          role="img"
+          role="group"
           aria-label="Boresight Concentric Optical Polar Vulnerability Sunburst"
           onMouseLeave={() => setHovered(null)}
         >
@@ -508,16 +509,13 @@ export default function OpticalPolarLens({
             </radialGradient>
           </defs>
 
-          {/* Subtle ambient radial aperture glow */}
           <circle cx={cx} cy={cy} r={rOuter2 + 24} fill="url(#polarApertureGlow)" />
 
-          {/* Outer Graduated 72-tick Azimuthal Bezel */}
           <circle cx={cx} cy={cy} r={rBezel} fill="none" stroke={pal.line} strokeWidth="1" />
           <circle cx={cx} cy={cy} r={rOuter2 + 3} fill="none" stroke={pal.lineSubtle} strokeWidth="0.9" />
           <path d={bezelTicks.minor} fill="none" stroke={pal.lineHi} strokeWidth="1" strokeOpacity="0.65" />
           <path d={bezelTicks.major} fill="none" stroke={pal.dim} strokeWidth="1.4" strokeOpacity="0.88" />
 
-          {/* Cardinal degree markers (000 / 090 / 180 / 270) */}
           <g
             fontFamily="var(--font-mono)"
             fontSize="10"
@@ -526,6 +524,7 @@ export default function OpticalPolarLens({
             fill={pal.dim}
             fillOpacity="0.88"
             textAnchor="middle"
+            aria-hidden="true"
           >
             <text x={cx} y={cy - rBezel - 11}>
               000°
@@ -541,7 +540,7 @@ export default function OpticalPolarLens({
             </text>
           </g>
 
-          {/* Inner Ring: 18 Precision-Spaced Class Arcs */}
+          {/* Inner Ring: 18 Precision-Spaced Class Arcs (keyboard accessible) */}
           <g>
             {innerArcs.map((seg) => {
               const isSel =
@@ -559,15 +558,22 @@ export default function OpticalPolarLens({
                   stroke={isSel ? pal.signal : isHov ? pal.ink : pal.bg}
                   strokeWidth={isSel ? 2 : isHov ? 1.5 : 1}
                   style={{ cursor: "pointer", transition: "fill-opacity 0.14s" }}
+                  role="button"
+                  tabIndex={0}
+                  aria-pressed={isSel}
+                  aria-label={`Class ${seg.cls.id}: ${seg.cls.name}, ${num(seg.cls.count)} reports, ${money(seg.cls.bounty) || "$0"} bounties`}
                   onMouseEnter={() => setHovered(seg)}
                   onMouseLeave={() => setHovered(null)}
+                  onFocus={() => setHovered(seg)}
+                  onBlur={() => setHovered(null)}
                   onClick={() => handleArcClick(seg)}
+                  onKeyDown={(e) => handleArcKey(e, seg)}
                 />
               );
             })}
           </g>
 
-          {/* Outer Ring: Proportional Weakness Arcs */}
+          {/* Outer Ring: Proportional Weakness Arcs (keyboard accessible) */}
           <g>
             {outerArcs.map((seg) => {
               const isSel = selection?.kind === "weakness" && selection.name === seg.weakness?.name;
@@ -591,15 +597,22 @@ export default function OpticalPolarLens({
                   stroke={isSel ? pal.signal : isHov ? pal.ink : pal.bg}
                   strokeWidth={isSel ? 1.8 : isHov ? 1.4 : 0.8}
                   style={{ cursor: "pointer", transition: "fill-opacity 0.14s" }}
+                  role="button"
+                  tabIndex={0}
+                  aria-pressed={isSel}
+                  aria-label={`Weakness ${seg.label} in ${seg.cls.id}: ${num(seg.weakness?.count ?? 0)} reports`}
                   onMouseEnter={() => setHovered(seg)}
                   onMouseLeave={() => setHovered(null)}
+                  onFocus={() => setHovered(seg)}
+                  onBlur={() => setHovered(null)}
                   onClick={() => handleArcClick(seg)}
+                  onKeyDown={(e) => handleArcKey(e, seg)}
                 />
               );
             })}
           </g>
 
-          {/* Center Optical Aperture (directly echoing boresight-logo.svg) */}
+          {/* Center Optical Aperture */}
           <g>
             <circle
               cx={cx}
@@ -619,7 +632,6 @@ export default function OpticalPolarLens({
               strokeWidth="1.2"
               strokeDasharray="18 10"
             />
-            {/* Cardinal aperture crosshair ticks */}
             <path
               d={`M ${cx} ${cy - rAperture} V ${cy - rAperture + 10} M ${cx} ${cy + rAperture - 10} V ${cy + rAperture} M ${cx - rAperture} ${cy} H ${cx - rAperture + 10} M ${cx + rAperture - 10} ${cy} H ${cx + rAperture}`}
               stroke={pal.dim}
@@ -640,7 +652,6 @@ export default function OpticalPolarLens({
               {aperture.eyebrow}
             </text>
 
-            {/* Full wrapped title inside aperture */}
             <g
               textAnchor="middle"
               fontFamily="var(--font-sans)"
@@ -659,7 +670,6 @@ export default function OpticalPolarLens({
               ))}
             </g>
 
-            {/* Primary tabular count */}
             <text
               x={cx}
               y={cy + 30}
@@ -672,7 +682,6 @@ export default function OpticalPolarLens({
               {num(aperture.count)}
             </text>
 
-            {/* Bounty & percentage share */}
             <text
               x={cx}
               y={cy + 50}
@@ -685,13 +694,22 @@ export default function OpticalPolarLens({
               {pct(aperture.share, 1)} share
             </text>
 
-            {/* Interactive Step-Out Button inside aperture when focused on a class */}
             {focusedClass && (
               <g
                 style={{ cursor: "pointer" }}
+                role="button"
+                tabIndex={0}
+                aria-label="Step out to all 18 vulnerability classes"
                 onClick={() => {
                   onFocusClass(null);
                   onSelect(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onFocusClass(null);
+                    onSelect(null);
+                  }
                 }}
               >
                 <rect
@@ -719,7 +737,7 @@ export default function OpticalPolarLens({
             )}
           </g>
 
-          {/* Zero-Overlap Collision-Resolved Outer Callouts (arcs >= 12 deg only) */}
+          {/* Zero-Overlap Collision-Resolved Outer Callouts */}
           <g>
             {callouts.map((c) => {
               const isRight = c.side === "right";
@@ -728,9 +746,15 @@ export default function OpticalPolarLens({
                 <g
                   key={c.key}
                   style={{ cursor: "pointer" }}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`${c.label} (${c.countText})`}
                   onMouseEnter={() => setHovered(c.seg)}
                   onMouseLeave={() => setHovered(null)}
+                  onFocus={() => setHovered(c.seg)}
+                  onBlur={() => setHovered(null)}
                   onClick={() => handleArcClick(c.seg)}
+                  onKeyDown={(e) => handleArcKey(e, c.seg)}
                 >
                   <polyline
                     points={`${c.anchorX.toFixed(1)},${c.anchorY.toFixed(1)} ${c.elbowX.toFixed(1)},${c.y.toFixed(1)} ${c.x.toFixed(1)},${c.y.toFixed(1)}`}
@@ -762,11 +786,11 @@ export default function OpticalPolarLens({
       {/* Bottom-left Quick Hint & Legend */}
       <div className={s.legendHud}>
         <span className={s.legendItem}>
-          <span className={s.sevDot} style={{ background: "#FF622E" }} />
+          <span className={s.sevDot} style={{ background: "var(--signal)" }} />
           Inner Ring: 18 Classes
         </span>
         <span className={s.legendItem}>
-          <span className={s.sevDot} style={{ background: "#5EC98B" }} />
+          <span className={s.sevDot} style={{ background: "var(--local)" }} />
           Outer Ring: Weaknesses
         </span>
         <span>

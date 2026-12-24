@@ -9,17 +9,23 @@ HARD SAFETY RULES:
 - Verify `content-type` contains `json`.
 - On HTTP 403 or non-JSON Cloudflare HTML challenge: STOP IMMEDIATELY (exit code 43,
   status `paused_challenge`) - NEVER attempt to bypass/solve any anti-bot challenge.
-- On HTTP 429: automatically slow down + exponential backoff (15s -> 30s -> 60s -> 120s).
-- On HTTP 404/410: record terminal `detail_at` + `detail_status` so it is never re-fetched.
+- On HTTP 429: obey `Retry-After` + exponential backoff + jitter (15s -> 30s -> 60s -> 120s).
+- On HTTP 404/410: record terminal `detail_at` + `detail_status` so it is never re-fetched
+  unless `--refresh-stale-days` is explicitly requested.
+- On SIGTERM / SIGINT: flush buffered rows cleanly before exiting so zero fetched rows are lost.
 """
 
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 import gzip
 import hashlib
 import json
+import random
+import signal
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,7 +35,9 @@ import httpx
 
 from ._db import (
     DEFAULT_DB_PATH,
+    USER_AGENT,
     connect_db,
+    parse_retry_after,
     set_meta,
     touch_data_at,
     track_fetch_run,
@@ -37,7 +45,6 @@ from ._db import (
 )
 from .indexer import cwe_for_weakness, index_reports_in_tx, synthesize_cvss_vector
 
-USER_AGENT = "boresight-ingest/0.1"
 CHALLENGE_EXIT_CODE = 43
 RATE_LIMIT_EXIT_CODE = 42
 
@@ -51,10 +58,11 @@ class FetchResult:
     raw_bytes: bytes | None = None
     payload: dict[str, Any] | None = None
     error: str | None = None
+    retry_after: float | None = None
 
 
 class AdaptiveTokenBucket:
-    """Async global AIMD pacing limiter with shared pause gate for 429 backoff."""
+    """Async global AIMD pacing limiter with jitter and shared pause gate for 429 backoff."""
 
     def __init__(self, rate_per_sec: float) -> None:
         self.min_rate = 0.7
@@ -73,7 +81,8 @@ class AdaptiveTokenBucket:
                 now = time.monotonic()
                 self._next_slot = max(self._next_slot, now)
             interval = 1.0 / self.rate
-            wait = self._next_slot - now
+            jitter = random.uniform(0.0, min(0.15, interval * 0.2))
+            wait = (self._next_slot - now) + jitter
             if wait > 0:
                 await asyncio.sleep(wait)
                 now = time.monotonic()
@@ -90,7 +99,8 @@ class AdaptiveTokenBucket:
         async with self._lock:
             now = time.monotonic()
             self._clean_streak = 0
-            self._paused_until = max(self._paused_until, now + seconds)
+            eff = seconds + random.uniform(0.0, min(5.0, seconds * 0.15))
+            self._paused_until = max(self._paused_until, now + eff)
             self.rate = max(self.min_rate, self.rate * 0.75)
 
 
@@ -322,7 +332,7 @@ def _commit_batch(
         if inline_index and ok_ids:
             ph = ",".join("?" for _ in ok_ids)
             rows = conn.execute(
-                f"SELECT id, title, weakness, weakness_guess, cwe_id, summary, body FROM reports WHERE id IN ({ph})",
+                f"SELECT id, title, weakness, weakness_guess, cwe_id, summary, body FROM reports WHERE id IN ({ph})",  # nosec B608
                 ok_ids,
             ).fetchall()
             index_reports_in_tx(conn, rows, known_ids)
@@ -356,7 +366,8 @@ async def _fetch_one(
     if status == 403:
         return FetchResult(report_id, program_name_hint, "challenge", status, error="http_403_cloudflare")
     if status == 429:
-        return FetchResult(report_id, program_name_hint, "rate_limit", status, error="http_429")
+        ra = parse_retry_after(resp.headers.get("retry-after"), max_seconds=300.0)
+        return FetchResult(report_id, program_name_hint, "rate_limit", status, error="http_429", retry_after=ra)
     if status in (404, 410):
         return FetchResult(report_id, program_name_hint, "not_found", status)
     if status >= 500:
@@ -442,80 +453,103 @@ async def _run_fetch_loop(
                 flush=True,
             )
 
+    # Install graceful SIGTERM/SIGINT handler on main thread to flush buffered rows cleanly.
+    prev_handlers: dict[int, Any] = {}
+    loop = asyncio.get_running_loop()
+    if threading.current_thread() is threading.main_thread():
+        def _on_signal(signum: int, _frame: Any) -> None:
+            nonlocal stop_reason, stop_detail
+            stop_reason = "cancelled"
+            stop_detail = f"Received signal {signum}; flushing buffered batch"
+            loop.call_soon_threadsafe(stop_event.set)
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _on_signal)
+            except (ValueError, OSError):
+                pass
+
     limits = httpx.Limits(max_connections=max(4, concurrency * 2), max_keepalive_connections=max(4, concurrency * 2))
     headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
 
-    async with httpx.AsyncClient(
-        http2=False,
-        timeout=httpx.Timeout(18.0, connect=10.0),
-        follow_redirects=True,
-        limits=limits,
-        headers=headers,
-    ) as client:
+    try:
+        async with httpx.AsyncClient(
+            http2=False,
+            timeout=httpx.Timeout(18.0, connect=10.0),
+            follow_redirects=True,
+            limits=limits,
+            headers=headers,
+        ) as client:
 
-        async def worker() -> None:
-            nonlocal stop_reason, stop_detail, consec_429, last_429_mono
-            while not stop_event.is_set():
-                try:
-                    item = pending_queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    return
-                if item is None:
-                    return
-                rid, pname = item
-                res = await _fetch_one(client, bucket, rid, pname)
+            async def worker() -> None:
+                nonlocal stop_reason, stop_detail, consec_429, last_429_mono
+                while not stop_event.is_set():
+                    try:
+                        item = pending_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        return
+                    if item is None:
+                        return
+                    rid, pname = item
+                    res = await _fetch_one(client, bucket, rid, pname)
 
-                if res.kind == "challenge":
-                    async with state_lock:
-                        stop_reason = "paused_challenge"
-                        stop_detail = f"report {rid}: {res.error}"
-                        stop_event.set()
-                    print(f"[h1-details] HARD STOP ({stop_reason}): {stop_detail}", flush=True)
-                    return
+                    if res.kind == "challenge":
+                        async with state_lock:
+                            stop_reason = "paused_challenge"
+                            stop_detail = f"report {rid}: {res.error}"
+                            stop_event.set()
+                        print(f"[h1-details] HARD STOP ({stop_reason}): {stop_detail}", flush=True)
+                        return
 
-                if res.kind == "rate_limit":
-                    do_backoff = False
-                    wait_s = 15.0
-                    async with state_lock:
-                        totals["rate_limits"] += 1
-                        now_m = time.monotonic()
-                        if now_m - last_429_mono > 5.0:
-                            last_429_mono = now_m
-                            consec_429 += 1
-                            do_backoff = True
-                            step = min(consec_429 - 1, len(backoff_schedule) - 1)
-                            wait_s = backoff_schedule[step]
-                            if consec_429 > 8:
-                                stop_reason = "paused_rate_limit"
-                                stop_detail = f"Repeated HTTP 429 ({consec_429}x) at report {rid}"
-                                stop_event.set()
-                                print(f"[h1-details] STOP ({stop_reason}): {stop_detail}", flush=True)
-                                return
-                    if do_backoff:
-                        print(
-                            f"[h1-details] HTTP 429 on #{rid} (streak={consec_429}); backing off {wait_s:.0f}s "
-                            f"and slowing to {max(bucket.min_rate, bucket.rate * 0.75):.2f} req/s",
-                            flush=True,
-                        )
-                        await bucket.backoff(wait_s)
-                    pending_queue.put_nowait((rid, pname))
-                    continue
+                    if res.kind == "rate_limit":
+                        do_backoff = False
+                        wait_s = 15.0
+                        async with state_lock:
+                            totals["rate_limits"] += 1
+                            now_m = time.monotonic()
+                            if now_m - last_429_mono > 5.0:
+                                last_429_mono = now_m
+                                consec_429 += 1
+                                do_backoff = True
+                                step = min(consec_429 - 1, len(backoff_schedule) - 1)
+                                wait_s = max(backoff_schedule[step], res.retry_after or 0.0)
+                                if consec_429 > 8:
+                                    stop_reason = "paused_rate_limit"
+                                    stop_detail = f"Repeated HTTP 429 ({consec_429}x) at report {rid}"
+                                    stop_event.set()
+                                    print(f"[h1-details] STOP ({stop_reason}): {stop_detail}", flush=True)
+                                    return
+                        if do_backoff:
+                            print(
+                                f"[h1-details] HTTP 429 on #{rid} (streak={consec_429}); backing off {wait_s:.0f}s "
+                                f"and slowing to {max(bucket.min_rate, bucket.rate * 0.75):.2f} req/s",
+                                flush=True,
+                            )
+                            await bucket.backoff(wait_s)
+                        pending_queue.put_nowait((rid, pname))
+                        continue
 
-                if res.kind in ("ok", "not_found"):
-                    async with state_lock:
-                        consec_429 = 0
-                    await bucket.note_success()
+                    if res.kind in ("ok", "not_found"):
+                        async with state_lock:
+                            consec_429 = 0
+                        await bucket.note_success()
 
-                async with batch_lock:
-                    batch_buf.append(res)
-                    if len(batch_buf) >= batch_size:
-                        flush_batch_sync()
+                    async with batch_lock:
+                        batch_buf.append(res)
+                        if len(batch_buf) >= batch_size:
+                            flush_batch_sync()
 
-        workers = [asyncio.create_task(worker()) for _ in range(max(1, concurrency))]
-        await asyncio.gather(*workers)
-
-    # Flush remaining buffered rows
-    flush_batch_sync()
+            workers = [asyncio.create_task(worker()) for _ in range(max(1, concurrency))]
+            await asyncio.gather(*workers)
+    finally:
+        # Always flush remaining buffered rows (including on SIGTERM/SIGINT!)
+        flush_batch_sync()
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                pass
 
     elapsed = time.monotonic() - started_at
     return {
@@ -542,14 +576,22 @@ def ingest_h1_details(
     inline_index: bool = True,
     max_transient_rounds: int = 3,
     progress_every: int = 250,
+    refresh_stale_days: int | None = None,
 ) -> dict[str, Any]:
-    """Fetch full H1 report JSONs for pending rows (`detail_at IS NULL`).
+    """Fetch full H1 report JSONs for pending rows (`detail_at IS NULL`) and optional stale rows.
 
-    Priority order: `(weakness IS NULL) DESC, votes DESC, id DESC`.
-    If `gap_ms` is specified and `concurrency == 1`, overrides `rate_per_sec = 1000 / gap_ms`.
+    Priority order: `(detail_at IS NULL) DESC, (weakness IS NULL) DESC, votes DESC, id DESC`.
+    If `refresh_stale_days` (> 0) is set, also revisits stale 404/410 or bounty-less rows whose
+    `detail_at` is older than `refresh_stale_days` days.
     """
     eff_rate = (1000.0 / gap_ms) if (gap_ms and gap_ms > 0 and concurrency == 1) else rate_per_sec
     eff_gap_ms = int(round(1000.0 / max(0.1, eff_rate)))
+
+    stale_cutoff_iso: str | None = None
+    if refresh_stale_days is not None and refresh_stale_days > 0:
+        stale_cutoff_iso = (
+            datetime.now(timezone.utc) - timedelta(days=int(refresh_stale_days))
+        ).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
     conn = connect_db(db_path, init_schema=True)
     try:
@@ -560,6 +602,7 @@ def ingest_h1_details(
             "rate_per_sec": round(eff_rate, 3),
             "batch_size": batch_size,
             "inline_index": inline_index,
+            "refresh_stale_days": refresh_stale_days,
         }
         with track_fetch_run(conn, "h1_details", gap_ms=eff_gap_ms, config=cfg) as run:
             rounds_done = 0
@@ -578,18 +621,29 @@ def ingest_h1_details(
             remaining_cap = max_reports
             while rounds_done < max(1, max_transient_rounds):
                 limit_sql = "LIMIT ?" if remaining_cap is not None else ""
-                params: tuple[Any, ...] = (remaining_cap,) if remaining_cap is not None else ()
-                # On round 0, fetch all pending; on retry rounds, only retry rows with < 5 total attempts
-                attempt_filter = "" if rounds_done == 0 else "AND detail_attempts < 5"
+                params: list[Any] = []
+                if stale_cutoff_iso and rounds_done == 0:
+                    where_sql = (
+                        "(detail_at IS NULL OR "
+                        "(detail_at < ? AND (detail_status IN (404, 410) OR bounty IS NULL)))"
+                    )
+                    params.append(stale_cutoff_iso)
+                else:
+                    attempt_filter = "" if rounds_done == 0 else "AND detail_attempts < 5"
+                    where_sql = f"detail_at IS NULL {attempt_filter}"
+
+                if remaining_cap is not None:
+                    params.append(remaining_cap)
+
                 rows = conn.execute(
                     f"""
                     SELECT id, program_name
                     FROM reports
-                    WHERE detail_at IS NULL {attempt_filter}
-                    ORDER BY (weakness IS NULL) DESC, votes DESC, id DESC
+                    WHERE {where_sql}
+                    ORDER BY (detail_at IS NULL) DESC, (weakness IS NULL) DESC, votes DESC, id DESC
                     {limit_sql}
-                    """,
-                    params,
+                    """,  # nosec B608
+                    tuple(params),
                 ).fetchall()
                 if not rows:
                     break
@@ -632,21 +686,21 @@ def ingest_h1_details(
                     break
 
                 if remaining_cap is not None:
-                    # We ran a bounded seed batch; don't silently exceed max_reports on retry unless retrying transient ones
                     if res["transient_errors"] == 0:
                         break
                     remaining_cap = res["transient_errors"]
                 elif res["transient_errors"] == 0:
                     break
 
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                set_meta(conn, "details_synced_at", utc_now_iso())
-                touch_data_at(conn)
-                conn.execute("COMMIT")
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
+            if combined_stats["attempted"] > 0:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    set_meta(conn, "details_synced_at", utc_now_iso())
+                    touch_data_at(conn)
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
 
         pending_left = conn.execute("SELECT COUNT(*) FROM reports WHERE detail_at IS NULL").fetchone()[0]
         combined_stats["pending_remaining"] = pending_left

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import type { RefObject } from "react";
 import { num } from "@/lib/format";
+import { SpatialGrid } from "@/lib/spatialGrid";
 import { useTheme } from "@/lib/ThemeContext";
 import type { CveMatrixPoint, CveMatrixResponse, DeckSelection } from "@/lib/types";
 import type { ZoomHandle } from "./SemanticMapLens";
@@ -10,8 +11,14 @@ import s from "./deck.module.css";
 type ViewBounds = {
   xMin: number;
   xMax: number;
-  yMin: number; // log10(epss), e.g. -4 (0.01%) to 0 (100%)
+  yMin: number; // log10(epss), e.g. -3 (0.1%) to 0 (100%)
   yMax: number;
+};
+
+type PreppedCve = {
+  pt: CveMatrixPoint;
+  x: number;
+  y: number;
 };
 
 const DEFAULT_BOUNDS: ViewBounds = {
@@ -42,11 +49,13 @@ export default function CveRiskLens({
   nucleiOnly,
   highEpssOnly,
   searchQuery,
+  tableView = false,
   selection,
   zoomRef,
   onZoomChange,
   onVisibleCount,
   onSelect,
+  onRetry,
 }: {
   data: CveMatrixResponse | null;
   loading: boolean;
@@ -55,22 +64,34 @@ export default function CveRiskLens({
   nucleiOnly: boolean;
   highEpssOnly: boolean;
   searchQuery: string;
+  tableView?: boolean;
   selection: DeckSelection;
   zoomRef: RefObject<ZoomHandle | null>;
   onZoomChange: (pct: number) => void;
   onVisibleCount: (visible: number, total: number) => void;
   onSelect: (sel: DeckSelection) => void;
+  onRetry?: () => void;
 }) {
   const { theme } = useTheme();
   const pal = useMemo(() => getOpticalCanvasColors(theme), [theme]);
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const coordTextRef = useRef<HTMLSpanElement>(null);
+
   const [size, setSize] = useState({ w: 1000, h: 680 });
   const [hover, setHover] = useState<{ pt: CveMatrixPoint; sx: number; sy: number } | null>(null);
-  const [cursorInfo, setCursorInfo] = useState<{ year: number; epssPct: number } | null>(null);
+  const [tableLimit, setTableLimit] = useState(120);
 
   const boundsRef = useRef<ViewBounds>({ ...DEFAULT_BOUNDS });
-  const drawRef = useRef<() => void>(() => {});
+  const hoverRef = useRef<{ pt: CveMatrixPoint; sx: number; sy: number } | null>(null);
+  const hoverRafRef = useRef<number>(0);
+  const pendingPointerRef = useRef<{ sx: number; sy: number } | null>(null);
+  const renderBaseRef = useRef<() => void>(() => {});
+  const compositeRef = useRef<() => void>(() => {});
+
+  const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchStartRef = useRef<{ dist: number; bounds: ViewBounds } | null>(null);
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -85,11 +106,17 @@ export default function CveRiskLens({
     return () => ro.disconnect();
   }, []);
 
+  useEffect(() => {
+    return () => {
+      if (hoverRafRef.current) cancelAnimationFrame(hoverRafRef.current);
+    };
+  }, []);
+
   // Precompute deterministic jittered coordinates for all points
-  const prepped = useMemo(() => {
+  const prepped = useMemo<PreppedCve[]>(() => {
     if (!data?.points.length) return [];
     const q = searchQuery.trim().toLowerCase();
-    const out: { pt: CveMatrixPoint; x: number; y: number }[] = [];
+    const out: PreppedCve[] = [];
     for (let i = 0; i < data.points.length; i++) {
       const pt = data.points[i];
       if (kevOnly && !pt.kev) continue;
@@ -112,11 +139,27 @@ export default function CveRiskLens({
     return out;
   }, [data, kevOnly, nucleiOnly, highEpssOnly, searchQuery]);
 
+  // O(1) 2D spatial index over prepped CVE points
+  const spatialGrid = useMemo(() => {
+    const wrapped = prepped.map((entry) => ({ x: entry.x, y: entry.y, item: entry }));
+    return new SpatialGrid(
+      wrapped,
+      {
+        minX: DEFAULT_BOUNDS.xMin,
+        maxX: DEFAULT_BOUNDS.xMax,
+        minY: DEFAULT_BOUNDS.yMin,
+        maxY: DEFAULT_BOUNDS.yMax,
+      },
+      64,
+      64,
+    );
+  }, [prepped]);
+
   useEffect(() => {
     onVisibleCount(prepped.length, data?.points.length ?? 0);
   }, [prepped.length, data?.points.length, onVisibleCount]);
 
-  // Plot padding inside canvas
+  // Plot padding inside canvas (kept exact for Playwright CVE-2021-41773 click calibration)
   const pad = { left: 66, right: 24, top: 24, bottom: 72 };
 
   const dataToScreen = useCallback(
@@ -180,7 +223,8 @@ export default function CveRiskLens({
       }
       boundsRef.current = { xMin, xMax, yMin, yMax };
       reportZoom();
-      drawRef.current();
+      renderBaseRef.current();
+      compositeRef.current();
     },
     [reportZoom],
   );
@@ -193,24 +237,31 @@ export default function CveRiskLens({
       reset: () => {
         boundsRef.current = { ...DEFAULT_BOUNDS };
         reportZoom();
-        drawRef.current();
+        renderBaseRef.current();
+        compositeRef.current();
       },
     }),
     [zoomAt, reportZoom],
   );
 
-  const draw = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
+  // Offscreen static base canvas render
+  const renderBase = useCallback(() => {
     const { w, h } = size;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-      canvas.width = Math.round(w * dpr);
-      canvas.height = Math.round(h * dpr);
+    const pw = Math.max(1, Math.round(w * dpr));
+    const ph = Math.max(1, Math.round(h * dpr));
+
+    if (!baseCanvasRef.current) {
+      baseCanvasRef.current = document.createElement("canvas");
     }
+    const base = baseCanvasRef.current;
+    if (base.width !== pw || base.height !== ph) {
+      base.width = pw;
+      base.height = ph;
+    }
+    const ctx = base.getContext("2d");
+    if (!ctx) return;
+
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
@@ -294,12 +345,11 @@ export default function CveRiskLens({
       ctx.fillText(String(yr), gx, pad.top + plotH + 8);
     }
 
-    // Crisp Axis Frame
     ctx.strokeStyle = pal.lineHi;
     ctx.lineWidth = 1;
     ctx.strokeRect(pad.left, pad.top, plotW, plotH);
 
-    // 4. Plot CVE Scatter Points (Clip inside plot frame, draw non-KEV first, Nuclei second, KEV on top!)
+    // 4. Plot CVE Scatter Points
     ctx.save();
     ctx.beginPath();
     ctx.rect(pad.left, pad.top, plotW, plotH);
@@ -322,7 +372,7 @@ export default function CveRiskLens({
       ctx.fill();
     }
 
-    // Layer B: Ready Nuclei Checks (Non-KEV) -> Solid Vermilion
+    // Layer B: Ready Nuclei Checks (Non-KEV)
     for (let i = 0; i < prepped.length; i++) {
       const { pt, x, y } = prepped[i];
       if (pt.kev || !pt.has_check) continue;
@@ -336,7 +386,7 @@ export default function CveRiskLens({
       ctx.fill();
     }
 
-    // Layer C: CISA KEV Exploited in the Wild -> Crimson (filled if Nuclei check, hollow ring if manual)
+    // Layer C: CISA KEV Exploited in the Wild
     for (let i = 0; i < prepped.length; i++) {
       const { pt, x, y } = prepped[i];
       if (!pt.kev) continue;
@@ -368,7 +418,7 @@ export default function CveRiskLens({
       }
     }
 
-    // 5. Optical Reticle Lock on Selected CVE
+    // Optical Reticle Lock on Selected CVE
     if (selCoords) {
       const [sx, sy] = selCoords;
       ctx.strokeStyle = pal.signal;
@@ -390,47 +440,88 @@ export default function CveRiskLens({
       ctx.stroke();
     }
 
-    // Hover highlight ring
-    if (hover) {
+    ctx.restore();
+  }, [size, prepped, selection, pad.left, pad.right, pad.top, pad.bottom, dataToScreen, pal]);
+
+  // Lightweight composite + hover highlight overlay
+  const composite = useCallback(() => {
+    const canvas = canvasRef.current;
+    const base = baseCanvasRef.current;
+    if (!canvas || !base) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const { w, h } = size;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const pw = Math.max(1, Math.round(w * dpr));
+    const ph = Math.max(1, Math.round(h * dpr));
+    if (canvas.width !== pw || canvas.height !== ph) {
+      canvas.width = pw;
+      canvas.height = ph;
+    }
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, pw, ph);
+    ctx.drawImage(base, 0, 0);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const hov = hoverRef.current;
+    if (hov) {
       ctx.beginPath();
       ctx.strokeStyle = pal.ink;
       ctx.lineWidth = 1.6;
-      ctx.arc(hover.sx, hover.sy, 7, 0, Math.PI * 2);
+      ctx.arc(hov.sx, hov.sy, 7, 0, Math.PI * 2);
       ctx.stroke();
     }
+  }, [size, pal]);
 
-    ctx.restore();
-  }, [size, prepped, selection, hover, pad.left, pad.right, pad.top, pad.bottom, dataToScreen, pal]);
+  renderBaseRef.current = renderBase;
+  compositeRef.current = composite;
 
-  drawRef.current = draw;
   useEffect(() => {
-    draw();
-  }, [draw]);
+    renderBase();
+    composite();
+  }, [renderBase, composite]);
 
+  // O(1) spatial grid hit-test with KEV > Nuclei > higher EPSS/CVSS priority tie-breaking
   const hitTest = useCallback(
     (sx: number, sy: number): { pt: CveMatrixPoint; sx: number; sy: number } | null => {
       const b = boundsRef.current;
       const { w, h } = size;
-      let best: { pt: CveMatrixPoint; sx: number; sy: number; score: number } | null = null;
       const maxD = 11;
-      for (let i = 0; i < prepped.length; i++) {
-        const { pt, x, y } = prepped[i];
+      const pw = Math.max(1, w - pad.left - pad.right);
+      const ph = Math.max(1, h - pad.top - pad.bottom);
+      const [dx, dy] = screenToData(sx, sy, b, w, h);
+      const rx = (maxD / pw) * (b.xMax - b.xMin);
+      const ry = (maxD / ph) * (b.yMax - b.yMin);
+      const candidates = spatialGrid.queryWindow(dx, dy, rx, ry);
+
+      let best: { pt: CveMatrixPoint; sx: number; sy: number; d: number; pri: number } | null = null;
+      for (let i = 0; i < candidates.length; i++) {
+        const { pt, x, y } = candidates[i].item;
         const [px, py] = dataToScreen(x, y, b, w, h);
         const d = Math.hypot(px - sx, py - sy);
-        if (d <= maxD) {
-          // Slightly favor KEV and Nuclei points on tie
-          const score = d - (pt.kev ? 2.2 : pt.has_check ? 1 : 0);
-          if (!best || score < best.score) {
-            best = { pt, sx: px, sy: py, score };
+        if (d > maxD) continue;
+        const pri =
+          (pt.kev ? 1_000_000 : 0) +
+          (pt.has_check ? 100_000 : 0) +
+          Math.round(pt.epss * 1000) +
+          Math.round((pt.cvss ?? 0) * 10);
+        if (!best) {
+          best = { pt, sx: px, sy: py, d, pri };
+        } else if (Math.abs(d - best.d) <= 4.0) {
+          if (pri > best.pri || (pri === best.pri && d < best.d)) {
+            best = { pt, sx: px, sy: py, d, pri };
           }
+        } else if (d < best.d) {
+          best = { pt, sx: px, sy: py, d, pri };
         }
       }
       return best ? { pt: best.pt, sx: best.sx, sy: best.sy } : null;
     },
-    [prepped, size, dataToScreen],
+    [spatialGrid, size, pad.left, pad.right, pad.top, pad.bottom, screenToData, dataToScreen],
   );
 
-  // Drag pan + click select
+  // Drag pan + pinch zoom + click select
   const dragRef = useRef<{
     active: boolean;
     moved: boolean;
@@ -440,14 +531,28 @@ export default function CveRiskLens({
   }>({ active: false, moved: false, startX: 0, startY: 0, orig: { ...DEFAULT_BOUNDS } });
 
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 && e.pointerType === "mouse") return;
     const rect = e.currentTarget.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
     e.currentTarget.setPointerCapture(e.pointerId);
+    pointersRef.current.set(e.pointerId, { x: sx, y: sy });
+
+    if (pointersRef.current.size === 2) {
+      const pts = [...pointersRef.current.values()];
+      pinchStartRef.current = {
+        dist: Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y)),
+        bounds: { ...boundsRef.current },
+      };
+      dragRef.current.active = false;
+      return;
+    }
+
     dragRef.current = {
       active: true,
       moved: false,
-      startX: e.clientX - rect.left,
-      startY: e.clientY - rect.top,
+      startX: sx,
+      startY: sy,
       orig: { ...boundsRef.current },
     };
   };
@@ -456,11 +561,36 @@ export default function CveRiskLens({
     const rect = e.currentTarget.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
-    const [dx, dy] = screenToData(sx, sy, boundsRef.current, size.w, size.h);
-    setCursorInfo({
-      year: Math.round(clamp(dx, 1999, 2026)),
-      epssPct: clamp(Math.pow(10, dy) * 100, 0.01, 100),
-    });
+
+    // Update HUD directly via DOM ref (zero React re-renders per mouse move!)
+    if (coordTextRef.current) {
+      const [dx, dy] = screenToData(sx, sy, boundsRef.current, size.w, size.h);
+      const yr = Math.round(clamp(dx, 1999, 2026));
+      const epssPct = clamp(Math.pow(10, dy) * 100, 0.01, 100);
+      coordTextRef.current.textContent = `YEAR ${yr} · EPSS ${epssPct >= 1 ? epssPct.toFixed(1) : epssPct.toFixed(2)}%`;
+    }
+
+    if (pointersRef.current.has(e.pointerId)) {
+      pointersRef.current.set(e.pointerId, { x: sx, y: sy });
+    }
+
+    if (pointersRef.current.size === 2 && pinchStartRef.current) {
+      const pts = [...pointersRef.current.values()];
+      const dist = Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+      const scale = dist / pinchStartRef.current.dist;
+      const ob = pinchStartRef.current.bounds;
+      const midX = (ob.xMin + ob.xMax) * 0.5;
+      const midY = (ob.yMin + ob.yMax) * 0.5;
+      const newXSpan = clamp((ob.xMax - ob.xMin) / scale, 1.8, DEFAULT_BOUNDS.xMax - DEFAULT_BOUNDS.xMin);
+      const newYSpan = clamp((ob.yMax - ob.yMin) / scale, 0.7, DEFAULT_BOUNDS.yMax - DEFAULT_BOUNDS.yMin);
+      const xMin = clamp(midX - newXSpan * 0.5, DEFAULT_BOUNDS.xMin, DEFAULT_BOUNDS.xMax - newXSpan);
+      const yMin = clamp(midY - newYSpan * 0.5, DEFAULT_BOUNDS.yMin, DEFAULT_BOUNDS.yMax - newYSpan);
+      boundsRef.current = { xMin, xMax: xMin + newXSpan, yMin, yMax: yMin + newYSpan };
+      reportZoom();
+      renderBaseRef.current();
+      compositeRef.current();
+      return;
+    }
 
     const dr = dragRef.current;
     if (dr.active) {
@@ -476,27 +606,80 @@ export default function CveRiskLens({
       const xMin = clamp(dr.orig.xMin + shiftX, DEFAULT_BOUNDS.xMin, DEFAULT_BOUNDS.xMax - xSpan);
       const yMin = clamp(dr.orig.yMin + shiftY, DEFAULT_BOUNDS.yMin, DEFAULT_BOUNDS.yMax - ySpan);
       boundsRef.current = { xMin, xMax: xMin + xSpan, yMin, yMax: yMin + ySpan };
-      draw();
+      renderBaseRef.current();
+      compositeRef.current();
       return;
     }
 
-    setHover(hitTest(sx, sy));
+    pendingPointerRef.current = { sx, sy };
+    if (!hoverRafRef.current) {
+      hoverRafRef.current = requestAnimationFrame(() => {
+        hoverRafRef.current = 0;
+        const p = pendingPointerRef.current;
+        if (!p) return;
+        const next = hitTest(p.sx, p.sy);
+        const prev = hoverRef.current;
+        hoverRef.current = next;
+        compositeRef.current();
+        if (prev?.pt.id !== next?.pt.id) {
+          setHover(next);
+        }
+      });
+    }
   };
 
   const onPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
+    pointersRef.current.delete(e.pointerId);
+    if (pointersRef.current.size < 2) {
+      pinchStartRef.current = null;
+    }
     const wasMoved = dragRef.current.moved;
+    const wasActive = dragRef.current.active;
     dragRef.current.active = false;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
-    if (!wasMoved) {
+    if (wasActive && !wasMoved) {
       const hit = hitTest(sx, sy);
       if (hit) {
         onSelect({ kind: "cve", id: hit.pt.id, point: hit.pt });
       }
+    }
+  };
+
+  const onCanvasKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+    const b = boundsRef.current;
+    const xStep = (b.xMax - b.xMin) * 0.1;
+    const yStep = (b.yMax - b.yMin) * 0.1;
+    let changed = false;
+    if (e.key === "ArrowLeft") {
+      const xSpan = b.xMax - b.xMin;
+      const xMin = clamp(b.xMin - xStep, DEFAULT_BOUNDS.xMin, DEFAULT_BOUNDS.xMax - xSpan);
+      boundsRef.current = { ...b, xMin, xMax: xMin + xSpan };
+      changed = true;
+    } else if (e.key === "ArrowRight") {
+      const xSpan = b.xMax - b.xMin;
+      const xMin = clamp(b.xMin + xStep, DEFAULT_BOUNDS.xMin, DEFAULT_BOUNDS.xMax - xSpan);
+      boundsRef.current = { ...b, xMin, xMax: xMin + xSpan };
+      changed = true;
+    } else if (e.key === "ArrowUp") {
+      const ySpan = b.yMax - b.yMin;
+      const yMin = clamp(b.yMin + yStep, DEFAULT_BOUNDS.yMin, DEFAULT_BOUNDS.yMax - ySpan);
+      boundsRef.current = { ...b, yMin, yMax: yMin + ySpan };
+      changed = true;
+    } else if (e.key === "ArrowDown") {
+      const ySpan = b.yMax - b.yMin;
+      const yMin = clamp(b.yMin - yStep, DEFAULT_BOUNDS.yMin, DEFAULT_BOUNDS.yMax - ySpan);
+      boundsRef.current = { ...b, yMin, yMax: yMin + ySpan };
+      changed = true;
+    }
+    if (changed) {
+      e.preventDefault();
+      renderBaseRef.current();
+      compositeRef.current();
     }
   };
 
@@ -528,37 +711,126 @@ export default function CveRiskLens({
     <div ref={wrapRef} className={s.stage}>
       <canvas
         ref={canvasRef}
+        tabIndex={0}
         className={`${s.canvas} ${hover ? s.canvasPointer : ""}`}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
-        onPointerLeave={() => {
-          setHover(null);
-          setCursorInfo(null);
+        onPointerCancel={(e) => {
+          pointersRef.current.delete(e.pointerId);
+          dragRef.current.active = false;
         }}
+        onPointerLeave={() => {
+          hoverRef.current = null;
+          setHover(null);
+          compositeRef.current();
+          if (coordTextRef.current) {
+            coordTextRef.current.textContent = "Scroll to zoom · Click any CVE for Nuclei check";
+          }
+        }}
+        onKeyDown={onCanvasKeyDown}
         aria-label="CVE Publication Year versus EPSS Exploitation Probability Risk Scatter Matrix"
       />
 
+      <p className="srOnly" aria-live="polite">
+        Showing {num(prepped.length)} CVEs plotted by publication year and EPSS risk.
+      </p>
+
+      {tableView && !loading && !error && (
+        <div className={s.tableViewWrap} role="region" aria-label="CVE Risk Matrix Accessible Table">
+          <div className={s.tableViewHead}>
+            <span>
+              <strong>{num(prepped.length)}</strong> matching CVEs (showing first{" "}
+              {num(Math.min(tableLimit, prepped.length))})
+            </span>
+            <span>Click or press Enter on a CVE row to inspect Nuclei checks</span>
+          </div>
+          <table className={s.deckTable}>
+            <thead>
+              <tr>
+                <th>CVE ID</th>
+                <th>Title</th>
+                <th>Year</th>
+                <th>EPSS %</th>
+                <th>CVSS</th>
+                <th>KEV</th>
+                <th>Nuclei</th>
+                <th>Product</th>
+              </tr>
+            </thead>
+            <tbody>
+              {prepped.slice(0, tableLimit).map(({ pt }) => (
+                <tr key={pt.id} onClick={() => onSelect({ kind: "cve", id: pt.id, point: pt })}>
+                  <td className="mono">
+                    <button
+                      type="button"
+                      className={s.deckTableBtn}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelect({ kind: "cve", id: pt.id, point: pt });
+                      }}
+                    >
+                      {pt.id}
+                    </button>
+                  </td>
+                  <td>{pt.name || pt.id}</td>
+                  <td className="mono">{pt.year}</td>
+                  <td className="mono">{(pt.epss * 100).toFixed(2)}%</td>
+                  <td className="mono">{pt.cvss != null ? pt.cvss.toFixed(1) : "-"}</td>
+                  <td className="mono" style={{ color: pt.kev ? "var(--kev)" : "var(--dim)" }}>
+                    {pt.kev ? "YES" : "no"}
+                  </td>
+                  <td className="mono" style={{ color: pt.has_check ? "var(--local)" : "var(--dim)" }}>
+                    {pt.has_check ? "READY" : "manual"}
+                  </td>
+                  <td>{pt.product.replace(/_/g, " ") || "-"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {prepped.length > tableLimit && (
+            <button
+              type="button"
+              className={s.tableMoreBtn}
+              onClick={() => setTableLimit((n) => n + 120)}
+            >
+              Show 120 more ({num(prepped.length - tableLimit)} remaining)
+            </button>
+          )}
+        </div>
+      )}
+
       {loading && (
-        <div className={s.lensCenterMsg}>
+        <div className={s.lensCenterMsg} role="status" aria-live="polite">
           <strong>Loading CVE × EPSS Risk Scatter Matrix...</strong>
         </div>
       )}
 
       {!loading && error && (
-        <div className={s.lensCenterMsg}>
+        <div className={`${s.lensCenterMsg} ${s.lensCenterMsgInteractive}`} role="alert">
           <strong style={{ color: "var(--kev)" }}>CVE Matrix Error</strong>
           <span>{error}</span>
+          {onRetry && (
+            <button type="button" className={s.retryBtn} onClick={onRetry}>
+              Retry
+            </button>
+          )}
         </div>
       )}
 
-      {hover && tipPos && (
+      {!tableView && hover && tipPos && (
         <div className={s.tooltip} style={{ left: tipPos.left, top: tipPos.top }}>
           <div className={s.tipTop}>
             <span className={s.tipBadge}>
               <span
                 className={s.sevDot}
-                style={{ background: hover.pt.kev ? "#FF3B30" : hover.pt.has_check ? "#FF622E" : "#918A77" }}
+                style={{
+                  background: hover.pt.kev
+                    ? "var(--kev)"
+                    : hover.pt.has_check
+                      ? "var(--signal)"
+                      : "var(--dim)",
+                }}
               />
               {hover.pt.id}
             </span>
@@ -581,32 +853,38 @@ export default function CveRiskLens({
         </div>
       )}
 
-      <div className={s.legendHud}>
-        <span className={s.legendItem}>
-          <span className={s.sevDot} style={{ background: "#FF3B30", boxShadow: "0 0 0 2px rgba(255,59,48,0.3)" }} />
-          KEV + Nuclei
-        </span>
-        <span className={s.legendItem}>
-          <span className={s.ringMark} />
-          KEV (Manual)
-        </span>
-        <span className={s.legendItem}>
-          <span className={s.sevDot} style={{ background: "#FF622E" }} />
-          Nuclei Ready
-        </span>
-        <span className={s.legendItem}>
-          <span className={s.sevDot} style={{ background: "#918A77" }} />
-          Other CVE ({num(data?.total ?? 0)})
-        </span>
-      </div>
+      {!tableView && (
+        <div className={s.legendHud}>
+          <span className={s.legendItem}>
+            <span
+              className={s.sevDot}
+              style={{
+                background: "var(--kev)",
+                boxShadow: "0 0 0 2px rgba(var(--kev-rgb), 0.3)",
+              }}
+            />
+            KEV + Nuclei
+          </span>
+          <span className={s.legendItem}>
+            <span className={s.ringMark} />
+            KEV (Manual)
+          </span>
+          <span className={s.legendItem}>
+            <span className={s.sevDot} style={{ background: "var(--signal)" }} />
+            Nuclei Ready
+          </span>
+          <span className={s.legendItem}>
+            <span className={s.sevDot} style={{ background: "var(--dim)" }} />
+            Other CVE ({num(data?.total ?? 0)})
+          </span>
+        </div>
+      )}
 
-      <div className={s.coordHud}>
-        <span>
-          {cursorInfo
-            ? `YEAR ${cursorInfo.year} · EPSS ${cursorInfo.epssPct >= 1 ? cursorInfo.epssPct.toFixed(1) : cursorInfo.epssPct.toFixed(2)}%`
-            : "Scroll to zoom · Click any CVE for Nuclei check"}
-        </span>
-      </div>
+      {!tableView && (
+        <div className={s.coordHud}>
+          <span ref={coordTextRef}>Scroll to zoom · Click any CVE for Nuclei check</span>
+        </div>
+      )}
     </div>
   );
 }

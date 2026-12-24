@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import type { RefObject } from "react";
 import { money, num } from "@/lib/format";
+import { SpatialGrid, semanticHitPriority } from "@/lib/spatialGrid";
 import { useTheme } from "@/lib/ThemeContext";
 import type {
   DeckSelection,
@@ -50,6 +51,13 @@ type PlacedBeacon = {
   label: string;
 };
 
+type LassoRect = {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+};
+
 export default function SemanticMapLens({
   data,
   loading,
@@ -58,6 +66,8 @@ export default function SemanticMapLens({
   showLateral,
   showKev,
   showLabels,
+  showDensity = false,
+  tableView = false,
   minSeverity,
   paidOnly,
   classFilter,
@@ -69,6 +79,7 @@ export default function SemanticMapLens({
   onVisibleCount,
   onSelect,
   onClearClassFilter,
+  onRetry,
 }: {
   data: SemanticMapResponse | null;
   loading: boolean;
@@ -77,6 +88,8 @@ export default function SemanticMapLens({
   showLateral: boolean;
   showKev: boolean;
   showLabels: boolean;
+  showDensity?: boolean;
+  tableView?: boolean;
   minSeverity: number;
   paidOnly: boolean;
   classFilter: string | null;
@@ -88,21 +101,34 @@ export default function SemanticMapLens({
   onVisibleCount: (visible: number, total: number) => void;
   onSelect: (sel: DeckSelection) => void;
   onClearClassFilter: () => void;
+  onRetry?: () => void;
 }) {
   const { theme } = useTheme();
   const pal = useMemo(() => getOpticalCanvasColors(theme), [theme]);
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const coordTextRef = useRef<HTMLSpanElement>(null);
   const [size, setSize] = useState({ w: 1000, h: 680 });
   const [hover, setHover] = useState<HoverInfo | null>(null);
-  const [cursorData, setCursorData] = useState<{ x: number; y: number } | null>(null);
+  const [tableLimit, setTableLimit] = useState(120);
 
   // Camera state: current + animated target (in normalized [-1, 1] world coords)
   const camRef = useRef<Cam>({ x: 0, y: 0, z: 1 });
   const targetCamRef = useRef<Cam>({ x: 0, y: 0, z: 1 });
-  const rafRef = useRef<number>(0);
-  const drawRef = useRef<() => void>(() => {});
+  const animRafRef = useRef<number>(0);
+  const hoverRafRef = useRef<number>(0);
+  const pendingPointerRef = useRef<{ sx: number; sy: number } | null>(null);
+  const hoverRef = useRef<HoverInfo | null>(null);
+  const lassoRef = useRef<LassoRect | null>(null);
+
+  const renderBaseRef = useRef<() => void>(() => {});
+  const compositeRef = useRef<() => void>(() => {});
   const beaconsRef = useRef<PlacedBeacon[]>([]);
+
+  // Active pointers for 2-finger touch pinch-to-zoom
+  const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchStartRef = useRef<{ dist: number; z: number; midX: number; midY: number } | null>(null);
 
   // Observe container resize
   useEffect(() => {
@@ -141,6 +167,55 @@ export default function SemanticMapLens({
     return out;
   }, [data, showLateral, showKev, minSeverity, paidOnly, classFilter, programFilter]);
 
+  // O(1) 2D uniform-grid spatial index over filteredPoints
+  const spatialGrid = useMemo(() => {
+    const wrapped = filteredPoints.map((pt) => ({ x: pt.x, y: pt.y, item: pt }));
+    return new SpatialGrid(wrapped, { minX: -1.35, maxX: 1.35, minY: -1.35, maxY: 1.35 }, 72, 72);
+  }, [filteredPoints]);
+
+  // Precomputed 2D density grid for optional KDE contour overlay (cached per filtered dataset)
+  const densityField = useMemo(() => {
+    if (!showDensity || filteredPoints.length === 0) return null;
+    const gx = 48;
+    const gy = 36;
+    const lo = -1.15;
+    const hi = 1.15;
+    const span = hi - lo;
+    const raw = new Float32Array(gx * gy);
+    for (let i = 0; i < filteredPoints.length; i++) {
+      const pt = filteredPoints[i];
+      const cx = Math.floor(((pt.x - lo) / span) * gx);
+      const cy = Math.floor(((pt.y - lo) / span) * gy);
+      if (cx >= 0 && cx < gx && cy >= 0 && cy < gy) {
+        raw[cy * gx + cx] += pt.kind === 2 ? 2.5 : 1;
+      }
+    }
+    // 3x3 Gaussian-like separable smoothing
+    const smooth = new Float32Array(gx * gy);
+    let maxVal = 0;
+    for (let y = 0; y < gy; y++) {
+      for (let x = 0; x < gx; x++) {
+        let sum = 0;
+        let wSum = 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          const ny = y + dy;
+          if (ny < 0 || ny >= gy) continue;
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = x + dx;
+            if (nx < 0 || nx >= gx) continue;
+            const wt = dx === 0 && dy === 0 ? 4 : dx === 0 || dy === 0 ? 2 : 1;
+            sum += raw[ny * gx + nx] * wt;
+            wSum += wt;
+          }
+        }
+        const v = sum / wSum;
+        smooth[y * gx + x] = v;
+        if (v > maxVal) maxVal = v;
+      }
+    }
+    return { gx, gy, lo, hi, span, values: smooth, maxVal };
+  }, [showDensity, filteredPoints]);
+
   useEffect(() => {
     onVisibleCount(filteredPoints.length, data?.points.length ?? 0);
   }, [filteredPoints.length, data?.points.length, onVisibleCount]);
@@ -158,7 +233,7 @@ export default function SemanticMapLens({
   }, [data]);
 
   const scheduleAnim = useCallback(() => {
-    if (rafRef.current) return;
+    if (animRafRef.current) return;
     const step = () => {
       const cur = camRef.current;
       const tgt = targetCamRef.current;
@@ -169,24 +244,27 @@ export default function SemanticMapLens({
         cur.x = tgt.x;
         cur.y = tgt.y;
         cur.z = tgt.z;
-        rafRef.current = 0;
-        drawRef.current();
+        animRafRef.current = 0;
+        renderBaseRef.current();
+        compositeRef.current();
         onZoomChange(Math.round(cur.z * 100));
         return;
       }
       cur.x += dx * 0.18;
       cur.y += dy * 0.18;
       cur.z += dz * 0.18;
-      drawRef.current();
+      renderBaseRef.current();
+      compositeRef.current();
       onZoomChange(Math.round(cur.z * 100));
-      rafRef.current = requestAnimationFrame(step);
+      animRafRef.current = requestAnimationFrame(step);
     };
-    rafRef.current = requestAnimationFrame(step);
+    animRafRef.current = requestAnimationFrame(step);
   }, [onZoomChange]);
 
   useEffect(() => {
     return () => {
-      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      if (animRafRef.current) cancelAnimationFrame(animRafRef.current);
+      if (hoverRafRef.current) cancelAnimationFrame(hoverRafRef.current);
     };
   }, []);
 
@@ -230,7 +308,6 @@ export default function SemanticMapLens({
       const wx = selection.x ?? pt?.x;
       const wy = selection.y ?? pt?.y;
       if (typeof wx === "number" && typeof wy === "number" && Number.isFinite(wx) && Number.isFinite(wy)) {
-        // Gently bring selected point into view if off-center or zoomed out
         const cur = targetCamRef.current;
         const dist = Math.hypot(wx - cur.x, wy - cur.y);
         if (dist > 0.45 / cur.z || cur.z < 1.8) {
@@ -241,7 +318,7 @@ export default function SemanticMapLens({
     }
   }, [selection, data, pointByReportId, scheduleAnim]);
 
-  // Coordinate conversions: gently adapt X/Y aspect so wide viewports fill the instrument stage cleanly
+  // Coordinate conversions (kept exact for Playwright starburst click calibration)
   const scaleXY = useCallback((w: number, h: number): [number, number] => {
     const sy = Math.max(120, (h - 96) * 0.45);
     const sx = clamp((w - 110) * 0.44, sy, sy * 1.48);
@@ -264,23 +341,63 @@ export default function SemanticMapLens({
     [scaleXY],
   );
 
-  // Main high-DPI canvas draw
-  const draw = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
+  // Offscreen static base layer render (redrawn ONLY on camera/filter/theme/selection/neighbors change)
+  const renderBase = useCallback(() => {
     const { w, h } = size;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-      canvas.width = Math.round(w * dpr);
-      canvas.height = Math.round(h * dpr);
+    const pw = Math.max(1, Math.round(w * dpr));
+    const ph = Math.max(1, Math.round(h * dpr));
+
+    if (!baseCanvasRef.current) {
+      baseCanvasRef.current = document.createElement("canvas");
     }
+    const base = baseCanvasRef.current;
+    if (base.width !== pw || base.height !== ph) {
+      base.width = pw;
+      base.height = ph;
+    }
+    const ctx = base.getContext("2d");
+    if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
     const cam = camRef.current;
+
+    // 0. Optional KDE / Density Contour Overlay at low zoom (z < 2.4)
+    if (densityField && densityField.maxVal > 0 && cam.z < 2.6) {
+      const { gx, gy, lo, span, values, maxVal } = densityField;
+      const cellWWorld = span / gx;
+      const cellHWorld = span / gy;
+      const [sx0, sy0] = scaleXY(w, h);
+      const cellW = cellWWorld * sx0 * cam.z;
+      const cellH = cellHWorld * sy0 * cam.z;
+      const fade = clamp((2.6 - cam.z) / 1.0, 0.25, 1);
+
+      ctx.save();
+      for (let y = 0; y < gy; y++) {
+        const wy = lo + (y + 0.5) * cellHWorld;
+        for (let x = 0; x < gx; x++) {
+          const val = values[y * gx + x];
+          if (val <= 0) continue;
+          const norm = Math.sqrt(val / maxVal);
+          if (norm < 0.14) continue;
+          const wx = lo + (x + 0.5) * cellWWorld;
+          const [sx, sy] = worldToScreen(wx, wy, cam, w, h);
+          if (sx < -cellW || sx > w + cellW || sy < -cellH || sy > h + cellH) continue;
+          const alpha = clamp(norm * 0.26 * fade, 0.03, 0.24);
+          ctx.fillStyle = hexToRgba(pal.signal, alpha);
+          ctx.beginPath();
+          ctx.ellipse(sx, sy, cellW * 0.72, cellH * 0.72, 0, 0, Math.PI * 2);
+          ctx.fill();
+          if (norm >= 0.48) {
+            ctx.strokeStyle = hexToRgba(pal.signal, alpha * 1.45);
+            ctx.lineWidth = 0.85;
+            ctx.stroke();
+          }
+        }
+      }
+      ctx.restore();
+    }
 
     // 1. Engineered Coordinate Graticule Grid
     const gridSteps = [-1, -0.75, -0.5, -0.25, 0, 0.25, 0.5, 0.75, 1];
@@ -333,7 +450,6 @@ export default function SemanticMapLens({
       ctx.stroke();
     }
 
-    // Axis variance headers (placed clear of Y-tick labels at x=8..44)
     if (data?.meta) {
       const [v1, v2] = data.meta.variance_explained;
       ctx.fillStyle = pal.gridText;
@@ -344,22 +460,28 @@ export default function SemanticMapLens({
     }
     ctx.restore();
 
-    // Determine starburst active state
+    // Determine starburst / lasso active state
     const selReportId = selection?.kind === "report" ? selection.id : null;
-    const starburstActive = selReportId !== null;
+    const lassoIds =
+      selection?.kind === "lasso"
+        ? new Set(selection.points.map((pt) => `${pt.kind}:${pt.id}`))
+        : null;
+    const starburstActive = selReportId !== null || lassoIds !== null;
     const neighborIds = new Set<number>();
-    if (starburstActive && neighborsData?.report_id === selReportId) {
+    if (selReportId !== null && neighborsData?.report_id === selReportId) {
       for (const n of neighborsData.neighbors) neighborIds.add(n.id);
     }
 
-    const ptRadius = clamp(1.35 + Math.log2(Math.max(1, cam.z)) * 0.65, 1.35, 4.4);
+    // Zoom-adaptive LOD sizing
+    const ptRadius = clamp(1.35 + Math.log2(Math.max(1, cam.z)) * 0.65, 1.35, 4.5);
 
     // 2. Render H1 Report Nebula (kind === 0)
     const baseAlpha = starburstActive
       ? theme === "light"
-        ? 0.22
-        : 0.16
+        ? 0.2
+        : 0.15
       : clamp((theme === "light" ? 0.72 : 0.62) + (cam.z - 1) * 0.08, 0.62, 0.94);
+
     for (let i = 0; i < filteredPoints.length; i++) {
       const pt = filteredPoints[i];
       if (pt.kind !== 0) continue;
@@ -374,15 +496,22 @@ export default function SemanticMapLens({
 
       const isNeighbor = typeof pt.id === "number" && neighborIds.has(pt.id);
       const isSelected = typeof pt.id === "number" && pt.id === selReportId;
-      ctx.globalAlpha = isSelected || isNeighbor ? 1 : baseAlpha;
+      const inLasso = lassoIds !== null && lassoIds.has(`0:${pt.id}`);
+      ctx.globalAlpha = isSelected || isNeighbor || inLasso ? 1 : baseAlpha;
       ctx.fillStyle = fill;
 
-      if (ptRadius <= 1.85 && !isNeighbor && !isSelected) {
+      if (ptRadius <= 1.85 && !isNeighbor && !isSelected && !inLasso) {
         const d = ptRadius * 1.85;
         ctx.fillRect(sx - ptRadius, sy - ptRadius, d, d);
       } else {
         ctx.beginPath();
-        ctx.arc(sx, sy, isSelected ? ptRadius + 2.4 : isNeighbor ? ptRadius + 1.5 : ptRadius, 0, Math.PI * 2);
+        ctx.arc(
+          sx,
+          sy,
+          isSelected ? ptRadius + 2.4 : isNeighbor || inLasso ? ptRadius + 1.4 : ptRadius,
+          0,
+          Math.PI * 2,
+        );
         ctx.fill();
       }
     }
@@ -390,7 +519,6 @@ export default function SemanticMapLens({
     // 3. Render Lateral Corpora Diamonds (kind === 1)
     if (showLateral) {
       const dr = clamp(3.6 + Math.log2(Math.max(1, cam.z)) * 0.65, 3.6, 6.5);
-      ctx.globalAlpha = starburstActive ? 0.35 : 0.92;
       ctx.lineWidth = 1;
       ctx.strokeStyle = pal.bg;
       for (let i = 0; i < filteredPoints.length; i++) {
@@ -398,6 +526,8 @@ export default function SemanticMapLens({
         if (pt.kind !== 1) continue;
         const [sx, sy] = worldToScreen(pt.x, pt.y, cam, w, h);
         if (sx < -10 || sx > w + 10 || sy < -10 || sy > h + 10) continue;
+        const inLasso = lassoIds !== null && lassoIds.has(`1:${pt.id}`);
+        ctx.globalAlpha = inLasso ? 1 : starburstActive ? 0.3 : 0.92;
         ctx.fillStyle = colorMode === "class" ? classColor(pt.clsId, theme) : sourceColor(pt.src, 1, theme);
         ctx.beginPath();
         ctx.moveTo(sx, sy - dr);
@@ -410,15 +540,16 @@ export default function SemanticMapLens({
       }
     }
 
-    // 4. Render CISA KEV CVE Crimson Rings (kind === 2) - crisp & translucent at 1x so underlying nebula stays legible
+    // 4. Render CISA KEV CVE Crimson Rings (kind === 2)
     if (showKev) {
       const kr = clamp(2.1 + Math.log2(Math.max(1, cam.z)) * 0.85, 2.1, 5.4);
-      ctx.globalAlpha = starburstActive ? 0.3 : clamp(0.68 + (cam.z - 1) * 0.14, 0.68, 0.95);
       for (let i = 0; i < filteredPoints.length; i++) {
         const pt = filteredPoints[i];
         if (pt.kind !== 2) continue;
         const [sx, sy] = worldToScreen(pt.x, pt.y, cam, w, h);
         if (sx < -10 || sx > w + 10 || sy < -10 || sy > h + 10) continue;
+        const inLasso = lassoIds !== null && lassoIds.has(`2:${pt.id}`);
+        ctx.globalAlpha = inLasso ? 1 : starburstActive ? 0.28 : clamp(0.68 + (cam.z - 1) * 0.14, 0.68, 0.95);
         ctx.beginPath();
         ctx.fillStyle = pal.kevFill;
         ctx.strokeStyle = pal.kev;
@@ -450,7 +581,6 @@ export default function SemanticMapLens({
         const [sx0, sy0] = worldToScreen(cxWorld, cyWorld, cam, w, h);
 
         if (neighborsData && neighborsData.report_id === selReportId) {
-          // Emerald dashed rays to cross-domain lateral matches with 2D PCA coordinates
           for (let j = 0; j < neighborsData.lateral.length; j++) {
             const lat = neighborsData.lateral[j];
             if (typeof lat.x !== "number" || typeof lat.y !== "number") continue;
@@ -464,7 +594,6 @@ export default function SemanticMapLens({
             ctx.lineTo(lx, ly);
             ctx.stroke();
             ctx.setLineDash([]);
-            // Emerald diamond target
             ctx.fillStyle = pal.local;
             ctx.strokeStyle = pal.bg;
             ctx.lineWidth = 1.2;
@@ -488,7 +617,6 @@ export default function SemanticMapLens({
             if (typeof nxW !== "number" || typeof nyW !== "number") continue;
             const [sx1, sy1] = worldToScreen(nxW, nyW, cam, w, h);
 
-            // Subtle quadratic curve perpendicular to ray
             const mx = (sx0 + sx1) * 0.5;
             const my = (sy0 + sy1) * 0.5;
             const dx = sx1 - sx0;
@@ -500,7 +628,6 @@ export default function SemanticMapLens({
 
             const strength = clamp((nb.similarity - 0.35) / 0.65, 0.25, 1);
 
-            // Outer glow ray
             ctx.beginPath();
             ctx.strokeStyle = hexToRgba(pal.signal, 0.24 * strength);
             ctx.lineWidth = 4.2;
@@ -508,7 +635,6 @@ export default function SemanticMapLens({
             ctx.quadraticCurveTo(cpx, cpy, sx1, sy1);
             ctx.stroke();
 
-            // Crisp core vector
             ctx.beginPath();
             ctx.strokeStyle = i < 3 ? pal.signal : pal.local;
             ctx.lineWidth = i < 3 ? 1.6 : 1.15;
@@ -516,7 +642,6 @@ export default function SemanticMapLens({
             ctx.quadraticCurveTo(cpx, cpy, sx1, sy1);
             ctx.stroke();
 
-            // Neighbor target lock dot
             ctx.beginPath();
             ctx.fillStyle = i < 3 ? pal.signal : pal.local;
             ctx.strokeStyle = pal.bg;
@@ -525,7 +650,6 @@ export default function SemanticMapLens({
             ctx.fill();
             ctx.stroke();
 
-            // Cosine similarity pill on top 5 neighbors (collision guarded)
             if (i < 5 && sx1 > 34 && sx1 < w - 34 && sy1 > 24 && sy1 < h - 54) {
               const tooClose = drawnBadges.some((b) => Math.hypot(b.x - sx1, b.y - sy1) < 36);
               if (!tooClose) {
@@ -612,7 +736,6 @@ export default function SemanticMapLens({
         let bx = clamp(cx - bw * 0.5, minX, maxX - bw);
         let by = clamp(cy - bh * 0.5, minY, maxY - bh);
 
-        // Spiral-step AABB collision avoidance so ZERO labels overlap (including starburst pills!)
         const collides = (x: number, y: number) =>
           placed.some(
             (p) =>
@@ -622,11 +745,7 @@ export default function SemanticMapLens({
               y + bh + 4 > p.by,
           ) ||
           starburstAvoidRects.some(
-            (r) =>
-              x < r.x + r.w &&
-              x + bw > r.x &&
-              y < r.y + r.h &&
-              y + bh > r.y,
+            (r) => x < r.x + r.w && x + bw > r.x && y < r.y + r.h && y + bh > r.y,
           );
 
         if (collides(bx, by)) {
@@ -663,7 +782,7 @@ export default function SemanticMapLens({
               break;
             }
           }
-          if (!resolved) continue; // skip only if totally impossible in dense micro-viewport
+          if (!resolved) continue;
         }
 
         placed.push({ cluster: cl, cx, cy, bx, by, bw, bh, label });
@@ -672,15 +791,13 @@ export default function SemanticMapLens({
       for (const b of placed) {
         const isSelClass =
           selection?.kind === "class" && selection.id.toUpperCase() === b.cluster.id.toUpperCase();
-        const isHovClass = hover?.cluster?.id === b.cluster.id;
         const col = classColor(b.cluster.id, theme);
 
-        // Subtle leader line if nudged from exact centroid
         const midX = b.bx + b.bw * 0.5;
         const midY = b.by + b.bh * 0.5;
         if (Math.hypot(midX - b.cx, midY - b.cy) > 14) {
           ctx.beginPath();
-          ctx.strokeStyle = hexToRgba(col, isSelClass || isHovClass ? 0.85 : 0.42);
+          ctx.strokeStyle = hexToRgba(col, isSelClass ? 0.85 : 0.42);
           ctx.lineWidth = 1;
           ctx.moveTo(b.cx, b.cy);
           ctx.lineTo(midX, midY);
@@ -692,45 +809,31 @@ export default function SemanticMapLens({
           ctx.fill();
         }
 
-        ctx.fillStyle = isSelClass
-          ? pal.beaconSelBg
-          : isHovClass
-            ? pal.beaconHoverBg
-            : pal.beaconBg;
-        ctx.strokeStyle = isSelClass ? pal.signal : isHovClass ? pal.ink : hexToRgba(col, 0.58);
+        ctx.fillStyle = isSelClass ? pal.beaconSelBg : pal.beaconBg;
+        ctx.strokeStyle = isSelClass ? pal.signal : hexToRgba(col, 0.58);
         ctx.lineWidth = isSelClass ? 1.5 : 1;
         ctx.beginPath();
         ctx.roundRect(b.bx, b.by, b.bw, b.bh, 4);
         ctx.fill();
         ctx.stroke();
 
-        // Color pip inside capsule
         ctx.beginPath();
         ctx.fillStyle = col;
         ctx.arc(b.bx + 9, b.by + b.bh * 0.5, 3, 0, Math.PI * 2);
         ctx.fill();
 
-        ctx.fillStyle = isSelClass || isHovClass ? pal.ink : pal.inkSoft;
+        ctx.fillStyle = isSelClass ? pal.ink : pal.inkSoft;
         ctx.textBaseline = "middle";
         ctx.textAlign = "left";
         ctx.fillText(b.label, b.bx + 16, b.by + b.bh * 0.5 + 0.5);
       }
     }
     beaconsRef.current = placed;
-
-    // 7. Hover point ring
-    if (hover?.pt) {
-      const [hsx, hsy] = worldToScreen(hover.pt.x, hover.pt.y, cam, w, h);
-      ctx.beginPath();
-      ctx.strokeStyle = pal.ink;
-      ctx.lineWidth = 1.6;
-      ctx.arc(hsx, hsy, ptRadius + 4.5, 0, Math.PI * 2);
-      ctx.stroke();
-    }
   }, [
     size,
     data,
     filteredPoints,
+    densityField,
     colorMode,
     showLateral,
     showKev,
@@ -739,19 +842,87 @@ export default function SemanticMapLens({
     selection,
     neighborsData,
     pointByReportId,
-    hover,
+    scaleXY,
     worldToScreen,
     theme,
     pal,
   ]);
 
-  drawRef.current = draw;
+  // Lightweight composite + hover / lasso overlay (< 1ms per frame!)
+  const composite = useCallback(() => {
+    const canvas = canvasRef.current;
+    const base = baseCanvasRef.current;
+    if (!canvas || !base) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const { w, h } = size;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const pw = Math.max(1, Math.round(w * dpr));
+    const ph = Math.max(1, Math.round(h * dpr));
+    if (canvas.width !== pw || canvas.height !== ph) {
+      canvas.width = pw;
+      canvas.height = ph;
+    }
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, pw, ph);
+    ctx.drawImage(base, 0, 0);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const cam = camRef.current;
+    const hov = hoverRef.current;
+
+    // Highlight hovered cluster beacon
+    if (hov?.cluster) {
+      const b = beaconsRef.current.find((x) => x.cluster.id === hov.cluster?.id);
+      if (b) {
+        ctx.strokeStyle = pal.ink;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.roundRect(b.bx, b.by, b.bw, b.bh, 4);
+        ctx.stroke();
+      }
+    }
+
+    // Highlight hovered point ring
+    if (hov?.pt) {
+      const ptRadius = clamp(1.35 + Math.log2(Math.max(1, cam.z)) * 0.65, 1.35, 4.5);
+      const [hsx, hsy] = worldToScreen(hov.pt.x, hov.pt.y, cam, w, h);
+      ctx.beginPath();
+      ctx.strokeStyle = pal.ink;
+      ctx.lineWidth = 1.6;
+      ctx.arc(hsx, hsy, ptRadius + 4.5, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Shift+Drag lasso rectangle
+    const lasso = lassoRef.current;
+    if (lasso) {
+      const lx = Math.min(lasso.x0, lasso.x1);
+      const ly = Math.min(lasso.y0, lasso.y1);
+      const lw = Math.abs(lasso.x1 - lasso.x0);
+      const lh = Math.abs(lasso.y1 - lasso.y0);
+      ctx.save();
+      ctx.fillStyle = hexToRgba(pal.signal, 0.12);
+      ctx.strokeStyle = pal.signal;
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([5, 4]);
+      ctx.fillRect(lx, ly, lw, lh);
+      ctx.strokeRect(lx, ly, lw, lh);
+      ctx.restore();
+    }
+  }, [size, worldToScreen, pal]);
+
+  renderBaseRef.current = renderBase;
+  compositeRef.current = composite;
 
   useEffect(() => {
-    draw();
-  }, [draw]);
+    renderBase();
+    composite();
+  }, [renderBase, composite]);
 
-  // Hit-testing: check cluster beacons first, then nearest point within radius
+  // O(1) spatial grid hit-testing with explicit KEV > Lateral > higher votes/bounty priority tie-breaking
   const hitTest = useCallback(
     (sx: number, sy: number): { pt: SemanticMapPoint | null; cluster: SemanticCluster | null } => {
       for (let i = beaconsRef.current.length - 1; i >= 0; i--) {
@@ -763,46 +934,99 @@ export default function SemanticMapLens({
 
       const cam = camRef.current;
       const { w, h } = size;
-      const maxDist2 = 12 * 12;
+      const hitPx = 12;
+      const [wx, wy] = screenToWorld(sx, sy, cam, w, h);
+      const [sx0, sy0] = scaleXY(w, h);
+      const rx = hitPx / (sx0 * cam.z);
+      const ry = hitPx / (sy0 * cam.z);
+      const candidates = spatialGrid.queryWindow(wx, wy, rx, ry);
+
+      const maxDist2 = hitPx * hitPx;
       let bestPt: SemanticMapPoint | null = null;
       let bestD2 = maxDist2;
+      let bestPri = -1;
 
-      // Prefer KEV/Lateral/Higher-vote reports when points overlap closely
-      for (let i = 0; i < filteredPoints.length; i++) {
-        const pt = filteredPoints[i];
+      for (let i = 0; i < candidates.length; i++) {
+        const pt = candidates[i].item;
         const [px, py] = worldToScreen(pt.x, pt.y, cam, w, h);
         const dx = px - sx;
         const dy = py - sy;
         const d2 = dx * dx + dy * dy;
-        if (d2 < bestD2) {
-          bestD2 = d2;
+        if (d2 >= maxDist2) continue;
+
+        const pri = semanticHitPriority(pt);
+        // Within close tie tolerance (<= 4.5px apart), prefer KEV > Lateral > higher votes/bounty
+        if (!bestPt) {
           bestPt = pt;
+          bestD2 = d2;
+          bestPri = pri;
+        } else if (Math.abs(Math.sqrt(d2) - Math.sqrt(bestD2)) <= 4.5) {
+          if (pri > bestPri || (pri === bestPri && d2 < bestD2)) {
+            bestPt = pt;
+            bestD2 = d2;
+            bestPri = pri;
+          }
+        } else if (d2 < bestD2) {
+          bestPt = pt;
+          bestD2 = d2;
+          bestPri = pri;
         }
       }
+
       return { pt: bestPt, cluster: null };
     },
-    [filteredPoints, size, worldToScreen],
+    [spatialGrid, size, screenToWorld, scaleXY, worldToScreen],
   );
 
-  // Pointer drag + wheel zoom-to-cursor
+  // Pointer drag, Shift+Drag lasso, and 2-pointer pinch-to-zoom
   const dragRef = useRef<{
-    active: boolean;
+    mode: "none" | "pan" | "lasso";
     moved: boolean;
     startX: number;
     startY: number;
     camX: number;
     camY: number;
-  }>({ active: false, moved: false, startX: 0, startY: 0, camX: 0, camY: 0 });
+  }>({ mode: "none", moved: false, startX: 0, startY: 0, camX: 0, camY: 0 });
 
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 && e.pointerType === "mouse") return;
     const rect = e.currentTarget.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
     e.currentTarget.setPointerCapture(e.pointerId);
+    pointersRef.current.set(e.pointerId, { x: sx, y: sy });
+
+    if (pointersRef.current.size === 2) {
+      const pts = [...pointersRef.current.values()];
+      pinchStartRef.current = {
+        dist: Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y)),
+        z: camRef.current.z,
+        midX: (pts[0].x + pts[1].x) * 0.5,
+        midY: (pts[0].y + pts[1].y) * 0.5,
+      };
+      dragRef.current.mode = "none";
+      lassoRef.current = null;
+      return;
+    }
+
+    if (e.shiftKey) {
+      dragRef.current = {
+        mode: "lasso",
+        moved: false,
+        startX: sx,
+        startY: sy,
+        camX: camRef.current.x,
+        camY: camRef.current.y,
+      };
+      lassoRef.current = { x0: sx, y0: sy, x1: sx, y1: sy };
+      return;
+    }
+
     dragRef.current = {
-      active: true,
+      mode: "pan",
       moved: false,
-      startX: e.clientX - rect.left,
-      startY: e.clientY - rect.top,
+      startX: sx,
+      startY: sy,
       camX: camRef.current.x,
       camY: camRef.current.y,
     };
@@ -812,10 +1036,46 @@ export default function SemanticMapLens({
     const rect = e.currentTarget.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
-    const [wx, wy] = screenToWorld(sx, sy, camRef.current, size.w, size.h);
-    setCursorData({ x: wx, y: wy });
 
-    if (dragRef.current.active) {
+    // Update coordinate HUD directly via DOM ref (zero React re-render per mouse pixel!)
+    if (coordTextRef.current) {
+      const [wx, wy] = screenToWorld(sx, sy, camRef.current, size.w, size.h);
+      coordTextRef.current.textContent = `PC1 ${wx >= 0 ? "+" : ""}${wx.toFixed(3)} · PC2 ${wy >= 0 ? "+" : ""}${wy.toFixed(3)}`;
+    }
+
+    if (pointersRef.current.has(e.pointerId)) {
+      pointersRef.current.set(e.pointerId, { x: sx, y: sy });
+    }
+
+    // 2-pointer pinch-to-zoom
+    if (pointersRef.current.size === 2 && pinchStartRef.current) {
+      const pts = [...pointersRef.current.values()];
+      const dist = Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+      const scale = dist / pinchStartRef.current.dist;
+      const nextZ = clamp(pinchStartRef.current.z * scale, 0.65, 18);
+      camRef.current.z = nextZ;
+      targetCamRef.current.z = nextZ;
+      renderBaseRef.current();
+      compositeRef.current();
+      onZoomChange(Math.round(nextZ * 100));
+      return;
+    }
+
+    if (dragRef.current.mode === "lasso") {
+      if (Math.hypot(sx - dragRef.current.startX, sy - dragRef.current.startY) > 4) {
+        dragRef.current.moved = true;
+      }
+      lassoRef.current = {
+        x0: dragRef.current.startX,
+        y0: dragRef.current.startY,
+        x1: sx,
+        y1: sy,
+      };
+      compositeRef.current();
+      return;
+    }
+
+    if (dragRef.current.mode === "pan") {
       const dx = sx - dragRef.current.startX;
       const dy = sy - dragRef.current.startY;
       if (Math.hypot(dx, dy) > 4) dragRef.current.moved = true;
@@ -826,15 +1086,31 @@ export default function SemanticMapLens({
       camRef.current.y = ny;
       targetCamRef.current.x = nx;
       targetCamRef.current.y = ny;
-      draw();
+      renderBaseRef.current();
+      compositeRef.current();
       return;
     }
 
-    const hit = hitTest(sx, sy);
-    if (hit.pt || hit.cluster) {
-      setHover({ pt: hit.pt, cluster: hit.cluster, sx, sy });
-    } else if (hover) {
-      setHover(null);
+    // RAF-throttled O(1) hover hit-test
+    pendingPointerRef.current = { sx, sy };
+    if (!hoverRafRef.current) {
+      hoverRafRef.current = requestAnimationFrame(() => {
+        hoverRafRef.current = 0;
+        const p = pendingPointerRef.current;
+        if (!p) return;
+        const hit = hitTest(p.sx, p.sy);
+        const nextHover = hit.pt || hit.cluster ? { pt: hit.pt, cluster: hit.cluster, sx: p.sx, sy: p.sy } : null;
+        const prev = hoverRef.current;
+        hoverRef.current = nextHover;
+        compositeRef.current();
+        if (
+          prev?.pt?.id !== nextHover?.pt?.id ||
+          prev?.cluster?.id !== nextHover?.cluster?.id ||
+          (nextHover && (!prev || Math.hypot(nextHover.sx - prev.sx, nextHover.sy - prev.sy) > 6))
+        ) {
+          setHover(nextHover);
+        }
+      });
     }
   };
 
@@ -842,13 +1118,34 @@ export default function SemanticMapLens({
     const rect = e.currentTarget.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
+    pointersRef.current.delete(e.pointerId);
+    if (pointersRef.current.size < 2) {
+      pinchStartRef.current = null;
+    }
+
+    const mode = dragRef.current.mode;
     const wasMoved = dragRef.current.moved;
-    dragRef.current.active = false;
+    dragRef.current.mode = "none";
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
 
-    if (!wasMoved) {
+    if (mode === "lasso") {
+      const box = lassoRef.current;
+      lassoRef.current = null;
+      compositeRef.current();
+      if (box && Math.hypot(box.x1 - box.x0, box.y1 - box.y0) > 8) {
+        const [wx0, wy0] = screenToWorld(box.x0, box.y0, camRef.current, size.w, size.h);
+        const [wx1, wy1] = screenToWorld(box.x1, box.y1, camRef.current, size.w, size.h);
+        const picked = spatialGrid.queryRect(wx0, wy0, wx1, wy1).map((x) => x.item);
+        if (picked.length > 0) {
+          onSelect({ kind: "lasso", points: picked });
+        }
+        return;
+      }
+    }
+
+    if (!wasMoved && mode !== "none") {
       const hit = hitTest(sx, sy);
       if (hit.cluster) {
         onSelect({ kind: "class", id: hit.cluster.id, name: hit.cluster.name });
@@ -885,6 +1182,27 @@ export default function SemanticMapLens({
     }
   };
 
+  const onCanvasKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+    const step = 0.16 / camRef.current.z;
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      targetCamRef.current = { ...targetCamRef.current, x: clamp(targetCamRef.current.x - step, -1.6, 1.6) };
+      scheduleAnim();
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      targetCamRef.current = { ...targetCamRef.current, x: clamp(targetCamRef.current.x + step, -1.6, 1.6) };
+      scheduleAnim();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      targetCamRef.current = { ...targetCamRef.current, y: clamp(targetCamRef.current.y + step, -1.6, 1.6) };
+      scheduleAnim();
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      targetCamRef.current = { ...targetCamRef.current, y: clamp(targetCamRef.current.y - step, -1.6, 1.6) };
+      scheduleAnim();
+    }
+  };
+
   // Native non-passive wheel listener for smooth zoom-to-cursor
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -905,7 +1223,8 @@ export default function SemanticMapLens({
       cur.y = nextY;
       cur.z = nextZ;
       targetCamRef.current = { x: nextX, y: nextY, z: nextZ };
-      drawRef.current();
+      renderBaseRef.current();
+      compositeRef.current();
       onZoomChange(Math.round(nextZ * 100));
     };
     canvas.addEventListener("wheel", onWheel, { passive: false });
@@ -922,43 +1241,151 @@ export default function SemanticMapLens({
     return { left, top };
   }, [hover, size]);
 
+  const selectPoint = (pt: SemanticMapPoint) => {
+    if (pt.kind === 0 && typeof pt.id === "number") {
+      onSelect({
+        kind: "report",
+        id: pt.id,
+        title: pt.title,
+        program: pt.prog,
+        classId: pt.clsId,
+        x: pt.x,
+        y: pt.y,
+      });
+    } else if (pt.kind === 2) {
+      onSelect({ kind: "cve", id: String(pt.id) });
+    } else {
+      onSelect({
+        kind: "lateral",
+        id: pt.id,
+        title: pt.title,
+        source: pt.src,
+        topic: pt.topic || pt.prog,
+        classId: pt.clsId,
+      });
+    }
+  };
+
   return (
     <div ref={wrapRef} className={s.stage}>
       <canvas
         ref={canvasRef}
+        tabIndex={0}
         className={`${s.canvas} ${hover ? s.canvasPointer : ""}`}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
-        onPointerLeave={() => {
-          setHover(null);
-          setCursorData(null);
+        onPointerCancel={(e) => {
+          pointersRef.current.delete(e.pointerId);
+          dragRef.current.mode = "none";
+          lassoRef.current = null;
+          compositeRef.current();
         }}
+        onPointerLeave={() => {
+          hoverRef.current = null;
+          setHover(null);
+          compositeRef.current();
+          if (coordTextRef.current) {
+            coordTextRef.current.textContent = "384d Int8 PCA · Click dot for starburst · Shift+Drag to lasso";
+          }
+        }}
+        onKeyDown={onCanvasKeyDown}
         aria-label="2D PCA Semantic Vector Atlas of 15,316 HackerOne reports, 11 lateral corpora, and CISA KEV CVEs"
       />
 
+      {/* Accessible Non-Visual Summary + Toggleable Table View */}
+      <p className="srOnly" aria-live="polite">
+        Showing {num(filteredPoints.length)} projected semantic points. Use arrow keys to pan canvas,
+        plus or minus to zoom, or enable Table View for keyboard row inspection.
+      </p>
+
+      {tableView && !loading && !error && (
+        <div className={s.tableViewWrap} role="region" aria-label="Semantic Atlas Accessible Data Table">
+          <div className={s.tableViewHead}>
+            <span>
+              <strong>{num(filteredPoints.length)}</strong> projected vectors (showing first{" "}
+              {num(Math.min(tableLimit, filteredPoints.length))})
+            </span>
+            <span>Click or press Enter on any row to inspect in Live Intelligence Rail</span>
+          </div>
+          <table className={s.deckTable}>
+            <thead>
+              <tr>
+                <th>Kind</th>
+                <th>ID</th>
+                <th>Title</th>
+                <th>Class</th>
+                <th>Program / Source</th>
+                <th>Severity</th>
+                <th>Bounty</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredPoints.slice(0, tableLimit).map((pt, idx) => (
+                <tr key={`${pt.kind}-${pt.id}-${idx}`} onClick={() => selectPoint(pt)}>
+                  <td className="mono">
+                    {pt.kind === 2 ? "KEV" : pt.kind === 1 ? "LATERAL" : "REPORT"}
+                  </td>
+                  <td className="mono">{pt.kind === 0 ? `#${pt.id}` : String(pt.id)}</td>
+                  <td>
+                    <button
+                      type="button"
+                      className={s.deckTableBtn}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        selectPoint(pt);
+                      }}
+                    >
+                      {pt.title || String(pt.id)}
+                    </button>
+                  </td>
+                  <td className="mono">{pt.clsId}</td>
+                  <td>{pt.prog || pt.src}</td>
+                  <td>{pt.kind === 0 ? SEV_LABELS[pt.sevIdx] : pt.src}</td>
+                  <td className="mono">{money(pt.bounty) || "-"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {filteredPoints.length > tableLimit && (
+            <button
+              type="button"
+              className={s.tableMoreBtn}
+              onClick={() => setTableLimit((n) => n + 120)}
+            >
+              Show 120 more ({num(filteredPoints.length - tableLimit)} remaining)
+            </button>
+          )}
+        </div>
+      )}
+
       {loading && (
-        <div className={s.lensCenterMsg}>
+        <div className={s.lensCenterMsg} role="status" aria-live="polite">
           <strong>Projecting 15,316 Int8 Embeddings...</strong>
           <span>Running deterministic 384d -&gt; 2D PCA over local SQLite vectors</span>
         </div>
       )}
 
       {!loading && error && (
-        <div className={s.lensCenterMsg}>
+        <div className={`${s.lensCenterMsg} ${s.lensCenterMsgInteractive}`} role="alert">
           <strong style={{ color: "var(--kev)" }}>Semantic Vector Map Unavailable</strong>
           <span>{error}</span>
+          {onRetry && (
+            <button type="button" className={s.retryBtn} onClick={onRetry}>
+              Retry
+            </button>
+          )}
         </div>
       )}
 
       {/* Floating Hover Telemetry Card */}
-      {hover && tipPos && (
+      {!tableView && hover && tipPos && (
         <div className={s.tooltip} style={{ left: tipPos.left, top: tipPos.top }}>
           {hover.cluster ? (
             <>
               <div className={s.tipTop}>
                 <span className={s.tipBadge}>
-                  <span className={s.sevDot} style={{ background: classColor(hover.cluster.id) }} />
+                  <span className={s.sevDot} style={{ background: classColor(hover.cluster.id, theme) }} />
                   CLUSTER · {hover.cluster.id}
                 </span>
                 <span>{hover.cluster.top_cwe || "CENTROID"}</span>
@@ -985,10 +1412,10 @@ export default function SemanticMapLens({
                     style={{
                       background:
                         hover.pt.kind === 2
-                          ? "#FF3B30"
+                          ? "var(--kev)"
                           : hover.pt.kind === 1
-                            ? sourceColor(hover.pt.src, 1)
-                            : classColor(hover.pt.clsId),
+                            ? sourceColor(hover.pt.src, 1, theme)
+                            : classColor(hover.pt.clsId, theme),
                     }}
                   />
                   {hover.pt.kind === 2
@@ -1024,63 +1451,65 @@ export default function SemanticMapLens({
       )}
 
       {/* Bottom-Left Compact Legend HUD */}
-      <div className={s.legendHud}>
-        {classFilter && (
-          <button type="button" className={s.legendBtn} aria-pressed="true" onClick={onClearClassFilter}>
-            Filter: {classFilter} ×
-          </button>
-        )}
-        {colorMode === "severity" ? (
-          <>
-            {SEV_LABELS.map((lbl, idx) => (
-              <span key={lbl} className={s.legendItem}>
-                <span className={s.sevDot} style={{ background: sevColor(idx) }} />
-                {lbl}
-              </span>
-            ))}
-          </>
-        ) : colorMode === "bounty" ? (
-          <>
-            <span className={s.legendItem}>
-              <span className={s.sevDot} style={{ background: "#4A4539" }} /> $0
-            </span>
-            <span className={s.legendItem}>
-              <span className={s.sevDot} style={{ background: "#E6A83A" }} /> $500+
-            </span>
-            <span className={s.legendItem}>
-              <span className={s.sevDot} style={{ background: "#FF7838" }} /> $2.5k+
-            </span>
-            <span className={s.legendItem}>
-              <span className={s.sevDot} style={{ background: "#FF422E" }} /> $10k+
-            </span>
-          </>
-        ) : (
-          <>
-            <span className={s.legendItem}>
-              <span className={s.sevDot} style={{ background: "#FF622E" }} /> H1 Reports ({num(data?.meta.total_reports ?? 0)})
-            </span>
-            {showLateral && (
+      {!tableView && (
+        <div className={s.legendHud}>
+          {classFilter && (
+            <button type="button" className={s.legendBtn} aria-pressed="true" onClick={onClearClassFilter}>
+              Filter: {classFilter} ×
+            </button>
+          )}
+          {colorMode === "severity" ? (
+            <>
+              {SEV_LABELS.map((lbl, idx) => (
+                <span key={lbl} className={s.legendItem}>
+                  <span className={s.sevDot} style={{ background: sevColor(idx, theme) }} />
+                  {lbl}
+                </span>
+              ))}
+            </>
+          ) : colorMode === "bounty" ? (
+            <>
               <span className={s.legendItem}>
-                <span className={s.diamondMark} style={{ background: "#5EC98B" }} /> Lateral ({num(data?.meta.total_lateral ?? 0)})
+                <span className={s.sevDot} style={{ background: bountyColor(0, theme) }} /> $0
               </span>
-            )}
-            {showKev && (
               <span className={s.legendItem}>
-                <span className={s.ringMark} /> CISA KEV ({num(data?.meta.total_kev ?? 0)})
+                <span className={s.sevDot} style={{ background: bountyColor(600, theme) }} /> $500+
               </span>
-            )}
-          </>
-        )}
-      </div>
+              <span className={s.legendItem}>
+                <span className={s.sevDot} style={{ background: bountyColor(3000, theme) }} /> $2.5k+
+              </span>
+              <span className={s.legendItem}>
+                <span className={s.sevDot} style={{ background: bountyColor(12000, theme) }} /> $10k+
+              </span>
+            </>
+          ) : (
+            <>
+              <span className={s.legendItem}>
+                <span className={s.sevDot} style={{ background: "var(--signal)" }} /> H1 Reports ({num(data?.meta.total_reports ?? 0)})
+              </span>
+              {showLateral && (
+                <span className={s.legendItem}>
+                  <span className={s.diamondMark} style={{ background: "var(--local)" }} /> Lateral ({num(data?.meta.total_lateral ?? 0)})
+                </span>
+              )}
+              {showKev && (
+                <span className={s.legendItem}>
+                  <span className={s.ringMark} /> CISA KEV ({num(data?.meta.total_kev ?? 0)})
+                </span>
+              )}
+            </>
+          )}
+        </div>
+      )}
 
-      {/* Bottom-Right Coordinate Readout */}
-      <div className={s.coordHud}>
-        <span>
-          {cursorData
-            ? `PC1 ${cursorData.x >= 0 ? "+" : ""}${cursorData.x.toFixed(3)} · PC2 ${cursorData.y >= 0 ? "+" : ""}${cursorData.y.toFixed(3)}`
-            : "384d Int8 PCA · Click any dot for optical starburst"}
-        </span>
-      </div>
+      {/* Bottom-Right Coordinate Readout (ref-updated, zero React re-renders) */}
+      {!tableView && (
+        <div className={s.coordHud}>
+          <span ref={coordTextRef}>
+            384d Int8 PCA · Click dot for starburst · Shift+Drag to lasso
+          </span>
+        </div>
+      )}
     </div>
   );
 }

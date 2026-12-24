@@ -6,7 +6,7 @@ hot-swap lifecycle without mutating `data/`:
   1. Synthesizes a real SHA-256-verified `.asml` LoRA adapter into `/tmp/boresight-example-lora/`
      via `data/trainset/train_lora_to_asml.py --synthesize-smoke-asml`
      (which invokes `asmie/tools/convert_to_asmie.py ... --export-lora ... --sha256`)
-  2. Loads `asmie/build/libasmie.so`, `Qwen2.5-Coder-3B-Instruct Q4_0`, and HF Rust `tokenizers`
+  2. Loads ASMIE v0.4.0 (`libasmie.{so,dylib,dll}`), `Qwen2.5-Coder-3B-Instruct Q4_0`, and HF Rust `tokenizers`
      (`qwen2.5-coder-3b-instruct.tokenizer.json`) with `threads=6, kv_dtype="i8"`
   3. Loads the `.asml` adapter with cryptographic SHA-256 verification (`AsmieLora(..., expected_sha256=...)`)
   4. Benchmarks zero-malloc `ctx.attach_lora(lora)` / `ctx.detach_lora()` microsecond swap latency
@@ -33,7 +33,12 @@ import tempfile
 import time
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-ASMIE_LIB = REPO_ROOT / "asmie" / "build" / "libasmie.so"
+if str(REPO_ROOT / "backend") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "backend"))
+
+from boresight.config import _resolve_asmie_lib
+
+ASMIE_LIB = _resolve_asmie_lib(REPO_ROOT)
 ASMIE_PY_DIR = REPO_ROOT / "asmie" / "bindings" / "python"
 MODEL_GGUF = REPO_ROOT / "data" / "models" / "llm" / "qwen2.5-coder-3b-instruct-q4_0.gguf"
 TOKENIZER_JSON = REPO_ROOT / "data" / "models" / "llm" / "qwen2.5-coder-3b-instruct.tokenizer.json"
@@ -97,7 +102,7 @@ def main() -> int:
         print(f"      Synthesized in {(time.perf_counter() - t_syn0):.2f}s | bytes={asml_path.stat().st_size:,}")
 
         # 2. Load ASMIE v0.4.0 + Qwen2.5-Coder-3B-Instruct Q4_0 + HF Rust tokenizer
-        print("\n[2/5] Loading libasmie.so + Qwen2.5-Coder-3B-Instruct Q4_0 + HF Rust tokenizer...")
+        print(f"\n[2/5] Loading {ASMIE_LIB.name} + Qwen2.5-Coder-3B-Instruct Q4_0 + HF Rust tokenizer...")
         os.environ["ASMIE_LIB_PATH"] = str(ASMIE_LIB)
         if str(ASMIE_PY_DIR) not in sys.path:
             sys.path.insert(0, str(ASMIE_PY_DIR))

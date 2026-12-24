@@ -11,7 +11,8 @@ Boresight's single local server (`boresight serve`) exposes three HTTP surfaces 
    - `POST /api/v1/agent/run`: multi-step ReAct agent using ASMIE `json_mode=True` constrained decoding + hash-chained `HMAC-SHA256` tool receipts (`session`, `status`, `tool_call`, `tool_result`, `token`, `done`)
    - `GET /api/v1/agent/sessions/{session_id}`: inspects persisted session messages, receipts, and cryptographic `chain_verification`
    - `POST /api/v1/triage`: pre-submission bug bounty triage (duplicate risk, informative risk, program rejection profile, nearest neighbors, ASMIE impact-strengthening steps)
-   - `GET|POST /api/v1/semantic_search`, `GET /api/v1/similar/{id}`, `GET|POST /api/v1/{tool}` (all 14 tools), `GET|POST /api/v1/docs`, `GET /api/v1/system/health`, `GET /api/v1/ingest/status`, `GET /api/v1/openapi.json`
+   - `POST /api/v1/hunt`, `POST /api/v1/enrich`, `POST /api/v1/enrich/diff`: 1-command target dossiers, 5-format scanner/SBOM enrichment & baseline scan diffing
+   - `GET|POST /api/v1/semantic_search`, `GET /api/v1/similar/{id}`, `GET|POST /api/v1/{tool}` (all 16 tools), `GET|POST /api/v1/docs`, `GET|POST /api/v1/engagements`, `GET /api/v1/receipts/verify`, `GET /api/v1/system/health`, `GET /healthz`, `GET /readyz`, `GET /api/v1/ingest/status`, `GET /api/v1/openapi.json`
 3. **Atlas Read APIs (`/api/*`)**:
    - `GET /api/graph`, `GET /api/chains`, `GET /api/reports`, `GET /api/bypasses`, `GET /api/payloads?source=...`, `GET /api/cves`, `GET /api/subdomains`
 

@@ -21,9 +21,13 @@ function readInitialTheme(): OpticalTheme {
 function applyThemeToDom(theme: OpticalTheme) {
   if (typeof document === "undefined") return;
   document.documentElement.dataset.theme = theme;
-  const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-  if (meta) {
-    meta.content = theme === "light" ? "#f6f4ed" : "#11110e";
+  const metaTheme = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+  if (metaTheme) {
+    metaTheme.content = theme === "light" ? "#f6f4ed" : "#11110e";
+  }
+  const metaScheme = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
+  if (metaScheme) {
+    metaScheme.content = theme;
   }
 }
 

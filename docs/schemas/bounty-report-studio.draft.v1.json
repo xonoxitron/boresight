@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/xonoxitron/boresight/blob/main/docs/schemas/bounty-report-studio.draft.v1.json",
+  "title": "xonoxitron.bounty-report-studio.draft.v1",
+  "description": "Structured offline vulnerability disclosure draft contract exported by Boresight for xonoxitron/bounty-report-studio.",
+  "type": "object",
+  "required": [
+    "schema",
+    "source_engine",
+    "offline",
+    "generated_at",
+    "program",
+    "title",
+    "vuln_class",
+    "cwe_id",
+    "empirical_cvss",
+    "empirical_payout_usd",
+    "prior_art_radar",
+    "owasp_remediation",
+    "wstg_verification",
+    "markdown"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": "xonoxitron.bounty-report-studio.draft.v1"
+    },
+    "source_engine": {
+      "type": "string",
+      "pattern": "^boresight/[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "offline": {
+      "const": true
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "program": {
+      "type": "object",
+      "required": ["name", "total_reports", "bounties_usd"],
+      "properties": {
+        "name": { "type": "string" },
+        "total_reports": { "type": "integer", "minimum": 0 },
+        "bounties_usd": { "type": "number", "minimum": 0 }
+      }
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1
+    },
+    "vuln_class": {
+      "type": "string",
+      "minLength": 1
+    },
+    "cwe_id": {
+      "type": "string",
+      "pattern": "^CWE-[0-9]+$"
+    },
+    "cwe_label": {
+      "type": "string"
+    },
+    "empirical_cvss": {
+      "type": "object",
+      "required": ["median_score", "sample_size", "source"],
+      "properties": {
+        "median_score": { "type": ["number", "null"], "minimum": 0, "maximum": 10 },
+        "max_score": { "type": ["number", "null"], "minimum": 0, "maximum": 10 },
+        "sample_size": { "type": "integer", "minimum": 0 },
+        "severity_band": { "type": "string" },
+        "source": { "type": "string" }
+      }
+    },
+    "empirical_payout_usd": {
+      "type": "object",
+      "required": ["median", "max"],
+      "properties": {
+        "p25": { "type": ["integer", "null"] },
+        "median": { "type": ["integer", "null"] },
+        "p75": { "type": ["integer", "null"] },
+        "max": { "type": ["integer", "null"] }
+      }
+    },
+    "prior_art_radar": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["report_id", "title"],
+        "properties": {
+          "report_id": { "type": "integer" },
+          "program": { "type": ["string", "null"] },
+          "severity": { "type": ["string", "null"] },
+          "bounty_usd": { "type": ["number", "null"] },
+          "rrf_score": { "type": "number" },
+          "title": { "type": "string" }
+        }
+      }
+    },
+    "owasp_remediation": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["title"],
+        "properties": {
+          "title": { "type": "string" },
+          "url": { "type": ["string", "null"] },
+          "snippet": { "type": "string" }
+        }
+      }
+    },
+    "wstg_verification": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["title"],
+        "properties": {
+          "title": { "type": "string" },
+          "snippet": { "type": "string" }
+        }
+      }
+    },
+    "markdown": {
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

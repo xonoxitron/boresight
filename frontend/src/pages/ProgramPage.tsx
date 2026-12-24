@@ -3,23 +3,29 @@ import { Link, useParams } from "react-router-dom";
 import Sheet from "@/components/Sheet";
 import Bars from "@/components/Bars";
 import ReceiptChip from "@/components/ReceiptChip";
+import PinToEngagementBtn from "@/components/PinToEngagementBtn";
 import { SkeletonLines, SkeletonRows } from "@/components/Skeleton";
 import SurfaceDial from "@/components/Surface";
 import ReportList, { StatusFilter } from "@/components/ReportList";
 import Writeup from "@/components/Writeup";
-import { getGraph, getReports, runHunt } from "@/lib/api";
+import { getProgramDetail, getReports, runHunt } from "@/lib/api";
 import { copyText, downloadJson, downloadText, safeSlug } from "@/lib/export";
 import { classPath, money, num } from "@/lib/format";
-import type { Graph, HuntResponse, ReportListItem } from "@/lib/types";
+import { CLASSES } from "@/lib/taxonomy";
+import type { HuntResponse, ProgramDetailResponse, ReportListItem } from "@/lib/types";
 import p from "@/styles/plain.module.css";
+
+const PAGE_SIZE = 50;
 
 export default function ProgramPage() {
   const { name } = useParams();
   const programName = decodeURIComponent(name || "");
-  const [graph, setGraph] = useState<Graph | null>(null);
+  const [detail, setDetail] = useState<ProgramDetailResponse | null>(null);
   const [status, setStatus] = useState("");
   const [reports, setReports] = useState<ReportListItem[]>([]);
+  const [totalReports, setTotalReports] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
 
   // Target Hunt Dossier state (POST /api/v1/hunt)
   const [stackInput, setStackInput] = useState("");
@@ -29,44 +35,62 @@ export default function ProgramPage() {
   const [copiedDossier, setCopiedDossier] = useState(false);
 
   useEffect(() => {
-    let live = true;
-    getGraph()
-      .then((g) => {
-        if (live) setGraph(g);
+    const ctrl = new AbortController();
+    getProgramDetail(programName, ctrl.signal)
+      .then((d) => {
+        if (!ctrl.signal.aborted) setDetail(d);
       })
       .catch(() => {});
-    return () => {
-      live = false;
-    };
-  }, []);
+    return () => ctrl.abort();
+  }, [programName]);
 
   useEffect(() => {
-    let live = true;
+    const ctrl = new AbortController();
     setLoading(true);
     setHuntDossier(null);
     setHuntError(null);
-    getReports({ program: programName, status: status || undefined, limit: 100 })
+    getReports({ program: programName, status: status || undefined, offset: 0, limit: PAGE_SIZE }, ctrl.signal)
       .then((r) => {
-        if (live) setReports(r.rows);
+        if (!ctrl.signal.aborted) {
+          setReports(r.rows);
+          setTotalReports(r.total);
+        }
       })
-      .catch(() => {
-        if (live) setReports([]);
+      .catch((err) => {
+        if ((err as Error)?.name === "AbortError") return;
+        if (!ctrl.signal.aborted) {
+          setReports([]);
+          setTotalReports(0);
+        }
       })
       .finally(() => {
-        if (live) setLoading(false);
+        if (!ctrl.signal.aborted) setLoading(false);
       });
-    return () => {
-      live = false;
-    };
+    return () => ctrl.abort();
   }, [programName, status]);
 
-  const prog = graph?.topPrograms.find(
-    (x) => x.name.toLowerCase() === programName.toLowerCase(),
-  );
-  const surface = graph?.surfaces.find(
-    (x) => x.program.toLowerCase() === (prog?.name || programName).toLowerCase(),
-  );
-  const displayName = prog?.name || programName;
+  const handleLoadMore = async () => {
+    if (loadingMore || reports.length >= totalReports) return;
+    setLoadingMore(true);
+    try {
+      const r = await getReports({
+        program: programName,
+        status: status || undefined,
+        offset: reports.length,
+        limit: PAGE_SIZE,
+      });
+      setReports((prev) => {
+        const seen = new Set(prev.map((x) => x.id));
+        return [...prev, ...r.rows.filter((x) => !seen.has(x.id))];
+      });
+      setTotalReports(r.total);
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  const displayName = detail?.name || programName;
+  const surface = detail?.surface ?? null;
 
   const handleGenerateHunt = async () => {
     if (huntLoading) return;
@@ -95,24 +119,26 @@ export default function ProgramPage() {
     }
   };
 
+  const classNameMap = new Map(CLASSES.map((c) => [c.id, c.name]));
+
   return (
     <Sheet here="browse" className={`${p.page} ${p.wide}`}>
       <p className={p.crumbs}>
         <Link to="/">Atlas</Link> / <Link to="/?lens=programs">Programs</Link> / {displayName}
       </p>
       <h1>
-        {prog?.logo && <img src={prog.logo} alt="" width={46} height={46} />}
+        {detail?.logo && <img src={detail.logo} alt="" width={46} height={46} />}
         {displayName}
       </h1>
 
       <div className={p.facts}>
         <div>
-          <b>{num(prog?.count ?? reports.length)}</b>
+          <b>{num(detail?.count ?? totalReports)}</b>
           <span>disclosed reports</span>
         </div>
-        {prog && prog.bounty > 0 && (
+        {detail && detail.bounty > 0 && (
           <div>
-            <b data-signal="">{money(prog.bounty)}</b>
+            <b data-signal="">{money(detail.bounty)}</b>
             <span>paid in bounties</span>
           </div>
         )}
@@ -166,7 +192,7 @@ export default function ProgramPage() {
       </div>
 
       {huntError && (
-        <div className={p.plate} data-hot="">
+        <div className={p.plate} data-hot="" role="alert">
           <p>
             <b>Hunt Dossier Error:</b> {huntError}
           </p>
@@ -174,7 +200,7 @@ export default function ProgramPage() {
       )}
 
       {huntLoading && (
-        <div className={p.plate}>
+        <div className={p.plate} role="status">
           <p>
             <b>Assembling offline Target Attack Dossier for {displayName}...</b>
           </p>
@@ -211,7 +237,14 @@ export default function ProgramPage() {
               </span>
               {huntDossier.receipt && <ReceiptChip receipt={huntDossier.receipt} />}
             </div>
-            <div className={p.acts} style={{ margin: "0 !important" }}>
+            <div className={p.acts} style={{ margin: 0 }}>
+              <PinToEngagementBtn
+                kind="hunt"
+                title={`Hunt Dossier: ${huntDossier.target}`}
+                contentMd={huntDossier.markdown}
+                payload={huntDossier}
+                defaultProgram={displayName}
+              />
               <button type="button" onClick={handleCopyHunt}>
                 {copiedDossier ? "Copied .md" : "Copy .md"}
               </button>
@@ -244,7 +277,7 @@ export default function ProgramPage() {
           <h2 data-local="">Attack Surface · {num(surface.total)} Known Subdomains</h2>
           <SurfaceDial
             program={displayName}
-            logo={prog?.logo || null}
+            logo={detail?.logo || null}
             total={surface.total}
             rootCount={surface.branches.length}
             branches={surface.branches.map(([bName, suffix, count]) => ({
@@ -259,14 +292,15 @@ export default function ProgramPage() {
         </>
       )}
 
-      {prog && graph && prog.classes.length > 0 && (
+      {detail && detail.classes.length > 0 && (
         <>
           <h2>Disclosed Classes on {displayName}</h2>
           <Bars
-            rows={prog.classes.flatMap(([cid, count]) => {
-              const c = graph.classes.find((x) => x.id === cid);
-              return c ? [{ name: c.name, count, href: classPath(cid) }] : [];
-            })}
+            rows={detail.classes.map(([cid, count]) => ({
+              name: classNameMap.get(cid.toUpperCase()) || cid,
+              count,
+              href: classPath(cid),
+            }))}
           />
         </>
       )}
@@ -278,7 +312,18 @@ export default function ProgramPage() {
       ) : reports.length === 0 ? (
         <div className={p.emptyState}>No reports match this status filter.</div>
       ) : (
-        <ReportList rows={reports} showProgram={false} />
+        <>
+          <ReportList rows={reports} showProgram={false} />
+          {reports.length < totalReports && (
+            <div className={p.acts} style={{ marginTop: 18 }}>
+              <button type="button" disabled={loadingMore} onClick={handleLoadMore}>
+                {loadingMore
+                  ? "Loading more..."
+                  : `Load more (${num(reports.length)} of ${num(totalReports)} shown)`}
+              </button>
+            </div>
+          )}
+        </>
       )}
     </Sheet>
   );

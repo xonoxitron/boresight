@@ -342,7 +342,7 @@ def test_ollama_catalog_show_embed_and_path_traversal_rejection(api_client: Test
     # GET /api/version
     rv = api_client.get("/api/version")
     assert rv.status_code == 200
-    assert rv.json()["version"] == __version__ == "0.3.0"
+    assert rv.json()["version"] == __version__ == "0.4.0"
 
     # GET /api/tags (4 models)
     rt = api_client.get("/api/tags")
@@ -629,8 +629,11 @@ def test_optional_api_token_auth_middleware(snapshot_db_path: Path) -> None:
     app = create_app(settings=settings, readonly=True)
 
     with TestClient(app) as auth_client:
-        # Health endpoint MUST remain accessible without any token
-        rh = auth_client.get("/api/v1/system/health")
+        # Minimal liveness/readiness probes remain accessible without token; /api/v1/system/health is auth-gated
+        assert auth_client.get("/healthz").status_code == 200
+        assert auth_client.get("/readyz").status_code == 200
+        assert auth_client.get("/api/v1/system/health").status_code == 401
+        rh = auth_client.get("/api/v1/system/health", headers={"Authorization": f"Bearer {token}"})
         assert rh.status_code == 200 and rh.json()["status"] == "ok"
 
         protected_gets = [
@@ -835,6 +838,7 @@ def test_readonly_enforcement_sdk_and_http(snapshot_db_path: Path) -> None:
         )
 
 
+@pytest.mark.synthetic
 def test_asml_lora_tamper_and_sha256_verification(tmp_path: Path) -> None:
     from boresight.config import BoresightSettings
     from boresight.engine.asmie_runtime import AsmieRuntime
@@ -906,6 +910,7 @@ def test_asml_lora_tamper_and_sha256_verification(tmp_path: Path) -> None:
         rt.verify_lora(tmp_path / "missing.asml")
 
 
+@pytest.mark.synthetic
 def test_cross_platform_resolve_asmie_lib(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from boresight import config as cfg_mod
 

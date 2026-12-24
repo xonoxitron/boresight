@@ -1,0 +1,63 @@
+# Example Consumer Workflow: Offline Scanner & SBOM Enrichment with Boresight Action
+#
+# Copy into your repository at `.github/workflows/boresight-enrich.yml`.
+# Runs Nuclei or CycloneDX SBOM scanning, enriches all findings 100% offline
+# against Boresight's verified Portable Knowledge Pack, posts the triage dossier
+# to the GitHub Actions job summary, uploads enriched SARIF 2.1.0 to the
+# GitHub Security tab, and fails the build (exit code 2) on active CISA KEV hits.
+
+name: Boresight Offline Security Enrichment
+
+on:
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  sbom-and-scanner-enrich:
+    name: Enrich SBOM & Scanner Findings Offline (Boresight)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # Step 1: Produce a CycloneDX SBOM (or Nuclei JSONL / Burp XML / SARIF / Nmap XML)
+      - name: Generate CycloneDX SBOM (Trivy)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: "fs"
+          format: "cyclonedx"
+          output: "sbom.cdx.json"
+
+      # Step 2: Enrich 100% offline, append Markdown dossier to Job Summary,
+      # upload SARIF 2.1.0 to Code Scanning, and gate on active CISA KEV hits
+      - name: Enrich SBOM offline with Boresight
+        id: boresight
+        uses: xonoxitron/boresight@v0.4.0
+        with:
+          input-file: "sbom.cdx.json"
+          format: "sbom"
+          fail-on: "kev"
+          epss-threshold: "50"
+          limit: "3"
+          # Point to your internal/hosted SHA-256-verified Portable Pack (or self-hosted runner path)
+          pack-url: ${{ vars.BORESIGHT_PACK_URL }}
+          pack-sha256: ${{ vars.BORESIGHT_PACK_SHA256 }}
+          embedder-only: "true"
+          upload-sarif: "true"
+          sarif-category: "boresight-sbom"
+
+      - name: Archive enriched Markdown & JSON dossiers
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boresight-enrichment-dossiers
+          path: |
+            ${{ steps.boresight.outputs.md-path }}
+            ${{ steps.boresight.outputs.json-path }}
+            ${{ steps.boresight.outputs.sarif-path }}

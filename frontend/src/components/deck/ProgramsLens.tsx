@@ -3,27 +3,27 @@ import { money, num, pct } from "@/lib/format";
 import { useTheme } from "@/lib/ThemeContext";
 import type { OpticalTheme } from "@/lib/ThemeContext";
 import type { DeckSelection, ProgramMatrixRow } from "@/lib/types";
-import { SEV_COLORS, SEV_LABELS, classColor, compactMoney, getOpticalCanvasColors, hexToRgba } from "./palette";
+import { SEV_LABELS, classColor, compactMoney, getOpticalCanvasColors, hexToRgba, sevColor } from "./palette";
 import s from "./deck.module.css";
 
 export type ProgramMetric = "reports" | "bounty" | "subdomains";
 export type ProgramColorMode = "severity" | "valid_rate" | "class";
 
-type Rect = { x: number; y: number; w: number; h: number };
-type TreemapTile = Rect & { row: ProgramMatrixRow; value: number };
+export type Rect = { x: number; y: number; w: number; h: number };
+export type TreemapTile<T = ProgramMatrixRow> = Rect & { row: T; value: number };
 
-// Bruls-Huizing-van Wijk Squarified Treemap layout
-function squarifyLayout(
-  items: { row: ProgramMatrixRow; value: number }[],
+// Bruls-Huizing-van Wijk Squarified Treemap layout (exported for unit testing)
+export function squarifyLayout<T>(
+  items: { row: T; value: number }[],
   bounds: Rect,
-): TreemapTile[] {
+): TreemapTile<T>[] {
   const valid = items.filter((it) => it.value > 0);
   if (!valid.length || bounds.w <= 0 || bounds.h <= 0) return [];
   const totalVal = valid.reduce((acc, it) => acc + it.value, 0);
   const totalArea = bounds.w * bounds.h;
   const scaled = valid.map((it) => ({ ...it, area: (it.value / totalVal) * totalArea }));
 
-  const tiles: TreemapTile[] = [];
+  const tiles: TreemapTile<T>[] = [];
   let rx = bounds.x;
   let ry = bounds.y;
   let rw = bounds.w;
@@ -108,7 +108,7 @@ function tileSurface(
         ? pal.local
         : vr >= 0.65
           ? theme === "light"
-            ? "#2A8A59"
+            ? "#155E39"
             : "#7ED8A9"
           : vr >= 0.45
             ? pal.amber
@@ -118,7 +118,6 @@ function tileSurface(
       accent: col,
     };
   }
-  // Severity Heat
   const sc = row.sev_counts;
   const total = sc.reduce((a, b) => a + b, 0);
   const weighted = total > 0 ? (sc[1] * 1 + sc[2] * 2 + sc[3] * 3 + sc[4] * 4) / total : 1.5;
@@ -146,6 +145,7 @@ export default function ProgramsLens({
   selection,
   onVisibleCount,
   onSelect,
+  onRetry,
 }: {
   programs: ProgramMatrixRow[];
   loading: boolean;
@@ -156,6 +156,7 @@ export default function ProgramsLens({
   selection: DeckSelection;
   onVisibleCount: (visible: number, total: number) => void;
   onSelect: (sel: DeckSelection) => void;
+  onRetry?: () => void;
 }) {
   const { theme } = useTheme();
   const innerRef = useRef<HTMLDivElement>(null);
@@ -251,9 +252,10 @@ export default function ProgramsLens({
                   width: Math.max(0, t.w - 2),
                   height: Math.max(0, t.h - 2),
                   background: surf.bg,
-                  borderTopColor: isSel ? "#FF622E" : hexToRgba(surf.accent, 0.72),
+                  borderTopColor: isSel ? "var(--signal)" : hexToRgba(surf.accent, 0.72),
                   borderTopWidth: t.h >= 24 ? 2 : 1,
                 }}
+                aria-label={`${t.row.name}: ${primaryText}, ${pct(t.row.valid_rate, 0)} valid, top class ${t.row.top_class}`}
                 onMouseMove={(e) => {
                   const rect = innerRef.current?.getBoundingClientRect();
                   if (!rect) return;
@@ -295,7 +297,7 @@ export default function ProgramsLens({
             <div className={s.tooltip} style={{ left: tipPos.left, top: tipPos.top }}>
               <div className={s.tipTop}>
                 <span className={s.tipBadge}>
-                  <span className={s.sevDot} style={{ background: classColor(hovered.row.top_class) }} />
+                  <span className={s.sevDot} style={{ background: classColor(hovered.row.top_class, theme) }} />
                   TOP {hovered.row.top_class}
                 </span>
                 <span>{pct(hovered.row.valid_rate, 0)} VALID</span>
@@ -322,7 +324,7 @@ export default function ProgramsLens({
                     return cnt > 0 ? (
                       <div
                         key={SEV_LABELS[i]}
-                        style={{ width: `${(cnt / tot) * 100}%`, background: SEV_COLORS[i] }}
+                        style={{ width: `${(cnt / tot) * 100}%`, background: sevColor(i, theme) }}
                       />
                     ) : null;
                   })}
@@ -334,15 +336,20 @@ export default function ProgramsLens({
       </div>
 
       {loading && (
-        <div className={s.lensCenterMsg}>
+        <div className={s.lensCenterMsg} role="status" aria-live="polite">
           <strong>Loading Program Attack-Surface Matrix...</strong>
         </div>
       )}
 
       {!loading && error && (
-        <div className={s.lensCenterMsg}>
+        <div className={`${s.lensCenterMsg} ${s.lensCenterMsgInteractive}`} role="alert">
           <strong style={{ color: "var(--kev)" }}>Program Matrix Error</strong>
           <span>{error}</span>
+          {onRetry && (
+            <button type="button" className={s.retryBtn} onClick={onRetry}>
+              Retry
+            </button>
+          )}
         </div>
       )}
 

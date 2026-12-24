@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """09.1 / Direct ASMIE v0.4.0 Bare-Metal Inference & `ASPX` KV Prefix Cache Benchmark.
 
-Talks directly to `asmie/build/libasmie.so` + `Qwen2.5-Coder-3B-Instruct Q4_0` +
+Talks directly to ASMIE v0.4.0 (`libasmie.{so,dylib,dll}`) + `Qwen2.5-Coder-3B-Instruct Q4_0` +
 HF Rust `tokenizers` (zero HTTP server, zero cloud calls):
   1. Queries CPU architecture, AVX2/FMA ISA mask, and active assembly backend
   2. Tokenizes a realistic multi-paragraph Boresight security analyst system prompt
@@ -26,7 +26,12 @@ import time
 from typing import Dict, List, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-ASMIE_LIB = REPO_ROOT / "asmie" / "build" / "libasmie.so"
+if str(REPO_ROOT / "backend") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "backend"))
+
+from boresight.config import _resolve_asmie_lib
+
+ASMIE_LIB = _resolve_asmie_lib(REPO_ROOT)
 ASMIE_PY_DIR = REPO_ROOT / "asmie" / "bindings" / "python"
 MODEL_GGUF = REPO_ROOT / "data" / "models" / "llm" / "qwen2.5-coder-3b-instruct-q4_0.gguf"
 TOKENIZER_JSON = REPO_ROOT / "data" / "models" / "llm" / "qwen2.5-coder-3b-instruct.tokenizer.json"

@@ -10,7 +10,7 @@ import json
 import math
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 from .. import APP_NAME
@@ -301,6 +301,9 @@ class ToolDef:
     description: str
     input_schema: Dict[str, Any]
     handler: Callable[["ToolRuntime", Dict[str, Any]], Dict[str, Any]]
+    output_schema: Dict[str, Any] = field(
+        default_factory=lambda: {"type": "object", "additionalProperties": True}
+    )
 
     @property
     def short_name(self) -> str:
@@ -328,7 +331,7 @@ def _prop_limit(hi: int, dflt: int) -> Dict[str, Any]:
 
 
 class ToolRuntime:
-    """Executes all 14 Boresight tools against a bound Database + HybridSearchEngine + SubdomainStore."""
+    """Executes all 16 Boresight tools against a bound Database + HybridSearchEngine + SubdomainStore."""
 
     def __init__(
         self,
@@ -1853,7 +1856,10 @@ def _h_enrich_findings(rt: ToolRuntime, a: Dict[str, Any]) -> Dict[str, Any]:
 
     content = a.get("content") or a.get("payload")
     if not isinstance(content, str) or not content.strip():
-        raise ToolError("content is required (Nuclei JSONL, Burp XML, SARIF 2.1.0, Nmap XML, or CycloneDX/SPDX JSON).")
+        raise ToolError(
+            "content is required (Nuclei JSONL, Burp XML, SARIF 2.1.0, Nmap XML, CycloneDX/SPDX JSON, "
+            "eBPF-Sentinel YAML/JSON, or Metamorph JSON)."
+        )
     fmt = _str(a.get("format"), max_len=32) or "auto"
     fail_on = _str(a.get("fail_on"), max_len=32) or "none"
     limit = _int(a.get("limit"), 3, 1, 10)
@@ -1874,8 +1880,26 @@ def _h_enrich_findings(rt: ToolRuntime, a: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Tool Registry (16 Canonical Boresight Tools)
+# Tool Registry (16 Canonical Boresight Tools with MCP 2025-06-18 outputSchema)
 # ---------------------------------------------------------------------------
+
+_OUT_REPORT_ITEM: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "id": {"type": "integer"},
+        "title": {"type": "string"},
+        "program": {"type": ["string", "null"]},
+        "weakness": {"type": ["string", "null"]},
+        "vuln_class": {"type": "string"},
+        "severity": {"type": ["string", "null"]},
+        "bounty_usd": {"type": ["number", "null"]},
+        "votes": {"type": "integer"},
+        "status": {"type": ["string", "null"]},
+        "has_writeup": {"type": "boolean"},
+        "url": {"type": "string"},
+    },
+    "additionalProperties": True,
+}
 
 TOOLS: List[ToolDef] = [
     ToolDef(
@@ -1883,6 +1907,30 @@ TOOLS: List[ToolDef] = [
         title="List vulnerability classes",
         description="Lists every vulnerability class in the local Boresight library with its report count, total bounties paid, and HackerOne weaknesses inside it.",
         input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        output_schema={
+            "type": "object",
+            "required": ["total_reports", "with_body", "programs", "classes"],
+            "properties": {
+                "total_reports": {"type": "integer"},
+                "with_body": {"type": "integer"},
+                "programs": {"type": "integer"},
+                "classes": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["id", "name", "reports", "bounties_usd", "weaknesses"],
+                        "properties": {
+                            "id": {"type": "string"},
+                            "name": {"type": "string"},
+                            "reports": {"type": "integer"},
+                            "bounties_usd": {"type": "number"},
+                            "weaknesses": {"type": "array", "items": {"type": "object"}},
+                        },
+                    },
+                },
+            },
+            "additionalProperties": True,
+        },
         handler=_h_list_classes,
     ),
     ToolDef(
@@ -1905,6 +1953,20 @@ TOOLS: List[ToolDef] = [
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
             },
         },
+        output_schema={
+            "type": "object",
+            "required": ["total", "offset", "has_more", "reports", "closest_matches"],
+            "properties": {
+                "total": {"type": "integer"},
+                "offset": {"type": "integer"},
+                "has_more": {"type": "boolean"},
+                "next_offset": {"type": ["integer", "null"]},
+                "reports": {"type": "array", "items": _OUT_REPORT_ITEM},
+                "closest_matches": {"type": "array", "items": _OUT_REPORT_ITEM},
+                "note": {"type": ["string", "null"]},
+            },
+            "additionalProperties": True,
+        },
         handler=_h_search_reports,
     ),
     ToolDef(
@@ -1919,6 +1981,31 @@ TOOLS: List[ToolDef] = [
                 "id": {"type": "integer", "description": "HackerOne report id, e.g. 341876."},
                 "max_chars": {"type": "integer", "minimum": 500, "maximum": 60000, "default": 15000},
             },
+        },
+        output_schema={
+            "type": "object",
+            "required": ["id", "title", "vuln_class", "url", "writeup_truncated", "writeup_total_chars"],
+            "properties": {
+                "id": {"type": "integer"},
+                "title": {"type": "string"},
+                "program": {"type": ["string", "null"]},
+                "weakness": {"type": ["string", "null"]},
+                "vuln_class": {"type": "string"},
+                "severity": {"type": ["string", "null"]},
+                "cvss_score": {"type": ["number", "null"]},
+                "cwe_id": {"type": ["string", "null"]},
+                "bounty_usd": {"type": ["number", "null"]},
+                "votes": {"type": "integer"},
+                "cve_ids": {"type": "array", "items": {"type": "string"}},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "requests_seen": {"type": "array", "items": {"type": "string"}},
+                "summary": {"type": ["string", "null"]},
+                "writeup": {"type": ["string", "null"]},
+                "writeup_truncated": {"type": "boolean"},
+                "writeup_total_chars": {"type": "integer"},
+                "url": {"type": "string"},
+            },
+            "additionalProperties": True,
         },
         handler=_h_get_report,
     ),
@@ -1937,6 +2024,18 @@ TOOLS: List[ToolDef] = [
                 "excerpt_chars": {"type": "integer", "minimum": 300, "maximum": 8000, "default": 2500},
             },
         },
+        output_schema={
+            "type": "object",
+            "required": ["topic", "total_reports", "often_chained_with", "most_reported_programs", "examples"],
+            "properties": {
+                "topic": {"type": "string"},
+                "total_reports": {"type": "integer"},
+                "often_chained_with": {"type": "array", "items": {"type": "object"}},
+                "most_reported_programs": {"type": "array", "items": {"type": "object"}},
+                "examples": {"type": "array", "items": _OUT_REPORT_ITEM},
+            },
+            "additionalProperties": True,
+        },
         handler=_h_get_testing_playbook,
     ),
     ToolDef(
@@ -1948,6 +2047,25 @@ TOOLS: List[ToolDef] = [
             "additionalProperties": False,
             "required": ["program"],
             "properties": {"program": _PROP_PROGRAM, "limit": _prop_limit(20, 8)},
+        },
+        output_schema={
+            "type": "object",
+            "required": ["program", "total_reports", "bounties_usd", "by_class", "most_upvoted", "best_paid"],
+            "properties": {
+                "program": {"type": "string"},
+                "total_reports": {"type": "integer"},
+                "bounties_usd": {"type": "number"},
+                "by_class": {"type": "array", "items": {"type": "object"}},
+                "closed_as": {"type": "array", "items": {"type": "object"}},
+                "often_rejected": {"type": "array", "items": {"type": "object"}},
+                "known_subdomains": {"type": "integer"},
+                "more_than_usual": {"type": "array", "items": {"type": "string"}},
+                "rarely_disclosed_here": {"type": "array", "items": {"type": "string"}},
+                "most_upvoted": {"type": "array", "items": _OUT_REPORT_ITEM},
+                "best_paid": {"type": "array", "items": _OUT_REPORT_ITEM},
+                "other_matches": {"type": "array", "items": {"type": "string"}},
+            },
+            "additionalProperties": True,
         },
         handler=_h_get_program_history,
     ),
@@ -1966,6 +2084,17 @@ TOOLS: List[ToolDef] = [
                 "limit": _prop_limit(10, 5),
                 "excerpt_chars": {"type": "integer", "minimum": 200, "maximum": 3000, "default": 900},
             },
+        },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "protection": {"type": ["string", "null"]},
+                "protections": {"type": "array", "items": {"type": "object"}},
+                "total_reports": {"type": "integer"},
+                "results": {"type": "array", "items": _OUT_REPORT_ITEM},
+                "reference_payloads": {"type": "array", "items": {"type": "object"}},
+            },
+            "additionalProperties": True,
         },
         handler=_h_find_bypasses,
     ),
@@ -1992,6 +2121,18 @@ TOOLS: List[ToolDef] = [
                 "excerpt_chars": {"type": "integer", "minimum": 300, "maximum": 6000, "default": 2200},
             },
         },
+        output_schema={
+            "type": "object",
+            "properties": {
+                "scope": {"type": "string"},
+                "source_filter": {"type": ["string", "null"]},
+                "sources": {"type": "array", "items": {"type": "object"}},
+                "topics": {"type": "array", "items": {"type": "object"}},
+                "results": {"type": "array", "items": {"type": "object"}},
+                "source": {"type": "string"},
+            },
+            "additionalProperties": True,
+        },
         handler=_h_find_payloads,
     ),
     ToolDef(
@@ -2007,6 +2148,17 @@ TOOLS: List[ToolDef] = [
                 "program": _PROP_PROGRAM,
                 "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 6},
             },
+        },
+        output_schema={
+            "type": "object",
+            "required": ["feature", "classes"],
+            "properties": {
+                "feature": {"type": "string"},
+                "total_reports": {"type": "integer"},
+                "classes": {"type": "array", "items": {"type": "object"}},
+                "note": {"type": ["string", "null"]},
+            },
+            "additionalProperties": True,
         },
         handler=_h_plan_tests,
     ),
@@ -2024,6 +2176,29 @@ TOOLS: List[ToolDef] = [
                 "min_severity": {"type": "string", "enum": ["low", "medium", "high", "critical"]},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 8},
             },
+        },
+        output_schema={
+            "type": "object",
+            "required": ["results"],
+            "properties": {
+                "results": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["technology", "name", "found", "cves"],
+                        "properties": {
+                            "technology": {"type": "string"},
+                            "name": {"type": "string"},
+                            "version": {"type": ["string", "null"]},
+                            "found": {"type": "integer"},
+                            "cves": {"type": "array", "items": {"type": "object"}},
+                            "without_check": {"type": "array", "items": {"type": "object"}},
+                        },
+                        "additionalProperties": True,
+                    },
+                },
+            },
+            "additionalProperties": True,
         },
         handler=_h_find_cves,
     ),
@@ -2043,6 +2218,23 @@ TOOLS: List[ToolDef] = [
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
             },
         },
+        output_schema={
+            "type": "object",
+            "required": ["program", "total_subdomains", "root_domains", "hosts", "in_scope_guaranteed"],
+            "properties": {
+                "program": {"type": "string"},
+                "total_subdomains": {"type": "integer"},
+                "root_domains": {"type": "array", "items": {"type": "object"}},
+                "groups": {"type": "array", "items": {"type": "object"}},
+                "matched": {"type": "integer"},
+                "offset": {"type": "integer"},
+                "has_more": {"type": "boolean"},
+                "next_offset": {"type": ["integer", "null"]},
+                "hosts": {"type": "array", "items": {"type": "string"}},
+                "in_scope_guaranteed": {"type": "boolean"},
+            },
+            "additionalProperties": True,
+        },
         handler=_h_get_attack_surface,
     ),
     ToolDef(
@@ -2054,6 +2246,25 @@ TOOLS: List[ToolDef] = [
             "additionalProperties": False,
             "required": ["id"],
             "properties": {"id": {"type": "string", "description": 'CVE id, e.g. "CVE-2021-41773".'}},
+        },
+        output_schema={
+            "type": "object",
+            "required": ["id", "exploited_in_the_wild", "has_check"],
+            "properties": {
+                "id": {"type": "string"},
+                "name": {"type": ["string", "null"]},
+                "severity": {"type": ["string", "null"]},
+                "cvss": {"type": ["number", "null"]},
+                "weakness": {"type": ["string", "null"]},
+                "product": {"type": ["string", "null"]},
+                "description": {"type": ["string", "null"]},
+                "exploited_in_the_wild": {"type": "boolean"},
+                "exploit_likelihood_percent": {"type": ["number", "null"]},
+                "has_check": {"type": "boolean"},
+                "run": {"type": ["string", "null"]},
+                "references": {"type": "array", "items": {"type": "string"}},
+            },
+            "additionalProperties": True,
         },
         handler=_h_get_cve,
     ),
@@ -2083,6 +2294,22 @@ TOOLS: List[ToolDef] = [
                 "limit": _prop_limit(30, 10),
             },
         },
+        output_schema={
+            "type": "object",
+            "required": ["query", "scope", "effective_mode", "elapsed_ms", "results"],
+            "properties": {
+                "query": {"type": "string"},
+                "scope": {"type": "string"},
+                "source": {"type": ["string", "null"]},
+                "mode": {"type": "string"},
+                "effective_mode": {"type": "string"},
+                "degraded_to_lexical": {"type": "boolean"},
+                "elapsed_ms": {"type": "number"},
+                "total_candidates": {"type": "integer"},
+                "results": {"type": "array", "items": {"type": "object"}},
+            },
+            "additionalProperties": True,
+        },
         handler=_h_semantic_search,
     ),
     ToolDef(
@@ -2097,6 +2324,20 @@ TOOLS: List[ToolDef] = [
                 "report_id": {"type": "integer", "description": "HackerOne report id, e.g. 341876."},
                 "limit": _prop_limit(25, 8),
             },
+        },
+        output_schema={
+            "type": "object",
+            "required": ["found", "neighbors", "duplicate_cluster", "bypass_links"],
+            "properties": {
+                "found": {"type": "boolean"},
+                "report_id": {"type": "integer"},
+                "title": {"type": "string"},
+                "method": {"type": "string"},
+                "neighbors": {"type": "array", "items": {"type": "object"}},
+                "duplicate_cluster": {"type": "array", "items": {"type": "object"}},
+                "bypass_links": {"type": "array", "items": {"type": "object"}},
+            },
+            "additionalProperties": True,
         },
         handler=_h_similar_reports,
     ),
@@ -2114,6 +2355,15 @@ TOOLS: List[ToolDef] = [
                 "mode": {"type": "string", "enum": ["hybrid", "semantic", "lexical"], "default": "hybrid"},
                 "limit": _prop_limit(30, 10),
             },
+        },
+        output_schema={
+            "type": "object",
+            "required": ["total", "docs"],
+            "properties": {
+                "total": {"type": "integer"},
+                "docs": {"type": "array", "items": {"type": "object"}},
+            },
+            "additionalProperties": True,
         },
         handler=_h_search_custom_docs,
     ),
@@ -2141,27 +2391,83 @@ TOOLS: List[ToolDef] = [
                 "limit": _prop_limit(20, 8),
             },
         },
+        output_schema={
+            "type": "object",
+            "required": ["target", "summary", "stack_cves", "nuclei_commands", "frameworks", "dossier_md"],
+            "properties": {
+                "target": {"type": "string"},
+                "matched_program": {"type": ["string", "null"]},
+                "focus": {"type": ["string", "null"]},
+                "technologies": {"type": "array", "items": {"type": "string"}},
+                "summary": {"type": "object"},
+                "program_history": {"type": ["object", "null"]},
+                "attack_surface": {"type": ["object", "null"]},
+                "stack_cves": {"type": "array", "items": {"type": "object"}},
+                "nuclei_commands": {"type": "array", "items": {"type": "string"}},
+                "playbooks": {"type": "array", "items": {"type": "object"}},
+                "bypasses": {"type": "array", "items": {"type": "object"}},
+                "frameworks": {"type": "object"},
+                "dossier_md": {"type": "string"},
+            },
+            "additionalProperties": True,
+        },
         handler=_h_hunt_target,
     ),
     ToolDef(
         name="boresight_enrich_findings",
-        title="Enrich scanner outputs & SBOMs offline (Nuclei/Burp/SARIF/Nmap/SBOM)",
+        title="Enrich scanner outputs & SBOMs offline (Nuclei/Burp/SARIF/Nmap/SBOM/eBPF/Metamorph)",
         description=(
-            "Parses Nuclei JSONL, Burp Suite XML, SARIF 2.1.0, Nmap XML, or CycloneDX/SPDX SBOM payloads 100% offline "
-            "with strict XXE protection, enriching every finding with CISA KEV/EPSS priority (P0-KEV..P3-INFO), "
-            "HackerOne precedents, empirical bounty median, ATT&CK/CWE/CAPEC, OWASP remediation, SigmaHQ rules, and SARIF output."
+            "Parses Nuclei JSONL, Burp Suite XML, SARIF 2.1.0, Nmap XML, CycloneDX/SPDX SBOM, eBPF-Sentinel, "
+            "or Metamorph payloads 100% offline with strict XXE protection, enriching every finding with CISA KEV/EPSS "
+            "priority (P0-KEV..P3-INFO), deterministic fingerprints, HackerOne precedents, empirical bounty median, "
+            "ATT&CK/CWE/CAPEC, OWASP remediation, SigmaHQ rules, and SARIF output."
         ),
         input_schema={
             "type": "object",
             "additionalProperties": False,
             "required": ["content"],
             "properties": {
-                "content": {"type": "string", "description": "Raw scanner output or SBOM text (Nuclei JSONL, Burp XML, SARIF, Nmap XML, CycloneDX/SPDX JSON)."},
-                "format": {"type": "string", "enum": ["auto", "nuclei", "burp", "sarif", "nmap", "sbom"], "default": "auto"},
+                "content": {
+                    "type": "string",
+                    "description": "Raw scanner output, SBOM, eBPF-Sentinel YAML/JSON, or Metamorph JSON payload.",
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["auto", "nuclei", "burp", "sarif", "nmap", "sbom", "ebpf-sentinel", "metamorph"],
+                    "default": "auto",
+                },
                 "fail_on": {"type": "string", "enum": ["none", "kev", "critical", "high", "medium", "low"], "default": "none"},
                 "epss_threshold_pct": {"type": "number", "minimum": 0, "maximum": 100, "default": 50.0},
                 "limit": _prop_limit(10, 3),
             },
+        },
+        output_schema={
+            "type": "object",
+            "required": ["format_detected", "summary", "findings", "nuclei_commands", "policy_violations", "markdown", "sarif"],
+            "properties": {
+                "format_detected": {"type": "string"},
+                "summary": {
+                    "type": "object",
+                    "required": [
+                        "format_detected",
+                        "raw_input_findings",
+                        "total_findings",
+                        "truncated",
+                        "p0_kev",
+                        "p1_high",
+                        "p2_med",
+                        "p3_info",
+                        "policy_passed",
+                    ],
+                    "additionalProperties": True,
+                },
+                "findings": {"type": "array", "items": {"type": "object"}},
+                "nuclei_commands": {"type": "array", "items": {"type": "string"}},
+                "policy_violations": {"type": "array", "items": {"type": "object"}},
+                "markdown": {"type": "string"},
+                "sarif": {"type": "object"},
+            },
+            "additionalProperties": True,
         },
         handler=_h_enrich_findings,
     ),

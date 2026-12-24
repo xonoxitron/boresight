@@ -145,6 +145,7 @@ def upsert_custom_doc(
                 now,
             ),
         )
+        db.bump_meta_stamp("custom_docs_at", conn=conn)
     doc = get_custom_doc(db, clean_slug)
     assert doc is not None
     return doc
@@ -155,7 +156,10 @@ def delete_custom_doc(db: "Database", slug: str) -> bool:
         raise PermissionError("Database is opened in read-only mode")
     with db.write_tx() as conn:
         cur = conn.execute("DELETE FROM custom_docs WHERE slug = ?", (slug,))
-        return cur.rowcount > 0
+        deleted = cur.rowcount > 0
+        if deleted:
+            db.bump_meta_stamp("custom_docs_at", conn=conn)
+        return deleted
 
 
 def search_custom_docs_fts(

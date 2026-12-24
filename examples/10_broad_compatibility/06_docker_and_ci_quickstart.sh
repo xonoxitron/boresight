@@ -22,7 +22,7 @@ export BORESIGHT_OFFLINE=1
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy || true
 
 BUILD_DOCKER=0
-IMAGE_TAG="boresight:0.2.0-local"
+IMAGE_TAG="boresight:0.4.0-local"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -76,8 +76,15 @@ if [[ -f "$DOCKERFILE" ]]; then
   require_pattern "$DOCKERFILE" 'BORESIGHT_OFFLINE=1' "Dockerfile pins BORESIGHT_OFFLINE=1"
   require_pattern "$DOCKERFILE" '^USER 65532:65532' "Dockerfile drops root to UID/GID 65532"
   require_pattern "$DOCKERFILE" '^HEALTHCHECK ' "Dockerfile defines loopback HEALTHCHECK"
+  require_pattern "$DOCKERFILE" '/readyz' "Dockerfile HEALTHCHECK probes /readyz"
   require_pattern "$DOCKERFILE" 'COPY --from=asmie-builder .+libasmie\.so' "Dockerfile copies stripped libasmie.so"
+  require_pattern "$DOCKERFILE" 'libboresight_simd\.so' "Dockerfile compiles & copies libboresight_simd.so"
   require_pattern "$DOCKERFILE" 'COPY --from=frontend-builder .+/frontend/dist' "Dockerfile bundles offline frontend/dist"
+  if grep -Eq 'COPY scripts \./scripts' "$DOCKERFILE"; then
+    fail "Dockerfile copies online scripts/ directory verbatim into runtime image"
+  else
+    pass "Dockerfile excludes online sync/ingest scripts from runtime image"
+  fi
 else
   fail "deploy/Dockerfile missing"
 fi
@@ -89,6 +96,10 @@ if [[ -f "$COMPOSE" ]]; then
   require_pattern "$COMPOSE" '127\.0\.0\.1:\$\{BORESIGHT_PORT:-8787\}:8787' "Compose binds strictly to host loopback 127.0.0.1"
   require_pattern "$COMPOSE" 'BORESIGHT_OFFLINE:[[:space:]]*"1"' "Compose enforces BORESIGHT_OFFLINE=1"
   require_pattern "$COMPOSE" 'read_only:[[:space:]]*true' "Compose enables read-only root filesystem"
+  require_pattern "$COMPOSE" 'pids_limit:[[:space:]]*128' "Compose bounds PID limit (pids_limit: 128)"
+  require_pattern "$COMPOSE" 'internal:[[:space:]]*true' "Compose defines internal: true offline network"
+  require_pattern "$COMPOSE" ':/data:ro' "Compose mounts /data read-only by default (:ro)"
+  require_pattern "$COMPOSE" '/readyz' "Compose healthcheck probes /readyz"
   require_pattern "$COMPOSE" 'user:[[:space:]]*"65532:65532"' "Compose runs as non-root 65532:65532"
   require_pattern "$COMPOSE" 'no-new-privileges:true' "Compose sets security_opt no-new-privileges:true"
   require_pattern "$COMPOSE" '^[[:space:]]*-[[:space:]]*ALL$' "Compose drops ALL Linux capabilities"
@@ -119,10 +130,22 @@ if [[ -f "$SVC" && -f "$REFRESH_SVC" && -f "$REFRESH_TMR" ]]; then
   require_pattern "$SVC" '^PrivateDevices=yes$' "boresight.service sets PrivateDevices=yes"
   require_pattern "$SVC" '^CapabilityBoundingSet=$' "boresight.service clears CapabilityBoundingSet"
   require_pattern "$SVC" '^RestrictNamespaces=yes$' "boresight.service sets RestrictNamespaces=yes"
+  require_pattern "$SVC" '^IPAddressDeny=any$' "boresight.service enforces IPAddressDeny=any"
+  require_pattern "$SVC" '^IPAddressAllow=localhost$' "boresight.service allows localhost only"
+  require_pattern "$SVC" '^TasksMax=64$' "boresight.service caps TasksMax=64"
   require_pattern "$SVC" '^SystemCallFilter=@system-service$' "boresight.service enables seccomp @system-service filter"
   require_pattern "$SVC" '^UMask=0077$' "boresight.service sets UMask=0077"
   require_pattern "$REFRESH_SVC" '^Type=oneshot$' "boresight-refresh.service uses oneshot offline sync"
   require_pattern "$REFRESH_TMR" '^RandomizedDelaySec=' "boresight-refresh.timer enables polite randomized jitter"
+  K8S="$REPO_ROOT/deploy/k8s-deployment.yaml"
+  if [[ -f "$K8S" ]]; then
+    require_pattern "$K8S" 'runAsUser:[[:space:]]*65532' "k8s-deployment.yaml runs as non-root UID 65532"
+    require_pattern "$K8S" 'readOnlyRootFilesystem:[[:space:]]*true' "k8s-deployment.yaml sets readOnlyRootFilesystem: true"
+    require_pattern "$K8S" 'path:[[:space:]]*/readyz' "k8s-deployment.yaml probes /readyz"
+    require_pattern "$K8S" 'egress:[[:space:]]*\[\]' "k8s-deployment.yaml enforces zero-egress NetworkPolicy"
+  else
+    fail "deploy/k8s-deployment.yaml is missing"
+  fi
 else
   fail "One or more deploy/boresight*.{service,timer} files are missing"
 fi

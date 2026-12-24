@@ -23,7 +23,7 @@ Every read-only example opens `data/boresight.db` with `readonly=True` and sets 
 
 ## Quick Copy-Paste Commands
 
-Run from the repository root (`/home/matteo/Development/cyber-asmie`):
+Run from the repository root (`/path/to/boresight`):
 
 ```bash
 .venv/bin/python examples/02_python_sdk/01_bug_bounty_recon.py --program Shopify

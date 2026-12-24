@@ -7,12 +7,23 @@
 data/*
 data/.*
 data/.receipt_key
+data/.receipt_keys.json
+data/.aspx_cache/
+data/boresight_state.db*
 .receipt_key
+.receipt_keys.json
 *.db
 *.db-wal
 *.db-shm
 *.sqlite
 *.sqlite3
+
+# Compiled shared libraries (native C99 SIMD kernel & ASMIE artifacts)
+*.so
+*.dylib
+*.dll
+backend/boresight/native/libboresight_simd.*
+backend/boresight/native/boresight_simd.dll
 
 # Model weights, adapters, prefix caches, binary vector indices & datasets
 *.gguf

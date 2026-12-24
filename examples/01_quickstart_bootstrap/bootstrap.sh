@@ -2,7 +2,7 @@
 # ==============================================================================
 # Boresight 1-Command Environment Bootstrapper & Sanity Check
 # ==============================================================================
-# Verifies the local Boresight stack (.venv, ASMIE v0.4.0 libasmie.so, GGUF +
+# Verifies the local Boresight stack (.venv, ASMIE v0.4.0 native library, GGUF +
 # HF tokenizer, ONNX INT8 embedder, data/boresight.db, portable pack, offline
 # frontend SPA), runs `boresight doctor`, executes a live offline hybrid search
 # smoke test, and prints ready-to-paste quickstart commands.
@@ -54,8 +54,13 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-PY="$REPO_ROOT/.venv/bin/python"
-CLI="$REPO_ROOT/.venv/bin/boresight"
+if [[ -x "$REPO_ROOT/.venv/Scripts/python.exe" ]]; then
+  PY="$REPO_ROOT/.venv/Scripts/python.exe"
+  CLI="$REPO_ROOT/.venv/Scripts/boresight.exe"
+else
+  PY="$REPO_ROOT/.venv/bin/python"
+  CLI="$REPO_ROOT/.venv/bin/boresight"
+fi
 
 ok()   { printf "  [ OK ] %s\n" "$1"; }
 warn() { printf "  [WARN] %s\n" "$1"; }
@@ -87,10 +92,45 @@ else
   MISSING=$((MISSING + 1))
 fi
 
-if [[ -f "$REPO_ROOT/asmie/build/libasmie.so" ]]; then
-  ok "ASMIE v0.4.0 native library: asmie/build/libasmie.so"
+ASMIE_LIB=""
+if [[ -n "${BORESIGHT_ASMIE_LIB:-}" && -f "${BORESIGHT_ASMIE_LIB}" ]]; then
+  ASMIE_LIB="${BORESIGHT_ASMIE_LIB}"
+elif [[ -n "${ASMIE_LIB_PATH:-}" && -f "${ASMIE_LIB_PATH}" ]]; then
+  ASMIE_LIB="${ASMIE_LIB_PATH}"
+elif [[ -x "$PY" ]]; then
+  ASMIE_LIB="$("$PY" -c '
+import sys
+from pathlib import Path
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root / "backend"))
+try:
+    from boresight.config import _resolve_asmie_lib
+    p = _resolve_asmie_lib(root)
+    if p.exists():
+        print(p)
+except Exception:
+    pass
+' "$REPO_ROOT" 2>/dev/null || true)"
+fi
+if [[ -z "$ASMIE_LIB" ]]; then
+  for cand in \
+    "$REPO_ROOT/asmie/build/libasmie.so" \
+    "$REPO_ROOT/asmie/build/libasmie.dylib" \
+    "$REPO_ROOT/asmie/build/libasmie.dll" \
+    "$REPO_ROOT/asmie/build/asmie.dll" \
+    "$REPO_ROOT/asmie/build/Release/asmie.dll" \
+    "$REPO_ROOT/asmie/build/native/libasmie.so" \
+    "$REPO_ROOT/asmie/build/native/libasmie.dylib"; do
+    if [[ -f "$cand" ]]; then
+      ASMIE_LIB="$cand"
+      break
+    fi
+  done
+fi
+if [[ -n "$ASMIE_LIB" ]]; then
+  ok "ASMIE v0.4.0 native library: $ASMIE_LIB"
 else
-  fail "Missing asmie/build/libasmie.so"
+  fail "Missing ASMIE v0.4.0 shared library (libasmie.{so,dylib,dll}). Run 'make asmie'."
   MISSING=$((MISSING + 1))
 fi
 
@@ -123,7 +163,8 @@ fi
 
 PACK_DIR="$REPO_ROOT/data/portable/latest"
 if [[ -d "$PACK_DIR" && -f "$PACK_DIR/manifest.json" ]]; then
-  ok "Portable Knowledge Pack: data/portable/latest -> $(basename "$(readlink -f "$PACK_DIR")")"
+  PACK_TARGET="$("$PY" -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve().name)' "$PACK_DIR" 2>/dev/null || basename "$PACK_DIR")"
+  ok "Portable Knowledge Pack: data/portable/latest -> $PACK_TARGET"
 else
   warn "No portable pack found at data/portable/latest (optional; build with scripts/boresight_pipeline.py pack)"
 fi

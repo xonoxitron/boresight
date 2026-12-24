@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
@@ -438,3 +439,259 @@ def find_cves(db: "Database", text: str, limit: int = 6) -> List[Dict[str, Any]]
         return [dict(r) for r in rows2]
     except Exception:
         return []
+
+
+# ---------------------------------------------------------------------------
+# OSV.dev / GHSA Ecosystem Semver Matching Helpers
+# ---------------------------------------------------------------------------
+
+_OSV_ECOSYSTEM_ALIASES: Dict[str, str] = {
+    "pypi": "PyPI",
+    "python": "PyPI",
+    "pip": "PyPI",
+    "npm": "npm",
+    "node": "npm",
+    "javascript": "npm",
+    "go": "Go",
+    "golang": "Go",
+    "maven": "Maven",
+    "java": "Maven",
+    "cargo": "crates.io",
+    "crates": "crates.io",
+    "crates.io": "crates.io",
+    "rust": "crates.io",
+    "debian": "Debian",
+    "alpine": "Alpine",
+    "nuget": "NuGet",
+    "rubygems": "RubyGems",
+    "gem": "RubyGems",
+    "ruby": "RubyGems",
+    "packagist": "Packagist",
+    "composer": "Packagist",
+    "php": "Packagist",
+}
+
+_SEMVER_CORE_RE = re.compile(
+    r"^(?:[0-9]+:)?v?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
+)
+
+
+def normalize_osv_ecosystem(ecosystem: Optional[str]) -> Optional[str]:
+    if not ecosystem or not ecosystem.strip():
+        return None
+    low = ecosystem.strip().lower()
+    return _OSV_ECOSYSTEM_ALIASES.get(low, ecosystem.strip())
+
+
+def parse_semver_tuple(ver: str) -> Tuple[Tuple[int, ...], Optional[Tuple[Tuple[int, Any], ...]]]:
+    """Parse version string into (numeric_parts, prerelease_parts_or_None).
+
+    Follows SemVer 2.0 ordering where a pre-release (`1.2.3-alpha.1`) sorts
+    strictly before the corresponding final release (`1.2.3`).
+    """
+    raw = (ver or "").strip()
+    m = _SEMVER_CORE_RE.match(raw)
+    if m:
+        core = tuple(int(p) for p in m.group(1).split("."))
+        pre_str = m.group(2)
+        if pre_str:
+            pre_parts: List[Tuple[int, Any]] = []
+            for ident in pre_str.split("."):
+                if ident.isdigit():
+                    pre_parts.append((0, int(ident)))
+                else:
+                    pre_parts.append((1, ident.lower()))
+            return core, tuple(pre_parts)
+        return core, None
+    nums = tuple(_ver_parts(raw))
+    return nums, None
+
+
+def compare_semver(a: str, b: str) -> int:
+    """Compare two version strings with SemVer pre-release semantics (-1, 0, 1)."""
+    ca, pa = parse_semver_tuple(a)
+    cb, pb = parse_semver_tuple(b)
+    n = max(len(ca), len(cb))
+    for i in range(n):
+        xi = ca[i] if i < len(ca) else 0
+        yi = cb[i] if i < len(cb) else 0
+        if xi != yi:
+            return -1 if xi < yi else 1
+    if pa is None and pb is None:
+        return 0
+    if pa is None:
+        return 1   # final release > pre-release
+    if pb is None:
+        return -1  # pre-release < final release
+    for xa, xb in zip(pa, pb):
+        if xa != xb:
+            return -1 if xa < xb else 1
+    if len(pa) != len(pb):
+        return -1 if len(pa) < len(pb) else 1
+    return 0
+
+
+def _events_affect_version(version: str, events: Sequence[Dict[str, Any]]) -> bool:
+    """Evaluate an OSV range event stream (`introduced`, `fixed`, `last_affected`)."""
+    active_intro: Optional[str] = None
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        if "introduced" in ev:
+            active_intro = str(ev["introduced"])
+            continue
+        if active_intro is None:
+            continue
+        ge_intro = active_intro == "0" or compare_semver(version, active_intro) >= 0
+        if "fixed" in ev:
+            fix_v = str(ev["fixed"])
+            if ge_intro and compare_semver(version, fix_v) < 0:
+                return True
+            active_intro = None
+        elif "last_affected" in ev:
+            last_v = str(ev["last_affected"])
+            if ge_intro and compare_semver(version, last_v) <= 0:
+                return True
+            active_intro = None
+    if active_intro is not None:
+        if active_intro == "0" or compare_semver(version, active_intro) >= 0:
+            return True
+    return False
+
+
+def osv_version_affected(version: str, affected_ranges: Any) -> bool:
+    """Return True if `version` falls inside any OSV.dev affected range specification."""
+    ver = (version or "").strip()
+    if not ver:
+        return False
+    ranges = affected_ranges
+    if isinstance(ranges, str):
+        try:
+            ranges = json.loads(ranges)
+        except Exception:
+            return False
+    if not isinstance(ranges, list):
+        return False
+
+    for entry in ranges:
+        if isinstance(entry, str):
+            if compare_semver(ver, entry) == 0:
+                return True
+            continue
+        if not isinstance(entry, dict):
+            continue
+        # Explicit version enumeration
+        versions = entry.get("versions")
+        if isinstance(versions, list) and any(
+            isinstance(v, str) and compare_semver(ver, v) == 0 for v in versions
+        ):
+            return True
+        # Standard OSV.dev `events` list
+        events = entry.get("events")
+        if isinstance(events, list) and _events_affect_version(ver, events):
+            return True
+        # Compact flat range dict `{"introduced": ..., "fixed": ..., "last_affected": ...}`
+        if any(k in entry for k in ("introduced", "fixed", "last_affected")):
+            intro = str(entry.get("introduced") if entry.get("introduced") is not None else "0")
+            ge_intro = intro == "0" or compare_semver(ver, intro) >= 0
+            if not ge_intro:
+                continue
+            fixed = entry.get("fixed")
+            last_aff = entry.get("last_affected")
+            if fixed is not None:
+                if compare_semver(ver, str(fixed)) < 0:
+                    return True
+            elif last_aff is not None:
+                if compare_semver(ver, str(last_aff)) <= 0:
+                    return True
+            else:
+                return True
+    return False
+
+
+def match_osv_advisories(
+    db: "Database",
+    package: str,
+    version: Optional[str] = None,
+    *,
+    ecosystem: Optional[str] = None,
+    limit: int = 20,
+) -> List[Dict[str, Any]]:
+    """Query local `osv_advisories` table with optional semver range filtering.
+
+    Returns an empty list cleanly if the database predates `osv_advisories`.
+    """
+    pkg = (package or "").strip()
+    if not pkg:
+        return []
+    lim = min(max(int(limit or 20), 1), 100)
+    eco = normalize_osv_ecosystem(ecosystem)
+
+    try:
+        has_tbl = db.fetchone(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='osv_advisories'"
+        )
+        if not has_tbl:
+            return []
+        if eco:
+            rows = db.fetchall(
+                "SELECT id, ecosystem, package, aliases_json, summary, details, severity, "
+                "cvss, affected_ranges, fixed_versions, published, modified, refs_json "
+                "FROM osv_advisories WHERE lower(ecosystem) = lower(?) AND lower(package) = lower(?) "
+                "ORDER BY COALESCE(cvss, 0) DESC, published DESC LIMIT ?",
+                (eco, pkg, lim * 4 if version else lim),
+            )
+        else:
+            rows = db.fetchall(
+                "SELECT id, ecosystem, package, aliases_json, summary, details, severity, "
+                "cvss, affected_ranges, fixed_versions, published, modified, refs_json "
+                "FROM osv_advisories WHERE lower(package) = lower(?) "
+                "ORDER BY COALESCE(cvss, 0) DESC, published DESC LIMIT ?",
+                (pkg, lim * 4 if version else lim),
+            )
+    except Exception:
+        return []
+
+    out: List[Dict[str, Any]] = []
+    ver_clean = (version or "").strip() or None
+    for r in rows:
+        try:
+            ranges = json.loads(r["affected_ranges"] or "[]")
+        except Exception:
+            ranges = []
+        if ver_clean is not None and not osv_version_affected(ver_clean, ranges):
+            continue
+        try:
+            aliases = json.loads(r["aliases_json"] or "[]")
+        except Exception:
+            aliases = []
+        try:
+            fixed_versions = json.loads(r["fixed_versions"] or "[]")
+        except Exception:
+            fixed_versions = []
+        try:
+            refs = json.loads(r["refs_json"] or "[]")
+        except Exception:
+            refs = []
+        out.append(
+            {
+                "id": r["id"],
+                "ecosystem": r["ecosystem"],
+                "package": r["package"],
+                "aliases": aliases,
+                "summary": r["summary"],
+                "details": r["details"],
+                "severity": r["severity"],
+                "cvss": r["cvss"],
+                "affected_ranges": ranges,
+                "fixed_versions": fixed_versions,
+                "published": r["published"],
+                "modified": r["modified"],
+                "refs": refs,
+                "matched_version": ver_clean,
+                "affected": "likely" if ver_clean is not None else "unknown",
+            }
+        )
+        if len(out) >= lim:
+            break
+    return out

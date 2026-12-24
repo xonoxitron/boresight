@@ -9,7 +9,7 @@ from __future__ import annotations
 from functools import lru_cache
 import re
 from dataclasses import dataclass
-from typing import List, Optional, Pattern, Tuple
+from typing import Dict, List, Optional, Pattern, Tuple
 
 
 @dataclass(frozen=True)
@@ -339,7 +339,7 @@ TITLE_RULES: List[Tuple[Pattern[str], str]] = [
     (re.compile(r"brute.?force|rate.?limit|captcha|lockout", re.I), "Improper Restriction of Authentication Attempts"),
     (re.compile(r"privilege escalation|escalat", re.I), "Privilege Escalation"),
     (re.compile(r"2fa|two.?factor|password|log.?in|sign.?in|authenticat|session|oauth|account takeover|token", re.I), "Improper Authentication - Generic"),
-    (re.compile(r"access control|unauthori[sz]ed|permission|authorization|without (permission|being)|restricted|private|can (view|read|see|delete|edit|modify|access)|bypass", re.I), "Improper Access Control - Generic"),
+    (re.compile(r"access control|unauthori[sz]ed|permission|authorization|without (permission|being)|restricted|private|can (view|read|see|delete|edit|modify|access)|(?:access|permission|authorization|authz|role|paywall|restriction|acl|admin|visibility|privacy).{0,16}bypass|bypass.{0,16}(?:access|permission|authorization|authz|role|paywall|restriction|acl|admin|visibility|privacy)", re.I), "Improper Access Control - Generic"),
     (re.compile(r"subdomain takeover|\bspf\b|dmarc|\bdns\b|misconfig|\bcors\b|missing .{0,30}(header|flag)|security headers?|hsts|cookie", re.I), "Misconfiguration"),
     (re.compile(r"ssl|tls|certificate|crypto|cipher|heartbleed|poodle|\bmitm\b", re.I), "Cryptographic Issues - Generic"),
     (re.compile(r"overflow|out.of.bounds|use.after.free|memory corruption|heap|segfault|double free|null pointer|oob", re.I), "Memory Corruption - Generic"),
@@ -351,13 +351,184 @@ TITLE_RULES: List[Tuple[Pattern[str], str]] = [
 ]
 
 
-def guess_weakness(title: str) -> str:
-    if not title:
-        return ""
-    for rx, name in TITLE_RULES:
-        if rx.search(title):
-            return name
+def guess_weakness(title: str, body: Optional[str] = None) -> str:
+    """Infer HackerOne weakness name from title, with optional first-500-char body fallback."""
+    if title:
+        for rx, name in TITLE_RULES:
+            if rx.search(title):
+                return name
+    if body:
+        snippet = body[:500]
+        for rx, name in TITLE_RULES:
+            if rx.search(snippet):
+                return name
     return ""
+
+
+# Authoritative MITRE CWE mapping for canonical HackerOne weakness names (NOT H1 weakness.id!).
+WEAKNESS_TO_CWE: Dict[str, str] = {
+    # Core canonical H1 weaknesses
+    "Cross-site Scripting (XSS) - Generic": "CWE-79",
+    "Cross-site Scripting (XSS) - Stored": "CWE-79",
+    "Cross-site Scripting (XSS) - Reflected": "CWE-79",
+    "Cross-site Scripting (XSS) - DOM": "CWE-79",
+    "Cross-Site Scripting (XSS)": "CWE-79",
+    "Improper Neutralization of Input During Web Page Generation": "CWE-79",
+    "Improper Neutralization of Script-Related HTML Tags in a Web Page (Basic XSS)": "CWE-80",
+    "Cross-Site Request Forgery (CSRF)": "CWE-352",
+    "Server-Side Request Forgery (SSRF)": "CWE-918",
+    "SQL Injection": "CWE-89",
+    "Improper Neutralization of Special Elements used in an SQL Command ('SQL Injection')": "CWE-89",
+    "Insecure Direct Object Reference (IDOR)": "CWE-639",
+    "Path Traversal": "CWE-22",
+    "Improper Limitation of a Pathname to a Restricted Directory ('Path Traversal')": "CWE-22",
+    "Path Traversal: '.../...//'": "CWE-35",
+    "External Control of File Name or Path": "CWE-73",
+    "OS Command Injection": "CWE-78",
+    "Improper Neutralization of Special Elements used in an OS Command ('OS Command Injection')": "CWE-78",
+    "Command Injection - Generic": "CWE-77",
+    "Code Injection": "CWE-94",
+    "Improper Control of Generation of Code ('Code Injection')": "CWE-94",
+    "Resource Injection": "CWE-99",
+    "Remote File Inclusion": "CWE-98",
+    "LDAP Injection": "CWE-90",
+    "XML Injection": "CWE-91",
+    "XML External Entities (XXE)": "CWE-611",
+    "Improper Restriction of XML External Entity Reference": "CWE-611",
+    "HTTP Request Smuggling": "CWE-444",
+    "Web Cache Poisoning": "CWE-444",
+    "CRLF Injection": "CWE-93",
+    "HTTP Response Splitting": "CWE-113",
+    "Server-Side Template Injection": "CWE-1336",
+    "Open Redirect": "CWE-601",
+    "Information Disclosure": "CWE-200",
+    "Exposure of Sensitive Information to an Unauthorized Actor": "CWE-200",
+    "Information Exposure Through Sent Data": "CWE-201",
+    "Information Exposure Through an Error Message": "CWE-209",
+    "Information Exposure Through Debug Information": "CWE-215",
+    "Information Exposure Through Directory Listing": "CWE-548",
+    "File and Directory Information Exposure": "CWE-538",
+    "Privacy Violation": "CWE-359",
+    "Exposure of Data Element to Wrong Session": "CWE-488",
+    "LLM06: Sensitive Information Disclosure": "CWE-200",
+    "Improper Access Control - Generic": "CWE-284",
+    "Improper Authorization": "CWE-285",
+    "Missing Authorization": "CWE-862",
+    "Incorrect Authorization": "CWE-863",
+    "Privilege Escalation": "CWE-269",
+    "Improper Privilege Management": "CWE-269",
+    "Improper Handling of Insufficient Permissions or Privileges": "CWE-280",
+    "Forced Browsing": "CWE-425",
+    "Client-Side Enforcement of Server-Side Security": "CWE-602",
+    "Reliance on Untrusted Inputs in a Security Decision": "CWE-807",
+    "Reliance on Cookies without Validation and Integrity Checking in a Security Decision": "CWE-784",
+    "Improper Authentication - Generic": "CWE-287",
+    "Authentication Bypass": "CWE-287",
+    "Authentication Bypass Using an Alternate Path or Channel": "CWE-288",
+    "Authentication Bypass by Primary Weakness": "CWE-305",
+    "Missing Authentication for Critical Function": "CWE-306",
+    "Missing Critical Step in Authentication": "CWE-304",
+    "Improper Restriction of Authentication Attempts": "CWE-307",
+    "Weak Password Recovery Mechanism for Forgotten Password": "CWE-640",
+    "Unverified Password Change": "CWE-620",
+    "Session Fixation": "CWE-384",
+    "Insufficient Session Expiration": "CWE-613",
+    "Insufficiently Protected Credentials": "CWE-522",
+    "Use of Hard-coded Credentials": "CWE-798",
+    "Use of Hard-coded Cryptographic Key": "CWE-321",
+    "Password in Configuration File": "CWE-260",
+    "Plaintext Storage of a Password": "CWE-256",
+    "Storing Passwords in a Recoverable Format": "CWE-257",
+    "Weak Cryptography for Passwords": "CWE-261",
+    "Cleartext Storage of Sensitive Information": "CWE-312",
+    "Cleartext Transmission of Sensitive Information": "CWE-319",
+    "Insecure Storage of Sensitive Information": "CWE-922",
+    "Missing Encryption of Sensitive Data": "CWE-311",
+    "Cryptographic Issues - Generic": "CWE-310",
+    "Use of a Broken or Risky Cryptographic Algorithm": "CWE-327",
+    "Inadequate Encryption Strength": "CWE-326",
+    "Missing Required Cryptographic Step": "CWE-325",
+    "Reusing a Nonce, Key Pair in Encryption": "CWE-323",
+    "Use of a Key Past its Expiration Date": "CWE-324",
+    "Use of Insufficiently Random Values": "CWE-330",
+    "Use of Cryptographically Weak Pseudo-Random Number Generator (PRNG)": "CWE-338",
+    "Improper Certificate Validation": "CWE-295",
+    "Improper Following of a Certificate's Chain of Trust": "CWE-296",
+    "Improper Validation of Certificate with Host Mismatch": "CWE-297",
+    "Improper Check for Certificate Revocation": "CWE-299",
+    "Man-in-the-Middle": "CWE-300",
+    "Business Logic Errors": "CWE-840",
+    "Race Condition": "CWE-362",
+    "Concurrent Execution using Shared Resource with Improper Synchronization ('Race Condition')": "CWE-362",
+    "Time-of-check Time-of-use (TOCTOU) Race Condition": "CWE-367",
+    "Modification of Assumed-Immutable Data (MAID)": "CWE-471",
+    "UI Redressing (Clickjacking)": "CWE-1021",
+    "Uncontrolled Resource Consumption": "CWE-400",
+    "Denial of Service": "CWE-400",
+    "Allocation of Resources Without Limits or Throttling": "CWE-770",
+    "Uncontrolled Recursion": "CWE-674",
+    "Missing Release of Resource after Effective Lifetime": "CWE-772",
+    "Memory Corruption - Generic": "CWE-119",
+    "Classic Buffer Overflow": "CWE-120",
+    "Stack Overflow": "CWE-121",
+    "Heap Overflow": "CWE-122",
+    "Write-what-where Condition": "CWE-123",
+    "Buffer Underflow": "CWE-124",
+    "Out-of-bounds Read": "CWE-125",
+    "Buffer Over-read": "CWE-126",
+    "Out-of-bounds Write": "CWE-787",
+    "Array Index Underflow": "CWE-129",
+    "Incorrect Calculation of Buffer Size": "CWE-131",
+    "Use of Externally-Controlled Format String": "CWE-134",
+    "Improper Null Termination": "CWE-170",
+    "Integer Overflow": "CWE-190",
+    "Integer Underflow": "CWE-191",
+    "Off-by-one Error": "CWE-193",
+    "Double Free": "CWE-415",
+    "Use After Free": "CWE-416",
+    "NULL Pointer Dereference": "CWE-476",
+    "Type Confusion": "CWE-843",
+    "Use of Uninitialized Resource": "CWE-908",
+    "Deserialization of Untrusted Data": "CWE-502",
+    "Unrestricted Upload of File with Dangerous Type": "CWE-434",
+    "Improper Input Validation": "CWE-20",
+    "Failure to Sanitize Special Elements into a Different Plane (Special Element Injection)": "CWE-75",
+    "Improper Neutralization of Escape, Meta, or Control Sequences": "CWE-150",
+    "Improper Handling of URL Encoding": "CWE-177",
+    "Improper Handling of URL Encoding (Hex Encoding)": "CWE-177",
+    "Improper Neutralization of HTTP Headers for Scripting Syntax": "CWE-644",
+    "Improper Neutralization of Formula Elements in a CSV File": "CWE-1236",
+    "Misconfiguration": "CWE-16",
+    "Violation of Secure Design Principles": "CWE-657",
+    "Security Through Obscurity": "CWE-656",
+    "Insufficient Logging": "CWE-778",
+    "Phishing": "CWE-451",
+    "User Interface (UI) Misrepresentation of Critical Information": "CWE-451",
+    "Origin Validation Error": "CWE-346",
+    "Permissive Cross-domain Policy with Untrusted Domains": "CWE-942",
+    "Subdomain Takeover": "CWE-350",
+    "Prototype Pollution": "CWE-1321",
+    "Externally Controlled Reference to a Resource in Another Sphere": "CWE-610",
+    "Exposure of Resource to Wrong Sphere": "CWE-668",
+    "Use of Incorrectly-Resolved Name or Reference": "CWE-706",
+    "Improper Check or Handling of Exceptional Conditions": "CWE-755",
+    "Insecure Temporary File": "CWE-377",
+    "Uncontrolled Search Path Element": "CWE-427",
+    "Use of Externally-Controlled Input to Select Classes or Code ('Unsafe Reflection')": "CWE-470",
+    "Malware": "CWE-506",
+}
+
+_WEAKNESS_TO_CWE_LOWER: Dict[str, str] = {k.lower(): v for k, v in WEAKNESS_TO_CWE.items()}
+
+
+def cwe_for_weakness(weakness: Optional[str]) -> Optional[str]:
+    """Return canonical MITRE 'CWE-NNN' for a HackerOne weakness name."""
+    if not weakness:
+        return None
+    s = weakness.strip()
+    if not s:
+        return None
+    return WEAKNESS_TO_CWE.get(s) or _WEAKNESS_TO_CWE_LOWER.get(s.lower())
 
 
 STATUSES: List[Tuple[str, str, str]] = [

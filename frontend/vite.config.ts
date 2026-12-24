@@ -2,6 +2,11 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import path from "node:path";
 
+const REACT_CHUNK_RE =
+  /\/node_modules\/(react|react-dom|scheduler|react-router|react-router-dom)\//;
+const MARKDOWN_CHUNK_RE =
+  /\/node_modules\/(react-markdown|remark-|rehype-|unified|mdast-|micromark|unist-|hast-|vfile|property-information|comma-separated-tokens|space-separated-tokens|decode-named-character-reference|character-entities|bail|trough|is-plain-obj|devlop|ccount|escape-string-regexp|markdown-table|longest-streak|trim-lines|zwitch|html-url-attributes|estree-util-is-identifier-name|style-to-js|inline-style-parser)\//;
+
 export default defineConfig({
   plugins: [react()],
   resolve: {
@@ -33,9 +38,11 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       output: {
-        manualChunks: {
-          react: ["react", "react-dom", "react-router-dom"],
-          markdown: ["react-markdown", "remark-gfm"],
+        manualChunks(id) {
+          const norm = id.replace(/\\/g, "/");
+          if (REACT_CHUNK_RE.test(norm)) return "react";
+          if (MARKDOWN_CHUNK_RE.test(norm)) return "markdown";
+          return undefined;
         },
       },
     },

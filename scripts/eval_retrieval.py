@@ -28,12 +28,15 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import random
 import re
+import sqlite3
 import statistics
 import sys
+import tempfile
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -56,6 +59,9 @@ DEFAULT_TRIPLETS = REPO_ROOT / "data" / "trainset" / "embedding_triplets_test.js
 # SLA thresholds enforced under --strict
 SLA_EXACT_ID_HIT1 = 1.00
 SLA_SCOPE_ALL_MRR10 = 0.88
+SLA_DELEAKED_PAIRWISE_ACC = 0.70
+SLA_ACRONYM_MRR10 = 0.95
+SLA_ACRONYM_P10 = 0.85
 SLA_DATA_VERSION_MS = 2.0
 SLA_GET_GRAPH_COLD_MS = 2000.0
 
@@ -176,14 +182,17 @@ def _make_exact_id_cases() -> List[Dict[str, Any]]:
     ]
 
 
-def eval_exact_ids(kb: BoresightKB) -> Dict[str, Any]:
-    cases = _make_exact_id_cases()
+def eval_exact_ids(
+    kb: BoresightKB,
+    cases: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    active_cases = list(cases) if cases is not None else _make_exact_id_cases()
     rows: List[Dict[str, Any]] = []
     hybrid_hit1 = 0
     lexical_hit1 = 0
     qs_hits = 0
 
-    for case in cases:
+    for case in active_cases:
         q = case["query"]
         matcher = case["match"]
         qs_matcher = case["qs_match"]
@@ -233,7 +242,7 @@ def eval_exact_ids(kb: BoresightKB) -> Dict[str, Any]:
             }
         )
 
-    total = len(cases)
+    total = len(active_cases)
     return {
         "total": total,
         "hybrid_hit1": hybrid_hit1,
@@ -267,18 +276,58 @@ ACRONYM_SUITE: List[Tuple[str, Tuple[str, ...], Tuple[str, ...]]] = [
 ]
 
 
-def _acronym_hit_relevant(
-    hit: Dict[str, Any], keywords: Tuple[str, ...], class_ids: Tuple[str, ...]
-) -> bool:
-    cid = str(hit.get("class_id") or "").upper()
-    if cid and cid in class_ids:
-        return True
-    blob = _hit_text_blob(hit)
+def _full_doc_blob(kb: BoresightKB, hit: Dict[str, Any]) -> str:
+    """Read-only full-text lookup for relevance judging when a 220-char snippet truncates before keywords."""
+    sc = str(hit.get("scope") or "")
+    hid = hit.get("id")
+    if hid is None:
+        return ""
+    try:
+        if sc == "reports":
+            row = kb.db.fetchone("SELECT summary, body FROM reports WHERE id = ?", (int(hid),))
+            if row:
+                return f"{row['summary'] or ''} {row['body'] or ''}".lower()
+        elif sc == "sections":
+            row = kb.db.fetchone("SELECT text FROM sections WHERE id = ?", (int(hid),))
+            if row:
+                return str(row["text"] or "").lower()
+        elif sc == "techniques":
+            row = kb.db.fetchone("SELECT text FROM techniques WHERE id = ?", (int(hid),))
+            if row:
+                return str(row["text"] or "").lower()
+        elif sc == "cves":
+            row = kb.db.fetchone("SELECT description, impact FROM cves WHERE id = ?", (str(hid),))
+            if row:
+                return f"{row['description'] or ''} {row['impact'] or ''}".lower()
+    except Exception:
+        return ""
+    return ""
+
+
+def _blob_has_keyword(blob: str, keywords: Tuple[str, ...]) -> bool:
     for kw in keywords:
         if len(kw) <= 3 and kw.isalpha():
             if re.search(rf"\b{re.escape(kw)}\b", blob):
                 return True
         elif kw in blob:
+            return True
+    return False
+
+
+def _acronym_hit_relevant(
+    hit: Dict[str, Any],
+    keywords: Tuple[str, ...],
+    class_ids: Tuple[str, ...],
+    kb: Optional[BoresightKB] = None,
+) -> bool:
+    cid = str(hit.get("class_id") or "").upper()
+    if cid and cid in class_ids:
+        return True
+    if _blob_has_keyword(_hit_text_blob(hit), keywords):
+        return True
+    if kb is not None:
+        full_blob = _full_doc_blob(kb, hit)
+        if full_blob and _blob_has_keyword(full_blob, keywords):
             return True
     return False
 
@@ -300,7 +349,7 @@ def eval_acronyms(kb: BoresightKB) -> Dict[str, Any]:
             dt = (time.perf_counter() - t0) * 1000.0
             hits = res["results"]
 
-            flags = [_acronym_hit_relevant(h, kws, cids) for h in hits]
+            flags = [_acronym_hit_relevant(h, kws, cids, kb=kb) for h in hits]
             first_rel = next((i + 1 for i, ok in enumerate(flags) if ok), None)
             rr = (1.0 / first_rel) if first_rel else 0.0
             p5 = sum(flags[:5]) / 5.0
@@ -466,6 +515,36 @@ def _make_triplet_matcher(triplet: Dict[str, Any]) -> Callable[[Dict[str, Any]],
     return _match_report
 
 
+def eval_triplet_pairwise(kb: BoresightKB, triplets: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Evaluate zero-leak dense cosine discrimination `sim(query, positive) > sim(query, hard_negative)`."""
+    emb = kb.search_engine.embedder
+    if not triplets or not emb.available:
+        return {"skipped": True, "n": len(triplets)}
+    import numpy as np
+
+    qs = [str(t.get("query") or "") for t in triplets]
+    ps = [str(t.get("positive") or "") for t in triplets]
+    ns = [str(t.get("hard_negative") or "") for t in triplets]
+    t0 = time.perf_counter()
+    qv = emb.encode(qs, is_query=True)
+    pv = emb.encode(ps, is_query=False)
+    nv = emb.encode(ns, is_query=False)
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    pos_sim = np.sum(qv * pv, axis=1)
+    neg_sim = np.sum(qv * nv, axis=1)
+    margins = pos_sim - neg_sim
+    acc = float(np.mean(pos_sim > neg_sim))
+    return {
+        "skipped": False,
+        "n": len(triplets),
+        "pairwise_accuracy": round(acc, 4),
+        "mean_pos_sim": round(float(np.mean(pos_sim)), 4),
+        "mean_neg_sim": round(float(np.mean(neg_sim)), 4),
+        "mean_margin": round(float(np.mean(margins)), 4),
+        "elapsed_ms": round(dt_ms, 2),
+    }
+
+
 def eval_triplets(
     kb: BoresightKB,
     triplets: Sequence[Dict[str, Any]],
@@ -588,6 +667,362 @@ def eval_sql_and_cold_start(db_path: Path, *, warm_iters: int = 5) -> Dict[str, 
 
 
 # ---------------------------------------------------------------------------
+# 5. Deterministic CI Golden Fixture Loader & Evaluator (`--fixture`)
+# ---------------------------------------------------------------------------
+
+
+def _build_fixture_db(fixture: Dict[str, Any], db_path: Path) -> Dict[str, Any]:
+    """Materialize a golden retrieval JSON fixture into a temporary SQLite DB."""
+    schema_sql = (REPO_ROOT / "db" / "schema.sql").read_text(encoding="utf-8")
+    corpus = fixture.get("corpus") or {}
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.executescript(schema_sql)
+
+        reports = corpus.get("reports") or []
+        for r in reports:
+            conn.execute(
+                """
+                INSERT INTO reports(
+                    id, title, program, program_name, severity, substate, bounty, votes,
+                    weakness, cwe_id, cve_ids, disclosed_at, summary, body
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(r["id"]),
+                    str(r["title"]),
+                    r.get("program"),
+                    r.get("program_name"),
+                    r.get("severity"),
+                    r.get("substate") or "resolved",
+                    float(r["bounty"]) if r.get("bounty") is not None else None,
+                    int(r.get("votes") or 0),
+                    r.get("weakness"),
+                    r.get("cwe_id"),
+                    r.get("cve_ids") or "[]",
+                    r.get("disclosed_at"),
+                    r.get("summary"),
+                    r.get("body"),
+                ),
+            )
+
+        sections = corpus.get("sections") or []
+        for s in sections:
+            conn.execute(
+                "INSERT INTO sections(report_id, seq, origin, heading, text) VALUES (?, ?, ?, ?, ?)",
+                (
+                    int(s["report_id"]),
+                    int(s.get("seq") or 0),
+                    str(s.get("origin") or "body"),
+                    s.get("heading"),
+                    str(s["text"]),
+                ),
+            )
+
+        techniques = corpus.get("techniques") or []
+        for t in techniques:
+            src_key = f"{t['source']}:{t['topic']}:{t['path']}"
+            conn.execute(
+                """
+                INSERT INTO techniques(source, topic, class_id, path, text, url, source_key)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(t["source"]),
+                    str(t["topic"]),
+                    t.get("class_id"),
+                    str(t["path"]),
+                    str(t["text"]),
+                    str(t.get("url") or "https://example.invalid"),
+                    src_key,
+                ),
+            )
+
+        cves = corpus.get("cves") or []
+        for c in cves:
+            conn.execute(
+                """
+                INSERT INTO cves(
+                    id, name, severity, description, vendor, product, cvss, cwe, tags,
+                    kev, epss, epss_pct, template_path, template
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(c["id"]),
+                    c.get("name"),
+                    c.get("severity"),
+                    c.get("description"),
+                    c.get("vendor"),
+                    c.get("product"),
+                    float(c["cvss"]) if c.get("cvss") is not None else None,
+                    c.get("cwe"),
+                    c.get("tags"),
+                    int(c.get("kev") or 0),
+                    float(c["epss"]) if c.get("epss") is not None else None,
+                    float(c["epss_pct"]) if c.get("epss_pct") is not None else None,
+                    c.get("template_path"),
+                    c.get("template"),
+                ),
+            )
+
+        links = corpus.get("entity_links") or []
+        for lk in links:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO entity_links(src_type, src_id, rel, dst_type, dst_id, weight, source)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(lk["src_type"]),
+                    str(lk["src_id"]),
+                    str(lk["rel"]),
+                    str(lk["dst_type"]),
+                    str(lk["dst_id"]),
+                    float(lk.get("weight") or 1.0),
+                    str(lk.get("source") or "fixture"),
+                ),
+            )
+
+        # If the local offline ONNX embedder is present, compute genuine Int8 embeddings for all fixture docs.
+        embedded_counts = {"reports": 0, "sections": 0, "techniques": 0, "cves": 0}
+        embedded_model: Optional[str] = None
+        try:
+            from boresight.config import BoresightSettings
+            from boresight.engine.embeddings import OnnxEmbedder, quantize_int8
+
+            cfg = BoresightSettings.from_env(db_path=db_path)
+            emb = OnnxEmbedder(cfg.embedder_dir, threads=min(4, cfg.threads))
+            if emb.available:
+                embedded_model = emb.model_id
+                conn.execute(
+                    """
+                    INSERT INTO embedding_meta(model_id, backend, dim, dtype, pooling, normalize, is_default)
+                    VALUES (?, 'onnxruntime', ?, 'int8', ?, 1, 1)
+                    """,
+                    (emb.model_id, emb.dim, emb.pooling),
+                )
+                rep_rows = conn.execute(
+                    "SELECT id, title, program_name, weakness, summary, body FROM reports ORDER BY id"
+                ).fetchall()
+                if rep_rows:
+                    rep_texts = [
+                        f"{r[1] or ''}\n{r[2] or ''} {r[3] or ''}\n{(r[4] or '')[:400]}\n{(r[5] or '')[:1200]}"
+                        for r in rep_rows
+                    ]
+                    rep_vecs = emb.encode(rep_texts, is_query=False)
+                    for row, txt, vec in zip(rep_rows, rep_texts, rep_vecs):
+                        blob, sc, nrm = quantize_int8(vec)
+                        ch = hashlib.sha256(txt.encode("utf-8")).hexdigest()
+                        conn.execute(
+                            "INSERT INTO report_embeddings(report_id, model_id, dim, dtype, vector, scale, norm, content_hash) VALUES (?, ?, ?, 'int8', ?, ?, ?, ?)",
+                            (int(row[0]), emb.model_id, emb.dim, blob, sc, nrm, ch),
+                        )
+                    embedded_counts["reports"] = len(rep_rows)
+
+                sec_rows = conn.execute(
+                    "SELECT id, report_id, heading, text FROM sections ORDER BY id"
+                ).fetchall()
+                if sec_rows:
+                    sec_texts = [f"{r[2] or ''}\n{r[3] or ''}" for r in sec_rows]
+                    sec_vecs = emb.encode(sec_texts, is_query=False)
+                    for row, txt, vec in zip(sec_rows, sec_texts, sec_vecs):
+                        blob, sc, nrm = quantize_int8(vec)
+                        ch = hashlib.sha256(txt.encode("utf-8")).hexdigest()
+                        conn.execute(
+                            "INSERT INTO section_embeddings(section_id, report_id, model_id, dim, dtype, vector, scale, norm, content_hash) VALUES (?, ?, ?, ?, 'int8', ?, ?, ?, ?)",
+                            (int(row[0]), int(row[1]), emb.model_id, emb.dim, blob, sc, nrm, ch),
+                        )
+                    embedded_counts["sections"] = len(sec_rows)
+
+                tech_rows = conn.execute(
+                    "SELECT id, source, topic, path, text FROM techniques ORDER BY id"
+                ).fetchall()
+                if tech_rows:
+                    tech_texts = [f"{r[1]} {r[2]} {r[3]}\n{(r[4] or '')[:1200]}" for r in tech_rows]
+                    tech_vecs = emb.encode(tech_texts, is_query=False)
+                    for row, txt, vec in zip(tech_rows, tech_texts, tech_vecs):
+                        blob, sc, nrm = quantize_int8(vec)
+                        ch = hashlib.sha256(txt.encode("utf-8")).hexdigest()
+                        conn.execute(
+                            "INSERT INTO technique_embeddings(technique_id, model_id, dim, dtype, vector, scale, norm, content_hash) VALUES (?, ?, ?, 'int8', ?, ?, ?, ?)",
+                            (int(row[0]), emb.model_id, emb.dim, blob, sc, nrm, ch),
+                        )
+                    embedded_counts["techniques"] = len(tech_rows)
+
+                cve_rows = conn.execute(
+                    "SELECT id, name, vendor, product, tags, description FROM cves ORDER BY id"
+                ).fetchall()
+                if cve_rows:
+                    cve_texts = [
+                        f"{r[0]} {r[1] or ''} {r[2] or ''} {r[3] or ''} {r[4] or ''}\n{(r[5] or '')[:1000]}"
+                        for r in cve_rows
+                    ]
+                    cve_vecs = emb.encode(cve_texts, is_query=False)
+                    for row, txt, vec in zip(cve_rows, cve_texts, cve_vecs):
+                        blob, sc, nrm = quantize_int8(vec)
+                        ch = hashlib.sha256(txt.encode("utf-8")).hexdigest()
+                        conn.execute(
+                            "INSERT INTO cve_embeddings(cve_id, model_id, dim, dtype, vector, scale, norm, content_hash) VALUES (?, ?, ?, 'int8', ?, ?, ?, ?)",
+                            (str(row[0]), emb.model_id, emb.dim, blob, sc, nrm, ch),
+                        )
+                    embedded_counts["cves"] = len(cve_rows)
+        except Exception:
+            embedded_model = None
+
+        conn.execute(
+            "INSERT INTO meta(k, v) VALUES ('data_at', '2026-01-01T00:00:00Z') "
+            "ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "reports": len(reports),
+        "sections": len(sections),
+        "techniques": len(techniques),
+        "cves": len(cves),
+        "embedded_model": embedded_model,
+        "embedded_counts": embedded_counts,
+    }
+
+
+def _make_fixture_exact_id_cases(fixture: Dict[str, Any]) -> List[Dict[str, Any]]:
+    cases: List[Dict[str, Any]] = []
+    for item in fixture.get("exact_ids") or []:
+        q = str(item["query"])
+        kind = str(item.get("kind") or "id")
+        exp_scope = str(item.get("expected_scope") or "")
+        exp_id = item.get("expected_id")
+        exp_src = str(item.get("expected_source") or "").lower()
+        exp_needle = str(item.get("expected_needle") or "").lower()
+
+        def _build_matchers(
+            _scope: str = exp_scope,
+            _id: Any = exp_id,
+            _src: str = exp_src,
+            _needle: str = exp_needle,
+        ) -> Tuple[Callable[[Dict[str, Any]], bool], Callable[[Dict[str, Any]], bool]]:
+            if _scope == "cves":
+                up = str(_id).upper()
+                return (
+                    lambda r: r.get("scope") == "cves" and str(r.get("id") or "").upper() == up,
+                    lambda qs: any(str(c.get("id") or "").upper() == up for c in (qs.get("cves") or [])),
+                )
+            if _scope == "reports":
+                rid = int(_id)
+                return (
+                    lambda r: (
+                        r.get("scope") in ("reports", "sections")
+                        and int(r.get("report_id") or (r.get("id") if r.get("scope") == "reports" else 0) or 0) == rid
+                    ),
+                    lambda qs: any(int(r.get("id") or 0) == rid for r in (qs.get("reports") or [])),
+                )
+
+            def _tech_match(r: Dict[str, Any]) -> bool:
+                if r.get("scope") != "techniques":
+                    return False
+                if _src and str(r.get("source") or "").lower() != _src:
+                    return False
+                return (not _needle) or (_needle in _hit_text_blob(r))
+
+            def _qs_tech_match(qs: Dict[str, Any]) -> bool:
+                for key in ("techniques", "payload_topics", "classes"):
+                    for entry in (qs.get(key) or []):
+                        blob = " ".join(str(v) for v in entry.values() if v is not None).lower()
+                        if _needle and _needle in blob:
+                            return True
+                return False
+
+            return _tech_match, _qs_tech_match
+
+        m_fn, qs_fn = _build_matchers()
+        cases.append({"query": q, "kind": kind, "match": m_fn, "qs_match": qs_fn})
+    return cases
+
+
+def _labeled_pair_matches(hit: Dict[str, Any], expected_list: Sequence[Dict[str, Any]]) -> bool:
+    h_scope = str(hit.get("scope") or "")
+    h_blob = _hit_text_blob(hit)
+    for exp in expected_list:
+        e_scope = str(exp.get("scope") or "")
+        if e_scope and h_scope != e_scope:
+            continue
+        if "id" in exp and exp["id"] is not None:
+            if str(hit.get("id") or "").upper() == str(exp["id"]).upper():
+                return True
+            continue
+        if "report_id" in exp and exp["report_id"] is not None:
+            rid = hit.get("report_id") if hit.get("report_id") is not None else hit.get("id")
+            if rid is not None and str(rid) == str(exp["report_id"]):
+                return True
+            continue
+        src_ok = (not exp.get("source")) or (str(hit.get("source") or "").lower() == str(exp["source"]).lower())
+        needle = str(exp.get("needle") or "").lower()
+        if src_ok and (not needle or needle in h_blob):
+            return True
+    return False
+
+
+def eval_labeled_pairs(kb: BoresightKB, pairs: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    modes = ("lexical", "semantic", "hybrid")
+    out_modes: Dict[str, Any] = {}
+    per_case: List[Dict[str, Any]] = []
+
+    for mode in modes:
+        rrs: List[float] = []
+        hit1 = 0
+        hit5 = 0
+        rec10 = 0
+        lat_ms: List[float] = []
+
+        for pair in pairs:
+            q = str(pair["query"])
+            sc = str(pair.get("scope") or "all")
+            expected = pair.get("expected") or []
+            t0 = time.perf_counter()
+            res = kb.hybrid_search(q, scope=sc, mode=mode, limit=10)
+            dt = (time.perf_counter() - t0) * 1000.0
+            hits = res["results"]
+            rank = next((i + 1 for i, h in enumerate(hits) if _labeled_pair_matches(h, expected)), None)
+            rr = (1.0 / rank) if rank is not None else 0.0
+            rrs.append(rr)
+            if rank == 1:
+                hit1 += 1
+            if rank is not None and rank <= 5:
+                hit5 += 1
+            if rank is not None:
+                rec10 += 1
+            lat_ms.append(dt)
+            if mode == "hybrid":
+                per_case.append(
+                    {
+                        "id": pair.get("id"),
+                        "query": q,
+                        "hybrid_rank": rank,
+                        "hybrid_ms": round(dt, 2),
+                    }
+                )
+
+        n = len(pairs)
+        out_modes[mode] = {
+            "mrr_at_10": round(statistics.mean(rrs), 4) if n else 0.0,
+            "hit_at_1": round(hit1 / n, 4) if n else 0.0,
+            "hit_at_5": round(hit5 / n, 4) if n else 0.0,
+            "recall_at_10": round(rec10 / n, 4) if n else 0.0,
+            "p50_ms": round(_percentile(lat_ms, 50), 2),
+            "p95_ms": round(_percentile(lat_ms, 95), 2),
+        }
+
+    return {
+        "n": len(pairs),
+        "scope_mode": "all",
+        "modes": out_modes,
+        "cases": per_case,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Pretty Printing & SLA Gate
 # ---------------------------------------------------------------------------
 
@@ -665,11 +1100,32 @@ def _print_report(report: Dict[str, Any]) -> None:
             f"hybrid={imds['hybrid']['p10']:.2f}"
         )
 
-    # 4. Held-out Triplets
+    # 4. Held-out Triplets or Golden Labeled Pairs
+    lp = report.get("labeled_pairs")
+    if lp:
+        print(f"\n[4/4] Golden Labeled Query/Doc Pairs (N={lp['n']}, scope='all')")
+        print(
+            f"  {'Mode':<12} {'MRR@10':>10} {'Hit@1':>10} {'Hit@5':>10} {'Recall@10':>11} {'p50 ms':>10}"
+        )
+        print("  " + "-" * 68)
+        for mode in ("lexical", "semantic", "hybrid"):
+            m = lp["modes"][mode]
+            print(
+                f"  {mode:<12} {m['mrr_at_10']:>10.4f} {m['hit_at_1']*100:>9.1f}% "
+                f"{m['hit_at_5']*100:>9.1f}% {m['recall_at_10']*100:>10.1f}% {m['p50_ms']:>10.2f}"
+            )
+
     tr = report.get("triplets")
-    if tr and tr.get("skipped"):
+    if tr and tr.get("skipped") and not lp:
         print(f"\n[4/4] Held-Out Triplets Evaluation: SKIPPED ({tr['reason']})")
-    elif tr:
+    elif tr and not tr.get("skipped"):
+        pw = tr.get("pairwise") or {}
+        if pw and not pw.get("skipped"):
+            print(
+                f"\n[4/4] Held-Out Triplets Pairwise Discrimination (N={pw['n']}, de_leaked={tr.get('de_leaked')}): "
+                f"Acc={pw['pairwise_accuracy']*100:.1f}% | pos={pw['mean_pos_sim']:.4f} | "
+                f"neg={pw['mean_neg_sim']:.4f} | margin={pw['mean_margin']:+.4f}"
+            )
         for label, key in (
             ("Held-Out Triplets: scope='all'", "scope_all"),
             ("Held-Out Triplets: matched-scope", "matched_scope"),
@@ -709,17 +1165,78 @@ def _evaluate_slas(report: Dict[str, Any]) -> Dict[str, Any]:
         }
     )
 
-    tr = report.get("triplets")
-    if tr and not tr.get("skipped"):
-        all_mrr = tr["scope_all"]["modes"]["hybrid"]["mrr_at_10"]
+    lp = report.get("labeled_pairs")
+    if lp:
+        lp_mrr = lp["modes"]["hybrid"]["mrr_at_10"]
+        lp_hit5 = lp["modes"]["hybrid"]["hit_at_5"]
         checks.append(
             {
-                "name": "Held-out scope='all' hybrid MRR@10",
-                "ok": all_mrr >= SLA_SCOPE_ALL_MRR10,
-                "actual": f"{all_mrr:.4f}",
+                "name": "Golden pairs scope='all' hybrid MRR@10",
+                "ok": lp_mrr >= SLA_SCOPE_ALL_MRR10,
+                "actual": f"{lp_mrr:.4f}",
                 "target": f">= {SLA_SCOPE_ALL_MRR10:.2f}",
             }
         )
+        checks.append(
+            {
+                "name": "Golden pairs scope='all' hybrid Hit@5",
+                "ok": lp_hit5 >= 0.90,
+                "actual": f"{lp_hit5 * 100:.1f}%",
+                "target": ">= 90.0%",
+            }
+        )
+        acr_mrr = report["acronyms"]["modes"]["hybrid"]["mrr_at_10"]
+        checks.append(
+            {
+                "name": "Security acronyms hybrid MRR@10",
+                "ok": acr_mrr >= 0.90,
+                "actual": f"{acr_mrr:.4f}",
+                "target": ">= 0.90",
+            }
+        )
+
+    tr = report.get("triplets")
+    if tr and not tr.get("skipped"):
+        all_mrr = tr["scope_all"]["modes"]["hybrid"]["mrr_at_10"]
+        lex_mrr = tr["scope_all"]["modes"]["lexical"]["mrr_at_10"]
+        if tr.get("de_leaked"):
+            pw = tr.get("pairwise") or {}
+            if pw and not pw.get("skipped"):
+                pw_acc = float(pw["pairwise_accuracy"])
+                checks.append(
+                    {
+                        "name": "De-leaked triplets pairwise accuracy",
+                        "ok": pw_acc >= SLA_DELEAKED_PAIRWISE_ACC and float(pw["mean_margin"]) > 0.05,
+                        "actual": f"{pw_acc * 100:.1f}% ({pw['mean_margin']:+.3f})",
+                        "target": f">= {SLA_DELEAKED_PAIRWISE_ACC * 100:.0f}% (>+0.05)",
+                    }
+                )
+            checks.append(
+                {
+                    "name": "De-leaked hybrid >= lexical MRR@10",
+                    "ok": all_mrr >= lex_mrr,
+                    "actual": f"{all_mrr:.4f} vs {lex_mrr:.4f}",
+                    "target": "hybrid >= lexical",
+                }
+            )
+            acr_m = report["acronyms"]["modes"]["hybrid"]
+            checks.append(
+                {
+                    "name": "Acronyms hybrid MRR@10 & P@10",
+                    "ok": acr_m["mrr_at_10"] >= SLA_ACRONYM_MRR10 and acr_m["p_at_10"] >= SLA_ACRONYM_P10,
+                    "actual": f"MRR={acr_m['mrr_at_10']:.4f} P@10={acr_m['p_at_10']:.4f}",
+                    "target": f">={SLA_ACRONYM_MRR10:.2f} / >={SLA_ACRONYM_P10:.2f}",
+                }
+            )
+        else:
+            checks.append(
+                {
+                    "name": "Held-out scope='all' hybrid MRR@10",
+                    "ok": all_mrr >= SLA_SCOPE_ALL_MRR10,
+                    "actual": f"{all_mrr:.4f}",
+                    "target": f">= {SLA_SCOPE_ALL_MRR10:.2f}",
+                }
+            )
 
     dv_ms = report["sql_latency"]["data_version_warm_p50_ms"]
     checks.append(
@@ -750,6 +1267,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     p.add_argument("--db", type=Path, default=DEFAULT_DB, help="Path to SQLite database (opened readonly=True)")
     p.add_argument(
+        "--fixture",
+        type=Path,
+        default=None,
+        help="Path to deterministic golden retrieval JSON fixture (builds isolated temp SQLite DB for CI)",
+    )
+    p.add_argument(
         "--triplets",
         type=Path,
         default=DEFAULT_TRIPLETS,
@@ -765,7 +1288,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--strict",
         action="store_true",
-        help="Assert v0.3.0 target SLAs and exit non-zero on any regression",
+        help="Assert v0.4.0 target SLAs and exit non-zero on any regression",
     )
     p.add_argument("--json-out", type=Path, default=None, help="Optional path to write full JSON results")
     p.add_argument("--quiet", action="store_true", help="Suppress terminal tables (useful with --json-out)")
@@ -774,6 +1297,73 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
+    t_start = time.perf_counter()
+
+    if args.fixture is not None:
+        fixture_path = args.fixture.expanduser().resolve()
+        if not fixture_path.exists():
+            print(f"[eval] ERROR: fixture not found at {fixture_path}", file=sys.stderr)
+            return 1
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        warm_iters = 3 if args.quick else 5
+
+        with tempfile.TemporaryDirectory(prefix="boresight-golden-fixture-") as td:
+            db_path = Path(td) / "golden_fixture.db"
+            build_info = _build_fixture_db(fixture, db_path)
+            db_stat_before = (db_path.stat().st_size, db_path.stat().st_mtime_ns)
+
+            sql_res = eval_sql_and_cold_start(db_path, warm_iters=warm_iters)
+            with BoresightKB(db_path, readonly=True) as kb:
+                embedder_id = build_info.get("embedded_model")
+                kb.hybrid_search("warmup ssrf", scope="all", mode="hybrid", limit=3)
+                fx_cases = _make_fixture_exact_id_cases(fixture)
+                exact_res = eval_exact_ids(kb, cases=fx_cases)
+                acronym_res = eval_acronyms(kb)
+                pairs = fixture.get("labeled_pairs") or []
+                labeled_res = eval_labeled_pairs(kb, pairs)
+
+            db_stat_after = (db_path.stat().st_size, db_path.stat().st_mtime_ns)
+            db_unmodified = db_stat_before == db_stat_after
+
+        total_s = round(time.perf_counter() - t_start, 2)
+        report: Dict[str, Any] = {
+            "meta": {
+                "version": BORESIGHT_VERSION,
+                "db_path": f"fixture:{fixture_path.name}",
+                "fixture": str(fixture_path),
+                "fixture_counts": build_info,
+                "embedder": embedder_id,
+                "seed": args.seed,
+                "triplets_n": len(pairs),
+                "quick": args.quick,
+                "offline": True,
+                "readonly": True,
+                "db_unmodified": db_unmodified,
+                "wall_seconds": total_s,
+            },
+            "sql_latency": sql_res,
+            "exact_ids": exact_res,
+            "acronyms": acronym_res,
+            "labeled_pairs": labeled_res,
+            "triplets": {"skipped": True, "reason": "fixture mode uses labeled_pairs"},
+        }
+        report["sla"] = _evaluate_slas(report)
+
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+        if not args.quiet:
+            _print_report(report)
+            print(f"\nCompleted in {total_s:.2f}s.")
+
+        if not db_unmodified:
+            print("[eval] ERROR: fixture database changed during read-only eval!", file=sys.stderr)
+            return 1
+        if args.strict and not report["sla"]["passed"]:
+            return 1
+        return 0
+
     db_path = args.db.expanduser().resolve()
     if not db_path.exists():
         print(f"[eval] ERROR: database not found at {db_path}", file=sys.stderr)
@@ -782,8 +1372,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     triplets_n = 15 if args.quick else max(1, int(args.triplets_n))
     warm_iters = 3 if args.quick else 5
     db_stat_before = (db_path.stat().st_size, db_path.stat().st_mtime_ns)
-
-    t_start = time.perf_counter()
 
     # Run SQL & cold-start latency FIRST on a fresh readonly handle.
     sql_res = eval_sql_and_cold_start(db_path, warm_iters=warm_iters)
@@ -799,9 +1387,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         triplets_path = args.triplets.expanduser().resolve()
         sampled = _sample_triplets(triplets_path, triplets_n, args.seed)
         if sampled:
+            de_leaked = any(str(t.get("kind") or "") == "report_symptom_to_passage" for t in sampled)
             triplets_res: Dict[str, Any] = {
                 "skipped": False,
                 "path": str(triplets_path),
+                "de_leaked": de_leaked,
+                "pairwise": eval_triplet_pairwise(kb, sampled),
                 "scope_all": eval_triplets(kb, sampled, matched_scope=False),
                 "matched_scope": eval_triplets(kb, sampled, matched_scope=True),
             }

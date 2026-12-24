@@ -1,6 +1,6 @@
 # Boresight: Brand & Visual Identity Specification
 
-> **Status**: Canonical brand specification (`v0.3.0`, replaces placeholder `cyber-asmie`).
+> **Status**: Canonical brand specification (`v0.4.0`, replaces placeholder `cyber-asmie`).
 > **Product**: **Boresight**
 > **CLI / Package**: `boresight`
 > **Tagline**: *"Every disclosed bug, zeroed to bare metal."*
@@ -61,7 +61,7 @@ All candidate names were vetted via live web search across cybersecurity tooling
 
 Boresight honors the **warm dark-charcoal technical instrument** language pioneered by HexBrainAI (dark mineral slate, warm parchment ink, hot vermilion signals, rotating radial dial, corner registration marks, coordinate crosshair) while forging an unmistakable identity rooted in **optical calibration** and **verifiable bare-metal local compute**.
 
-### 3.1 Color Palette (Dark Obsidian Primary & Light Archival Vellum `v0.3.0`)
+### 3.1 Color Palette (Dark Obsidian Primary & Light Archival Vellum `v0.4.0` WCAG 2.1 AA)
 
 All colors are defined as CSS custom properties in `frontend/src/styles/tokens.css`, defaulting to **Dark Obsidian (`#11110E`)** with a full **`data-theme="light"` Archival Vellum (`#F6F4ED`)** optical theme toggleable via `[T]` or the header button (persisted in `localStorage` and mirrored across all 5 Canvas/SVG lenses via `deck/palette.ts`).
 
@@ -123,7 +123,7 @@ A crisp 1px-stroke vector reticle (viewBox `0 0 32 32`, crisp at 20px–64px):
 3. **Live Coordinate & Bare-Metal Telemetry Strip**:
    - Bottom-left subtle mono readout: `x 0000 y 0000` cursor coordinates (on desktop atlas) alongside a live local-attestation pill: `● LOCAL · ASMIE v0.4.0 · AVX2-FMA · 0 CLOUD` (emerald `--local` indicator).
 4. **Cryptographic Receipt Chips**: Every local agent tool invocation and triage response displays a compact expandable receipt pill (`HMAC ✓ 8f3a…c912 · 14ms`) proving deterministic execution against the local SQLite corpus.
-5. **5-Lens Precision Optical Command Deck, `/enrich` & Deep UX (`v0.3.0`)**:
+5. **5-Lens Precision Optical Command Deck, `/enrich`, `/workspace` & WCAG 2.1 AA UX (`v0.4.0`)**:
    - **Lens 1 (`Semantic Map`)**: High-DPI `<canvas>` 2D PCA projection of `18,972` vectors (`15,316` H1 + `1,793` lateral + `1,863` KEV) with smooth `tanh` normalization, collision-resolved cluster beacons, live vermilion/emerald **Optical Starburst** neighbor inspection on click, and bidirectional URL deep-linking (`/?lens=semantic&report=341876`).
    - **Lens 2 (`Optical Polar`)**: Original 72-tick concentric optical reticle echoing `BoresightMark` with 18 class arcs, proportional outer weakness ring, and 360-degree drill-down focus.
    - **Lens 3 (`Attack Chains`)**, **Lens 4 (`Programs` Squarified Treemap)**, and **Lens 5 (`CVE Risk` Year × log-EPSS Matrix)**.

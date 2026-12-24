@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/xonoxitron/boresight/blob/main/docs/schemas/ebpf-sentinel.detection-bundle.v1.json",
+  "title": "xonoxitron.ebpf-sentinel.detection-bundle.v1",
+  "description": "MITRE ATT&CK, SigmaHQ, GTFOBins, and Linux eBPF sensor detection-as-code bundle exported by Boresight for xonoxitron/ebpf-sentinel.",
+  "type": "object",
+  "required": [
+    "schema",
+    "generated_by",
+    "offline",
+    "generated_at",
+    "scenario",
+    "vuln_class",
+    "kernel_sensors",
+    "mitre_attack_techniques",
+    "sigmahq_rules",
+    "gtfobins_exec_watch",
+    "attack_ids_summary"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": "xonoxitron.ebpf-sentinel.detection-bundle.v1"
+    },
+    "generated_by": {
+      "type": "string",
+      "pattern": "^boresight/[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "offline": {
+      "const": true
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "scenario": {
+      "type": "string",
+      "minLength": 1
+    },
+    "vuln_class": {
+      "type": "string",
+      "minLength": 1
+    },
+    "kernel_sensors": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["hook", "watch", "description"],
+        "properties": {
+          "hook": { "type": "string" },
+          "watch": { "type": "string" },
+          "description": { "type": "string" }
+        }
+      }
+    },
+    "mitre_attack_techniques": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["technique_id", "title"],
+        "properties": {
+          "technique_id": { "type": "string" },
+          "title": { "type": "string" },
+          "rrf_score": { "type": "number" },
+          "reference": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "sigmahq_rules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["boresight_tech_id", "title"],
+        "properties": {
+          "boresight_tech_id": { "type": ["integer", "string"] },
+          "title": { "type": "string" },
+          "rrf_score": { "type": "number" },
+          "reference": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "gtfobins_exec_watch": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["boresight_tech_id", "title"],
+        "properties": {
+          "boresight_tech_id": { "type": ["integer", "string"] },
+          "title": { "type": "string" }
+        }
+      }
+    },
+    "attack_ids_summary": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

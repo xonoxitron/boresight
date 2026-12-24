@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   offline-and-secret-gate:
-    name: Secret Scan, Offline Isolation & SVG Safety Gate
+    name: Secret Scan, Personal-Path, Offline Isolation & SVG Safety Gate
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -39,7 +39,7 @@ jobs:
           npm ci
           npm run build
 
-      - name: Run strict security, secret, zero-CDN, zero-egress AST & SVG XML safety checks
+      - name: Run strict security, secret, personal-path, zero-CDN, zero-egress AST & SVG XML safety checks
         run: python3 scripts/check_repo.py --strict-security --check-frontend-dist
 
       - name: Verify zero tracked runtime secrets or binary corpora in git index
@@ -54,8 +54,11 @@ jobs:
           echo "Git index secret & binary hygiene check PASSED!"
 
   static-and-dependency-audit:
-    name: Static Security Analysis (Bandit) & Dependency Audit
+    name: Static Security Analysis (Full Bandit SARIF) & CVE Dependency Gate
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write
     steps:
       - uses: actions/checkout@v4
 
@@ -72,18 +75,27 @@ jobs:
       - name: Install Boresight & Python security scanners
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e . bandit pip-audit
+          python -m pip install -e . "bandit[sarif]" pip-audit
 
-      - name: Run Bandit static security scan (high-confidence medium+ severity)
+      - name: Run Bandit across ALL backend/boresight modules & emit SARIF
+        id: bandit
         run: |
-          bandit -r backend/boresight/core backend/boresight/engine backend/boresight/api backend/boresight/sdk.py \
-            -ll -ii -s B101,B404,B603
+          set -o pipefail
+          bandit -r backend/boresight -ll -ii -s B101,B404,B603 -f sarif -o bandit.sarif
+          bandit -r backend/boresight -ll -ii -s B101,B404,B603
 
-      - name: Audit Python dependencies (advisory report)
-        run: pip-audit --progress-spinner off || echo "::warning::pip-audit reported upstream advisories; review output."
+      - name: Upload Bandit SARIF to GitHub Code Scanning
+        if: always() && hashFiles('bandit.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: bandit.sarif
+          category: boresight-bandit
 
-      - name: Audit frontend npm dependencies (high/critical gate)
+      - name: Audit Python dependencies (fail on known CVEs)
+        run: pip-audit --progress-spinner off
+
+      - name: Audit frontend npm dependencies (fail on high/critical CVEs)
         working-directory: frontend
         run: |
           npm ci
-          npm audit --audit-level=high || echo "::warning::npm audit reported advisories; review output."
+          npm audit --audit-level=high

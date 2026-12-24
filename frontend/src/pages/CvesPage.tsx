@@ -3,13 +3,16 @@ import { Link } from "react-router-dom";
 import Sheet from "@/components/Sheet";
 import Bars, { Sev } from "@/components/Bars";
 import { SkeletonRows } from "@/components/Skeleton";
-import { findCvesQuick, getCvesOverview } from "@/lib/api";
+import { findCvesQuick, getCvesList } from "@/lib/api";
 import { num } from "@/lib/format";
 import type { CveDetail } from "@/lib/types";
 import p from "@/styles/plain.module.css";
 
+const PAGE_SIZE = 40;
+
 export default function CvesPage() {
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [stats, setStats] = useState({
     registered: 0,
     total: 0,
@@ -17,8 +20,15 @@ export default function CvesPage() {
     exploited: 0,
     exploited_with_check: 0,
   });
-  const [recent, setRecent] = useState<CveDetail[]>([]);
+  const [rows, setRows] = useState<CveDetail[]>([]);
+  const [totalFiltered, setTotalFiltered] = useState(0);
   const [products, setProducts] = useState<{ product: string; count: number }[]>([]);
+
+  // Interactive full-corpus filters
+  const [kevOnly, setKevOnly] = useState(true);
+  const [withCheckOnly, setWithCheckOnly] = useState(true);
+  const [severity, setSeverity] = useState("");
+  const [productFilter, setProductFilter] = useState("");
 
   const [techQ, setTechQ] = useState("");
   const [searchHits, setSearchHits] = useState<
@@ -26,22 +36,32 @@ export default function CvesPage() {
   >(null);
 
   useEffect(() => {
-    let live = true;
-    getCvesOverview()
+    const ctrl = new AbortController();
+    setLoading(true);
+    getCvesList(
+      {
+        kev: kevOnly || undefined,
+        with_check: withCheckOnly || undefined,
+        severity: severity || undefined,
+        product: productFilter || undefined,
+        offset: 0,
+        limit: PAGE_SIZE,
+      },
+      ctrl.signal,
+    )
       .then((res) => {
-        if (!live) return;
+        if (ctrl.signal.aborted) return;
         setStats(res.stats);
-        setRecent(res.recent);
-        setProducts(res.products);
+        setRows(res.rows);
+        setTotalFiltered(res.total);
+        if (res.products.length > 0) setProducts(res.products);
       })
       .catch(() => {})
       .finally(() => {
-        if (live) setLoading(false);
+        if (!ctrl.signal.aborted) setLoading(false);
       });
-    return () => {
-      live = false;
-    };
-  }, []);
+    return () => ctrl.abort();
+  }, [kevOnly, withCheckOnly, severity, productFilter]);
 
   useEffect(() => {
     const q = techQ.trim();
@@ -49,17 +69,41 @@ export default function CvesPage() {
       setSearchHits(null);
       return;
     }
-    let live = true;
+    const ctrl = new AbortController();
     const t = setTimeout(() => {
-      findCvesQuick(q).then((rows) => {
-        if (live) setSearchHits(rows);
-      });
+      findCvesQuick(q, ctrl.signal)
+        .then((res) => {
+          if (!ctrl.signal.aborted) setSearchHits(res);
+        })
+        .catch(() => {});
     }, 200);
     return () => {
-      live = false;
       clearTimeout(t);
+      ctrl.abort();
     };
   }, [techQ]);
+
+  const handleLoadMore = async () => {
+    if (loadingMore || rows.length >= totalFiltered) return;
+    setLoadingMore(true);
+    try {
+      const res = await getCvesList({
+        kev: kevOnly || undefined,
+        with_check: withCheckOnly || undefined,
+        severity: severity || undefined,
+        product: productFilter || undefined,
+        offset: rows.length,
+        limit: PAGE_SIZE,
+      });
+      setRows((prev) => {
+        const seen = new Set(prev.map((c) => c.id));
+        return [...prev, ...res.rows.filter((c) => !seen.has(c.id))];
+      });
+      setTotalFiltered(res.total);
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
   return (
     <Sheet here="cves" className={`${p.page} ${p.wide}`}>
@@ -85,14 +129,15 @@ export default function CvesPage() {
         </Link>
       </div>
 
-      <div style={{ margin: "18px 0 8px" }}>
+      <div style={{ margin: "18px 0 10px", display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
         <input
           value={techQ}
           onChange={(e) => setTechQ(e.target.value)}
-          placeholder="Quick CVE / product lookup (e.g. CVE-2021-44228, gitlab, grafana, wordpress)…"
+          placeholder="Quick CVE / product lookup (e.g. CVE-2021-44228, gitlab, grafana, wordpress)..."
           aria-label="Search CVEs"
           style={{
-            width: "min(480px, 100%)",
+            flex: "1 1 320px",
+            maxWidth: 480,
             padding: "9px 12px",
             background: "var(--panel)",
             border: "1px solid var(--line)",
@@ -100,6 +145,52 @@ export default function CvesPage() {
             fontSize: "0.9rem",
           }}
         />
+        <select
+          value={severity}
+          onChange={(e) => setSeverity(e.target.value)}
+          aria-label="Filter CVEs by severity"
+          style={{
+            height: 38,
+            padding: "0 10px",
+            background: "var(--panel)",
+            border: "1px solid var(--line)",
+            borderRadius: 6,
+            fontSize: "0.82rem",
+          }}
+        >
+          <option value="">Any Severity</option>
+          <option value="critical">Critical</option>
+          <option value="high">High</option>
+          <option value="medium">Medium</option>
+          <option value="low">Low</option>
+        </select>
+      </div>
+
+      <div className={p.pick} role="group" aria-label="CVE catalog filters">
+        <button type="button" aria-pressed={kevOnly} onClick={() => setKevOnly((v) => !v)}>
+          CISA KEV Only
+        </button>
+        <button type="button" aria-pressed={withCheckOnly} onClick={() => setWithCheckOnly((v) => !v)}>
+          With Nuclei Check
+        </button>
+        {(kevOnly || withCheckOnly || severity || productFilter) && (
+          <button
+            type="button"
+            onClick={() => {
+              setKevOnly(false);
+              setWithCheckOnly(false);
+              setSeverity("");
+              setProductFilter("");
+            }}
+          >
+            Show All CVEs
+          </button>
+        )}
+        {productFilter && (
+          <button type="button" aria-pressed="true" onClick={() => setProductFilter("")}>
+            Product: {productFilter} ×
+          </button>
+        )}
       </div>
 
       {searchHits && (
@@ -129,7 +220,7 @@ export default function CvesPage() {
         </section>
       )}
 
-      {loading ? (
+      {loading && rows.length === 0 ? (
         <SkeletonRows rows={6} />
       ) : stats.total === 0 && stats.registered === 0 ? (
         <div className={p.emptyState}>No CVE feeds imported yet.</div>
@@ -154,11 +245,17 @@ export default function CvesPage() {
             </div>
           </div>
 
-          {recent.length > 0 && (
+          <h2 data-kev={kevOnly ? "" : undefined}>
+            {kevOnly && withCheckOnly
+              ? "Recently Listed CISA KEV With Ready Checks"
+              : `Filtered CVE Records (${num(totalFiltered)})`}
+          </h2>
+          {rows.length === 0 ? (
+            <div className={p.emptyState}>No CVEs matched the active filter set.</div>
+          ) : (
             <>
-              <h2 data-kev="">Recently Listed CISA KEV With Ready Checks</h2>
               <ol className={p.reports}>
-                {recent.map((c) => (
+                {rows.map((c) => (
                   <li key={c.id}>
                     <Sev level={c.severity} />
                     <div>
@@ -191,6 +288,15 @@ export default function CvesPage() {
                   </li>
                 ))}
               </ol>
+              {rows.length < totalFiltered && (
+                <div className={p.acts} style={{ marginTop: 18 }}>
+                  <button type="button" disabled={loadingMore} onClick={handleLoadMore}>
+                    {loadingMore
+                      ? "Loading more CVEs..."
+                      : `Load more (${num(rows.length)} of ${num(totalFiltered)} shown)`}
+                  </button>
+                </div>
+              )}
             </>
           )}
 
@@ -198,10 +304,10 @@ export default function CvesPage() {
             <>
               <h2>Products With Most Nuclei Checks</h2>
               <Bars
-                rows={products.slice(0, 30).map((pr) => ({
+                rows={products.slice(0, 20).map((pr) => ({
                   name: pr.product.replace(/_/g, " "),
                   count: pr.count,
-                  onClick: () => setTechQ(pr.product.replace(/_/g, " ")),
+                  onClick: () => setProductFilter(pr.product),
                 }))}
               />
             </>

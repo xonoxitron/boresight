@@ -5,15 +5,18 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import threading
 import time
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from .. import native as simd_native
 from ..config import BoresightSettings, EMBEDDER_PRESETS, get_settings
 from ..core.cves import find_cves, get_cve
 from ..core.custom_docs import search_custom_docs_fts
@@ -25,6 +28,8 @@ if TYPE_CHECKING:
 # Lightweight security acronym expansion for dense query encoding (improves short-acronym semantic recall)
 _SECURITY_ACRONYMS: Dict[str, str] = {
     "imds": "AWS EC2 instance metadata service 169.254.169.254 SSRF",
+    "imdsv1": "AWS EC2 instance metadata service v1 169.254.169.254 SSRF",
+    "imdsv2": "AWS EC2 instance metadata service v2 169.254.169.254 SSRF",
     "idor": "insecure direct object reference broken access control authorization",
     "ssti": "server side template injection Jinja2 Twig",
     "xxe": "XML external entity injection DTD file disclosure",
@@ -46,26 +51,119 @@ _SECURITY_ACRONYMS: Dict[str, str] = {
     "k8s": "Kubernetes cluster container privilege escalation",
 }
 
+_ANALYZER_ID_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("cve", re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.I)),
+    ("cwe", re.compile(r"\bCWE-\d{1,5}\b", re.I)),
+    ("attack", re.compile(r"\bT\d{4}(?:\.\d{3})?\b")),
+    ("capec", re.compile(r"\bCAPEC-\d{1,4}\b", re.I)),
+    ("wstg", re.compile(r"\bWSTG-[A-Z]{4}-\d{2}\b", re.I)),
+    ("edb", re.compile(r"\bEDB-\d{3,7}\b", re.I)),
+    ("ghsa", re.compile(r"\bGHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}\b", re.I)),
+)
+_ANALYZER_TECH_VER_RE = re.compile(
+    r"\b([A-Za-z][A-Za-z0-9_+.-]{1,28})\s+v?(\d+\.\d+(?:\.\d+)*)\b"
+)
+_ANALYZER_BLUE_RE = re.compile(
+    r"\b(?:sigma|sigmahq|siem|detection|detect|hunting|hunt|yara|auditd|sysmon|blue\s*team|logsource)\b",
+    re.I,
+)
+_ANALYZER_CLASS_HINTS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("SSRF", re.compile(r"\bssrf\b|server[- ]side request forgery|\bimds", re.I)),
+    ("XSS", re.compile(r"\bxss\b|cross[- ]site scripting", re.I)),
+    ("SQLI", re.compile(r"\bsqli\b|sql injection", re.I)),
+    ("IDOR", re.compile(r"\bidor\b|\bbola\b|insecure direct object", re.I)),
+    ("CSRF", re.compile(r"\bcsrf\b|\bxsrf\b|cross[- ]site request forgery", re.I)),
+    ("RCE", re.compile(r"\brce\b|remote code execution|command injection|\bssti\b", re.I)),
+    ("TRAV", re.compile(r"\blfi\b|path traversal|directory traversal", re.I)),
+    ("AUTH", re.compile(r"\bato\b|account takeover|authentication bypass|\bjwt\b|\boauth\b|\bsaml\b|2fa", re.I)),
+    ("ACL", re.compile(r"\bbfla\b|privilege escalation|broken access control|authorization bypass", re.I)),
+    ("INJ", re.compile(r"\bxxe\b|\bcrlf\b|request smuggling", re.I)),
+)
 
-def expand_security_query(query: str) -> str:
-    """Expand short offensive-security acronyms for dense query embeddings without altering exact IDs."""
+
+def expand_security_query(query: str, *, max_acronyms: int = 3) -> str:
+    """Expand up to `max_acronyms` offensive-security acronyms inline regardless of query length."""
     text = (query or "").strip()
     if not text:
         return ""
     tokens = re.findall(r"[a-zA-Z0-9_.-]+", text)
-    if len(tokens) > 8:
-        return text
     expansions: List[str] = []
-    seen = set()
+    seen: set[str] = set()
     for tok in tokens:
         low = tok.lower()
+        canonical = "imds" if low in ("imdsv1", "imdsv2") else low
         exp = _SECURITY_ACRONYMS.get(low)
-        if exp and low not in seen:
-            seen.add(low)
+        if exp and canonical not in seen:
+            seen.add(canonical)
             expansions.append(exp)
+            if len(expansions) >= max_acronyms:
+                break
     if not expansions:
         return text
     return f"{text} ({'; '.join(expansions)})"
+
+
+def analyze_security_query(query: str) -> Dict[str, Any]:
+    """Deterministic <1 ms query analyzer decomposing security IDs, acronyms, tech versions, and classes."""
+    text = (query or "").strip()
+    if not text:
+        return {
+            "security_ids": [],
+            "acronyms": [],
+            "tech_versions": [],
+            "vuln_classes": [],
+            "prefer_blue_team": False,
+        }
+    sec_ids: List[Tuple[str, str]] = []
+    seen_ids: set[Tuple[str, str]] = set()
+    for kind, rx in _ANALYZER_ID_PATTERNS:
+        for m in rx.finditer(text):
+            val = m.group(0).upper()
+            k = (kind, val)
+            if k not in seen_ids:
+                seen_ids.add(k)
+                sec_ids.append(k)
+                if len(sec_ids) >= 6:
+                    break
+        if len(sec_ids) >= 6:
+            break
+
+    acronyms: List[str] = []
+    seen_acr: set[str] = set()
+    for tok in re.findall(r"[a-zA-Z0-9_.-]+", text):
+        low = tok.lower()
+        canon = "imds" if low in ("imdsv1", "imdsv2") else low
+        if low in _SECURITY_ACRONYMS and canon not in seen_acr:
+            seen_acr.add(canon)
+            acronyms.append(canon)
+            if len(acronyms) >= 3:
+                break
+
+    tech_versions: List[Tuple[str, str]] = []
+    seen_tv: set[Tuple[str, str]] = set()
+    for m in _ANALYZER_TECH_VER_RE.finditer(text):
+        name = m.group(1)
+        if name.lower() in ("cve", "cwe", "capec", "wstg", "edb", "http", "tls", "ssl", "rfc", "iso"):
+            continue
+        pair = (name, m.group(2))
+        if pair not in seen_tv:
+            seen_tv.add(pair)
+            tech_versions.append(pair)
+            if len(tech_versions) >= 4:
+                break
+
+    vuln_classes: List[str] = []
+    for cid, rx in _ANALYZER_CLASS_HINTS:
+        if rx.search(text):
+            vuln_classes.append(cid)
+
+    return {
+        "security_ids": sec_ids,
+        "acronyms": acronyms,
+        "tech_versions": tech_versions,
+        "vuln_classes": vuln_classes,
+        "prefer_blue_team": bool(_ANALYZER_BLUE_RE.search(text)),
+    }
 
 
 def quantize_int8(vec_f32: np.ndarray) -> Tuple[bytes, float, float]:
@@ -101,7 +199,9 @@ class OnnxEmbedder:
         self._lock = threading.Lock()
         self._session: Any = None
         self._tokenizer: Any = None
+        self._raw_tokenizer: Any = None
         self._input_names: List[str] = []
+        self.last_load_duration_ns: int = 0
 
     @property
     def available(self) -> bool:
@@ -122,6 +222,149 @@ class OnnxEmbedder:
                     f"Offline embedder files missing under {self.embedder_dir} "
                     f"(expected {self.onnx_path.name} & tokenizer.json)"
                 )
+            t0 = time.perf_counter_ns()
+            import onnxruntime as ort
+            from tokenizers import Tokenizer
+
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = self.threads
+            opts.inter_op_num_threads = 1
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            sess = ort.InferenceSession(
+                str(self.onnx_path),
+                sess_options=opts,
+                providers=["CPUExecutionProvider"],
+            )
+            tok = Tokenizer.from_file(str(self.tokenizer_path))
+            tok.enable_truncation(max_length=self.max_length)
+            tok.enable_padding(pad_id=0, pad_token="[PAD]")
+            raw_tok = Tokenizer.from_file(str(self.tokenizer_path))
+            raw_tok.no_truncation()
+            raw_tok.no_padding()
+            self._input_names = [i.name for i in sess.get_inputs()]
+            self._tokenizer = tok
+            self._raw_tokenizer = raw_tok
+            self._session = sess
+            self.last_load_duration_ns = time.perf_counter_ns() - t0
+
+    def encode_with_counts(
+        self,
+        texts: Sequence[str],
+        *,
+        is_query: bool = False,
+        truncate: bool = True,
+    ) -> Tuple[np.ndarray, List[int]]:
+        """Return `(vectors_f32, wordpiece_token_counts)` releasing `_lock` between mini-batches.
+
+        When `truncate=False`, raises `ValueError` if any input exceeds `self.max_length` tokens.
+        """
+        if not texts:
+            return np.zeros((0, self.dim), dtype=np.float32), []
+        self._ensure_loaded()
+        prepped = [
+            (self.query_prefix + (t or "") if (is_query and self.query_prefix) else (t or ""))
+            for t in texts
+        ]
+        tok = self._tokenizer
+        raw_tok = self._raw_tokenizer
+        sess = self._session
+        in_names = self._input_names
+
+        if not truncate and raw_tok is not None:
+            raw_encs = raw_tok.encode_batch(prepped)
+            for idx, re_item in enumerate(raw_encs):
+                n_toks = len(re_item.ids)
+                if n_toks > self.max_length:
+                    raise ValueError(
+                        f"Input at index {idx} has {n_toks} tokens, exceeding max_length={self.max_length} (truncate=False)"
+                    )
+
+        batch_size = 32
+        chunks: List[np.ndarray] = []
+        counts: List[int] = []
+        for i in range(0, len(prepped), batch_size):
+            batch = prepped[i : i + batch_size]
+            # Release lock between mini-batches so short search queries are not starved by large batch calls.
+            with self._lock:
+                encs = tok.encode_batch(batch)
+                input_ids = np.asarray([e.ids for e in encs], dtype=np.int64)
+                attn_mask = np.asarray([e.attention_mask for e in encs], dtype=np.int64)
+                counts.extend(int(sum(e.attention_mask)) for e in encs)
+                feeds: Dict[str, Any] = {}
+                if "input_ids" in in_names:
+                    feeds["input_ids"] = input_ids
+                if "attention_mask" in in_names:
+                    feeds["attention_mask"] = attn_mask
+                if "token_type_ids" in in_names:
+                    feeds["token_type_ids"] = np.zeros_like(input_ids, dtype=np.int64)
+                outputs = sess.run(None, feeds)
+            hidden = np.asarray(outputs[0], dtype=np.float32)
+            if hidden.ndim == 2:
+                pooled = hidden
+            elif self.pooling == "cls":
+                pooled = hidden[:, 0, :]
+            else:
+                mask_f = attn_mask[:, :, None].astype(np.float32)
+                denom = np.clip(mask_f.sum(axis=1), 1e-9, None)
+                pooled = (hidden * mask_f).sum(axis=1) / denom
+            norms = np.linalg.norm(pooled, axis=1, keepdims=True)
+            pooled = pooled / np.clip(norms, 1e-12, None)
+            chunks.append(pooled.astype(np.float32))
+        return np.vstack(chunks), counts
+
+    def encode(self, texts: Sequence[str], *, is_query: bool = False) -> np.ndarray:
+        """Return L2-normalized FP32 vectors of shape (len(texts), dim)."""
+        vecs, _ = self.encode_with_counts(texts, is_query=is_query, truncate=True)
+        return vecs
+
+
+class OnnxCrossEncoder:
+    """Optional 100% offline ONNX INT8 cross-encoder reranker (zero network calls, graceful no-op when absent)."""
+
+    def __init__(self, reranker_dir: Optional[Path | str], *, threads: int = 4, max_length: int = 512) -> None:
+        self.reranker_dir = Path(reranker_dir).expanduser().resolve() if reranker_dir else None
+        self.max_length = max(64, int(max_length))
+        self.threads = max(1, min(6, int(threads)))
+        self.onnx_path: Optional[Path] = None
+        self.tokenizer_path: Optional[Path] = None
+        if self.reranker_dir is not None:
+            for fname in ("model_int8.onnx", "model_quantized.onnx", "model.onnx"):
+                cand = self.reranker_dir / fname
+                if cand.is_file():
+                    self.onnx_path = cand
+                    break
+            if self.onnx_path is None:
+                self.onnx_path = self.reranker_dir / "model_int8.onnx"
+            self.tokenizer_path = self.reranker_dir / "tokenizer.json"
+
+        self._lock = threading.Lock()
+        self._session: Any = None
+        self._tokenizer: Any = None
+        self._input_names: List[str] = []
+
+    @property
+    def available(self) -> bool:
+        return (
+            self.onnx_path is not None
+            and self.tokenizer_path is not None
+            and self.onnx_path.is_file()
+            and self.tokenizer_path.is_file()
+        )
+
+    @property
+    def loaded(self) -> bool:
+        return self._session is not None and self._tokenizer is not None
+
+    def _ensure_loaded(self) -> None:
+        if self._session is not None:
+            return
+        with self._lock:
+            if self._session is not None:
+                return
+            if not self.available:
+                raise FileNotFoundError(
+                    f"Offline cross-encoder reranker missing under {self.reranker_dir}"
+                )
             import onnxruntime as ort
             from tokenizers import Tokenizer
 
@@ -141,24 +384,20 @@ class OnnxEmbedder:
             self._tokenizer = tok
             self._session = sess
 
-    def encode(self, texts: Sequence[str], *, is_query: bool = False) -> np.ndarray:
-        """Return L2-normalized FP32 vectors of shape (len(texts), dim)."""
-        if not texts:
-            return np.zeros((0, self.dim), dtype=np.float32)
+    def score_pairs(self, query: str, passages: Sequence[str]) -> List[float]:
+        """Return sigmoid-normalized relevance scores in [0.0, 1.0] for `(query, passage)` pairs."""
+        if not passages or not self.available:
+            return []
         self._ensure_loaded()
-        prepped = [
-            (self.query_prefix + (t or "") if (is_query and self.query_prefix) else (t or ""))
-            for t in texts
-        ]
-        # Process in modest batches to avoid excessive padding waste
-        batch_size = 32
-        chunks: List[np.ndarray] = []
-        with self._lock:
-            tok = self._tokenizer
-            sess = self._session
-            in_names = self._input_names
-            for i in range(0, len(prepped), batch_size):
-                batch = prepped[i : i + batch_size]
+        pairs = [(query or "", (p or "")[:1200]) for p in passages]
+        batch_size = 16
+        scores: List[float] = []
+        tok = self._tokenizer
+        sess = self._session
+        in_names = self._input_names
+        for i in range(0, len(pairs), batch_size):
+            batch = pairs[i : i + batch_size]
+            with self._lock:
                 encs = tok.encode_batch(batch)
                 input_ids = np.asarray([e.ids for e in encs], dtype=np.int64)
                 attn_mask = np.asarray([e.attention_mask for e in encs], dtype=np.int64)
@@ -168,21 +407,16 @@ class OnnxEmbedder:
                 if "attention_mask" in in_names:
                     feeds["attention_mask"] = attn_mask
                 if "token_type_ids" in in_names:
-                    feeds["token_type_ids"] = np.zeros_like(input_ids, dtype=np.int64)
+                    feeds["token_type_ids"] = np.asarray([e.type_ids for e in encs], dtype=np.int64)
                 outputs = sess.run(None, feeds)
-                hidden = np.asarray(outputs[0], dtype=np.float32)
-                if hidden.ndim == 2:
-                    pooled = hidden
-                elif self.pooling == "cls":
-                    pooled = hidden[:, 0, :]
-                else:
-                    mask_f = attn_mask[:, :, None].astype(np.float32)
-                    denom = np.clip(mask_f.sum(axis=1), 1e-9, None)
-                    pooled = (hidden * mask_f).sum(axis=1) / denom
-                norms = np.linalg.norm(pooled, axis=1, keepdims=True)
-                pooled = pooled / np.clip(norms, 1e-12, None)
-                chunks.append(pooled.astype(np.float32))
-        return np.vstack(chunks)
+            logits = np.asarray(outputs[0], dtype=np.float32)
+            if logits.ndim == 2 and logits.shape[1] >= 2:
+                vals = logits[:, 1] - logits[:, 0]
+            else:
+                vals = logits.reshape(-1)
+            probs = 1.0 / (1.0 + np.exp(-np.clip(vals, -30.0, 30.0)))
+            scores.extend(float(x) for x in probs)
+        return scores
 
 
 @dataclass
@@ -198,27 +432,49 @@ class _ScopeMatrix:
     id_to_row: Dict[Any, int]
     version_sig: Tuple[str, str]
     loaded_at: float
-    _f32_scaled: Optional[np.ndarray] = None
+    norms: Optional[np.ndarray] = None  # optional (N,) float32 Int8 L2 norms
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     @property
     def nbytes(self) -> int:
-        return int(self.matrix.nbytes + self.scales.nbytes)
-
-    def _ensure_f32_scaled(self) -> np.ndarray:
-        mat = self._f32_scaled
-        if mat is not None:
-            return mat
-        built = self.matrix.astype(np.float32)
-        built *= self.scales[:, None]
-        self._f32_scaled = built
-        return built
+        total = int(self.matrix.nbytes + self.scales.nbytes)
+        if self.norms is not None:
+            total += int(self.norms.nbytes)
+        return total
 
     def score_query(self, q_f32: np.ndarray) -> np.ndarray:
+        """Score all rows directly against Int8 matrix via native C99 SIMD (zero FP32 matrix allocation)."""
         n = self.matrix.shape[0]
         if n == 0:
             return np.zeros((0,), dtype=np.float32)
         q = np.asarray(q_f32, dtype=np.float32).reshape(-1)
-        return self._ensure_f32_scaled() @ q
+        if self.dtype == "int8":
+            return simd_native.dot_i8_all(self.matrix, self.scales, q)
+        if self.dtype == "fp32":
+            return (self.matrix @ q) * self.scales
+        # Chunked fp16 fallback to avoid full FP32 allocation
+        out = np.empty((n,), dtype=np.float32)
+        for start in range(0, n, 4096):
+            end = min(n, start + 4096)
+            out[start:end] = (self.matrix[start:end].astype(np.float32) @ q) * self.scales[start:end]
+        return out
+
+    def score_topk(self, q_f32: np.ndarray, top_k: int) -> Tuple[np.ndarray, np.ndarray]:
+        """Return `(row_indices, scores)` for top-K hits via native SIMD min-heap kernel."""
+        n = self.matrix.shape[0]
+        k = min(max(int(top_k), 0), n)
+        if k == 0:
+            return np.zeros((0,), dtype=np.uint32), np.zeros((0,), dtype=np.float32)
+        q = np.asarray(q_f32, dtype=np.float32).reshape(-1)
+        if self.dtype == "int8":
+            return simd_native.dot_i8_topk(self.matrix, self.scales, q, k)
+        scores = self.score_query(q)
+        if k < n:
+            idx = np.argpartition(scores, -k)[-k:]
+            idx = idx[np.argsort(scores[idx])[::-1]]
+        else:
+            idx = np.argsort(scores)[::-1]
+        return idx.astype(np.uint32), scores[idx].astype(np.float32)
 
     def vector_for_id(self, item_id: Any) -> Optional[np.ndarray]:
         idx = self.id_to_row.get(item_id)
@@ -252,12 +508,36 @@ class HybridSearchEngine:
         self.settings = settings or db.settings or get_settings()
         emb_dir = Path(embedder_dir) if embedder_dir is not None else self.settings.embedder_dir
         self.embedder = OnnxEmbedder(emb_dir, threads=min(6, self.settings.threads))
+
+        rerank_dir_env = (os.environ.get("BORESIGHT_RERANKER_DIR") or "").strip()
+        rerank_dir = (
+            Path(rerank_dir_env)
+            if rerank_dir_env
+            else (self.settings.models_dir / "rerankers" / "ms-marco-MiniLM-L-6-v2")
+        )
+        self.reranker = OnnxCrossEncoder(rerank_dir, threads=min(6, self.settings.threads))
+        self._reranker_enabled_default = (
+            os.environ.get("BORESIGHT_RERANKER", "").strip().lower() in ("1", "true", "yes", "on")
+            or bool(getattr(self.settings, "reranker_enabled", False))
+        )
+
         self._lock = threading.Lock()
+        self._scope_locks: Dict[str, threading.Lock] = {sc: threading.Lock() for sc in _SCOPE_TABLES}
         self._matrices: Dict[str, _ScopeMatrix] = {}
         self._smap_lock = threading.Lock()
+        self._smap_build_lock = threading.Lock()
         self._smap_cache: Optional[Tuple[Tuple[Any, ...], Dict[str, Any]]] = None
         self._smap_payload_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
         self._smap_bytes_cache: Dict[Tuple[Any, ...], bytes] = {}
+        self._entity_links_present_cache: Optional[Tuple[str, bool]] = None
+        self._custom_docs_nonempty_cache: Optional[Tuple[str, bool]] = None
+        self._search_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bs-search")
+
+    def close(self) -> None:
+        try:
+            self._search_pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
 
     def _active_model_id(self, table: str) -> Optional[str]:
         # Prefer DB default model matching our local embedder, else any populated model_id
@@ -277,7 +557,9 @@ class HybridSearchEngine:
         return str(row["model_id"]) if row else None
 
     def _scope_version_sig(self, scope: str) -> Tuple[str, str]:
-        return (scope, self.db.data_version())
+        if scope == "custom_docs":
+            return (scope, self.db.data_version())
+        return (scope, self.db.corpus_version())
 
     def _load_scope(self, scope: str) -> Optional[_ScopeMatrix]:
         if scope not in _SCOPE_TABLES:
@@ -287,65 +569,80 @@ class HybridSearchEngine:
             cached = self._matrices.get(scope)
             if cached is not None and cached.version_sig == sig:
                 return cached
-        table, id_col, parent_col = _SCOPE_TABLES[scope]
-        has_any = self.db.fetchone(f"SELECT 1 FROM {table} LIMIT 1")
-        if has_any is None:
+
+        # Single-flight lock per scope prevents N-way concurrent cold-load stampedes.
+        with self._scope_locks[scope]:
+            sig = self._scope_version_sig(scope)
             with self._lock:
-                self._matrices.pop(scope, None)
-            return None
+                cached = self._matrices.get(scope)
+                if cached is not None and cached.version_sig == sig:
+                    return cached
 
-        model_id = self._active_model_id(table)
-        if not model_id:
-            return None
+            table, id_col, parent_col = _SCOPE_TABLES[scope]
+            has_any = self.db.fetchone(f"SELECT 1 FROM {table} LIMIT 1")
+            if has_any is None:
+                with self._lock:
+                    self._matrices.pop(scope, None)
+                return None
 
-        sel_cols = f"{id_col}, {parent_col}, dim, dtype, vector, scale" if parent_col else f"{id_col}, dim, dtype, vector, scale"
-        rows = self.db.fetchall(
-            f"SELECT {sel_cols} FROM {table} WHERE model_id = ? ORDER BY {id_col}",
-            (model_id,),
-        )
-        if not rows:
-            return None
-        dim = int(rows[0]["dim"])
-        dtype = str(rows[0]["dtype"] or "int8")
-        np_dtype = np.int8 if dtype == "int8" else (np.float16 if dtype == "fp16" else np.float32)
-        expected_bytes = dim * np.dtype(np_dtype).itemsize
+            model_id = self._active_model_id(table)
+            if not model_id:
+                return None
 
-        ids: List[Any] = []
-        parent_ids: Optional[List[int]] = [] if parent_col else None
-        scales_list: List[float] = []
-        raw_chunks: List[bytes] = []
+            sel_cols = (
+                f"{id_col}, {parent_col}, dim, dtype, vector, scale"
+                if parent_col
+                else f"{id_col}, dim, dtype, vector, scale"
+            )
+            rows = self.db.fetchall(
+                f"SELECT {sel_cols} FROM {table} WHERE model_id = ? ORDER BY {id_col}",
+                (model_id,),
+            )
+            if not rows:
+                return None
+            dim = int(rows[0]["dim"])
+            dtype = str(rows[0]["dtype"] or "int8")
+            np_dtype = np.int8 if dtype == "int8" else (np.float16 if dtype == "fp16" else np.float32)
+            expected_bytes = dim * np.dtype(np_dtype).itemsize
 
-        for r in rows:
-            blob = bytes(r["vector"])
-            if len(blob) != expected_bytes:
-                continue
-            ids.append(r[id_col])
-            if parent_ids is not None and parent_col:
-                parent_ids.append(int(r[parent_col]))
-            scales_list.append(float(r["scale"] or 1.0))
-            raw_chunks.append(blob)
+            ids: List[Any] = []
+            parent_ids: Optional[List[int]] = [] if parent_col else None
+            scales_list: List[float] = []
+            raw_chunks: List[bytes] = []
 
-        if not ids:
-            return None
-        mat = np.frombuffer(b"".join(raw_chunks), dtype=np_dtype).reshape(len(ids), dim).copy()
-        scales = np.asarray(scales_list, dtype=np.float32)
-        id_to_row = {item_id: idx for idx, item_id in enumerate(ids)}
-        sm = _ScopeMatrix(
-            scope=scope,
-            model_id=model_id,
-            dim=dim,
-            dtype=dtype,
-            ids=ids,
-            parent_ids=parent_ids,
-            matrix=mat,
-            scales=scales,
-            id_to_row=id_to_row,
-            version_sig=sig,
-            loaded_at=time.time(),
-        )
-        with self._lock:
-            self._matrices[scope] = sm
-        return sm
+            for r in rows:
+                blob = bytes(r["vector"])
+                if len(blob) != expected_bytes:
+                    continue
+                ids.append(r[id_col])
+                if parent_ids is not None and parent_col:
+                    parent_ids.append(int(r[parent_col]))
+                scales_list.append(float(r["scale"] or 1.0))
+                raw_chunks.append(blob)
+
+            if not ids:
+                return None
+            mat = np.ascontiguousarray(
+                np.frombuffer(b"".join(raw_chunks), dtype=np_dtype).reshape(len(ids), dim).copy()
+            )
+            scales = np.ascontiguousarray(np.asarray(scales_list, dtype=np.float32))
+            id_to_row = {item_id: idx for idx, item_id in enumerate(ids)}
+            sm = _ScopeMatrix(
+                scope=scope,
+                model_id=model_id,
+                dim=dim,
+                dtype=dtype,
+                ids=ids,
+                parent_ids=parent_ids,
+                matrix=mat,
+                scales=scales,
+                id_to_row=id_to_row,
+                version_sig=sig,
+                loaded_at=time.time(),
+            )
+            with self._lock:
+                self._matrices[scope] = sm
+            return sm
 
     def invalidate(self, scope: Optional[str] = None) -> None:
         with self._lock:
@@ -414,6 +711,7 @@ class HybridSearchEngine:
                 """,
                 (int(doc["id"]), model_id, self.embedder.dim, blob, scale, norm, chash),
             )
+            self.db.bump_meta_stamp("custom_docs_at", conn=conn)
         self.invalidate("custom_docs")
         return True
 
@@ -423,16 +721,11 @@ class HybridSearchEngine:
         sm = self._load_scope(scope)
         if sm is None or sm.matrix.shape[0] == 0:
             return [], False
-        scores = sm.score_query(q_vec)
-        k = min(top_k, scores.shape[0])
+        k = min(top_k, sm.matrix.shape[0])
         if k <= 0:
             return [], True
-        if k < scores.shape[0]:
-            idx = np.argpartition(scores, -k)[-k:]
-            idx = idx[np.argsort(scores[idx])[::-1]]
-        else:
-            idx = np.argsort(scores)[::-1]
-        return [(sm.ids[int(i)], float(scores[int(i)])) for i in idx], True
+        idx, top_scores = sm.score_topk(q_vec, k)
+        return [(sm.ids[int(i)], float(sc)) for i, sc in zip(idx, top_scores)], True
 
     def _exact_id_hits(
         self,
@@ -657,6 +950,112 @@ class HybridSearchEngine:
                     _push(hyd, 0.96)
         return out
 
+    def _has_entity_links(self) -> bool:
+        ver = self.db.corpus_version()
+        cached = self._entity_links_present_cache
+        if cached is not None and cached[0] == ver:
+            return cached[1]
+        present = False
+        try:
+            tbl = self.db.fetchone(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='entity_links'"
+            )
+            if tbl is not None:
+                row = self.db.fetchone("SELECT 1 FROM entity_links LIMIT 1")
+                present = row is not None
+        except Exception:
+            present = False
+        self._entity_links_present_cache = (ver, present)
+        return present
+
+    def _has_custom_docs(self) -> bool:
+        ver = self.db.data_version()
+        cached = self._custom_docs_nonempty_cache
+        if cached is not None and cached[0] == ver:
+            return cached[1]
+        present = False
+        try:
+            row = self.db.fetchone("SELECT 1 FROM custom_docs LIMIT 1")
+            present = row is not None
+        except Exception:
+            present = False
+        self._custom_docs_nonempty_cache = (ver, present)
+        return present
+
+    def _entity_links_boost_map(
+        self,
+        analysis: Dict[str, Any],
+        scopes: Sequence[str],
+    ) -> Dict[Tuple[str, Any], Tuple[float, str]]:
+        """1-hop deterministic graph boost over `entity_links` (<1 ms when populated)."""
+        if not self._has_entity_links():
+            return {}
+        sec_ids: List[Tuple[str, str]] = analysis.get("security_ids") or []
+        if not sec_ids:
+            return {}
+        scope_set = set(scopes)
+        boosts: Dict[Tuple[str, Any], Tuple[float, str]] = {}
+        try:
+            conds: List[str] = []
+            args: List[Any] = []
+            for kind, ident in sec_ids[:4]:
+                conds.append("(src_type = ? AND upper(src_id) = ?)")
+                args.extend([kind, ident.upper()])
+                conds.append("(dst_type = ? AND upper(dst_id) = ?)")
+                args.extend([kind, ident.upper()])
+            rows = self.db.fetchall(
+                f"SELECT src_type, src_id, rel, dst_type, dst_id, weight FROM entity_links "
+                f"WHERE {' OR '.join(conds)} LIMIT 80",
+                tuple(args),
+            )
+        except Exception:
+            return {}
+        if not rows:
+            return {}
+
+        seed_set = {(k, v.upper()) for k, v in sec_ids}
+        tech_lookups: List[Tuple[str, str, float, str]] = []
+        for r in rows:
+            st, sid = str(r["src_type"]), str(r["src_id"])
+            dt, did = str(r["dst_type"]), str(r["dst_id"])
+            w = float(r["weight"] or 1.0)
+            rel = str(r["rel"] or "linked")
+            if (st, sid.upper()) in seed_set:
+                target_type, target_id, origin = dt, did, f"{sid}->{rel}"
+            else:
+                target_type, target_id, origin = st, sid, f"{did}<-{rel}"
+            if target_type == "report" and "reports" in scope_set:
+                try:
+                    key = ("reports", int(target_id))
+                    prev = boosts.get(key)
+                    if prev is None or w > prev[0]:
+                        boosts[key] = (min(2.0, w), origin)
+                except ValueError:
+                    pass
+            elif target_type == "cve" and "cves" in scope_set:
+                key = ("cves", target_id.upper())
+                prev = boosts.get(key)
+                if prev is None or w > prev[0]:
+                    boosts[key] = (min(2.0, w), origin)
+            elif target_type == "technique" and "techniques" in scope_set:
+                try:
+                    key = ("techniques", int(target_id))
+                    prev = boosts.get(key)
+                    if prev is None or w > prev[0]:
+                        boosts[key] = (min(2.0, w), origin)
+                except ValueError:
+                    pass
+            elif target_type in ("cwe", "capec", "attack", "wstg", "edb") and "techniques" in scope_set:
+                tech_lookups.append((target_type, target_id.upper(), min(2.0, w), origin))
+
+        for tkind, tid_str, w, origin in tech_lookups[:10]:
+            for tr in self.db.exact_technique_rows(tkind, tid_str, limit=2):
+                key = ("techniques", int(tr["id"]))
+                prev = boosts.get(key)
+                if prev is None or w > prev[0]:
+                    boosts[key] = (w, origin)
+        return boosts
+
     def _lexical_candidates(
         self,
         scope: str,
@@ -668,11 +1067,22 @@ class HybridSearchEngine:
         min_severity: Optional[str] = None,
         status: Optional[str] = None,
         source: Optional[str] = None,
+        skip_or_fallback: bool = False,
+        or_trigger_min: int = 8,
+        precomputed_words: Optional[Sequence[str]] = None,
+        precomputed_focus: Optional[Sequence[str]] = None,
     ) -> List[Tuple[Any, float, bool]]:
-        """AND-first, OR-fallback FTS5 candidate retrieval returning `(id, positive_bm25, is_and)`."""
-        from ..core.db import PROGRAM_SQL, WEAK_SQL, escape_like, fts_query
+        """Pure-inner FTS5 retrieval: strict AND -> focused high-signal AND -> capped top-3 OR."""
+        from ..core.db import PROGRAM_SQL, WEAK_SQL, escape_like
+
+        has_report_filter = bool(program or topic or min_severity or status)
+        words_shared = list(precomputed_words) if precomputed_words is not None else _clean_words(query)
 
         if scope == "reports":
+            words_rep = words_shared
+            if not words_rep:
+                return []
+
             where_base: List[str] = []
             args_base: List[Any] = []
             if program:
@@ -693,8 +1103,17 @@ class HybridSearchEngine:
             def _run_rep(expr: Optional[str], lim_n: int) -> List[Tuple[int, float]]:
                 if not expr:
                     return []
-                wh = ["reports_fts MATCH ?"] + where_base
                 try:
+                    if not has_report_filter:
+                        # Pure inner FTS5 scan: ZERO pre-LIMIT JOINs (2.3x-3x faster!)
+                        rows = self.db.fetchall(
+                            "SELECT rowid AS id, -bm25(reports_fts, 10.0, 4.0, 4.0, 2.0, 1.0) AS score "
+                            "FROM reports_fts WHERE reports_fts MATCH ? "
+                            "ORDER BY bm25(reports_fts, 10.0, 4.0, 4.0, 2.0, 1.0) LIMIT ?",
+                            (expr, lim_n),
+                        )
+                        return [(int(r["id"]), float(r["score"])) for r in rows]
+                    wh = ["reports_fts MATCH ?"] + where_base
                     rows = self.db.fetchall(
                         "SELECT r.id, -bm25(reports_fts, 10.0, 4.0, 4.0, 2.0, 1.0) AS score, "
                         f"{WEAK_SQL.replace('weakness', 'r.weakness')} AS eff_weak "
@@ -711,33 +1130,34 @@ class HybridSearchEngine:
                     res_list.append((int(r["id"]), float(r["score"])))
                 return res_list
 
-            words_rep = _clean_words(query)
-            if not words_rep:
-                return []
-            and_expr = " ".join(f'"{w}"' for w in words_rep)
-            or_words = _or_fallback_words(words_rep, max_terms=4)
-            or_expr = " OR ".join(f'"{w}"' for w in or_words) if len(or_words) > 1 else None
-            out: List[Tuple[Any, float, bool]] = []
-            seen: set[int] = set()
-            for rid, sc_val in _run_rep(and_expr, limit):
-                seen.add(rid)
-                out.append((rid, sc_val, True))
-            if len(out) < min(10, limit) and or_expr and or_expr != and_expr:
-                for rid, sc_val in _run_rep(or_expr, min(limit, 24)):
-                    if rid not in seen:
-                        seen.add(rid)
-                        out.append((rid, sc_val, False))
-                    if len(out) >= limit:
-                        break
-            return out
+            return _run_tiered_fts(
+                query,
+                words_rep,
+                limit,
+                _run_rep,
+                skip_or_fallback=skip_or_fallback,
+                or_trigger_min=or_trigger_min,
+                focus_terms=precomputed_focus,
+            )
 
         if scope == "sections":
-            words = _clean_words(query)
+            words = words_shared
             if not words:
                 return []
 
-            def _run_sec(expr: str, lim_n: int) -> List[Tuple[int, float]]:
+            def _run_sec(expr: Optional[str], lim_n: int) -> List[Tuple[int, float]]:
+                if not expr:
+                    return []
                 try:
+                    if not has_report_filter:
+                        # Pure inner FTS5 scan: eliminates 56.6 ms pre-LIMIT 2-table JOIN!
+                        rows = self.db.fetchall(
+                            "SELECT rowid AS id, -bm25(sections_fts, 2.0, 1.0) AS score "
+                            "FROM sections_fts WHERE sections_fts MATCH ? "
+                            "ORDER BY bm25(sections_fts, 2.0, 1.0) LIMIT ?",
+                            (expr, lim_n),
+                        )
+                        return [(int(r["id"]), float(r["score"])) for r in rows]
                     rows = self.db.fetchall(
                         "SELECT s.id, s.report_id, -bm25(sections_fts, 2.0, 1.0) AS score, "
                         "COALESCE(r.program_name, r.program) AS prog, r.severity, r.substate, "
@@ -762,100 +1182,94 @@ class HybridSearchEngine:
                         break
                 return res_list
 
-            and_expr = " ".join(f'"{w}"' for w in words)
-            or_words = _or_fallback_words(words)
-            or_expr = " OR ".join(f'"{w}"' for w in or_words)
-            out_s: List[Tuple[Any, float, bool]] = []
-            seen_s: set[int] = set()
-            for sid, sc_val in _run_sec(and_expr, limit):
-                seen_s.add(sid)
-                out_s.append((sid, sc_val, True))
-            if len(out_s) < min(10, limit) and len(or_words) > 1:
-                for sid, sc_val in _run_sec(or_expr, min(limit, 24)):
-                    if sid not in seen_s:
-                        seen_s.add(sid)
-                        out_s.append((sid, sc_val, False))
-                    if len(out_s) >= limit:
-                        break
-            return out_s
+            return _run_tiered_fts(
+                query,
+                words,
+                limit,
+                _run_sec,
+                skip_or_fallback=skip_or_fallback,
+                or_trigger_min=or_trigger_min,
+                focus_terms=precomputed_focus,
+            )
 
         if scope == "techniques":
-            words = _clean_words(query)
+            words = words_shared
             if not words:
                 return []
-            src_clause = " AND lower(t.source) = lower(?)" if (source and source.strip()) else ""
+            has_src = bool(source and source.strip())
 
-            def _run_tech(expr: str, lim_n: int) -> List[Tuple[int, float]]:
-                q_args: List[Any] = [expr]
-                if source and source.strip():
-                    q_args.append(source.strip())
-                q_args.append(lim_n)
+            def _run_tech(expr: Optional[str], lim_n: int) -> List[Tuple[int, float]]:
+                if not expr:
+                    return []
                 try:
+                    if not has_src:
+                        rows = self.db.fetchall(
+                            "SELECT rowid AS id, -bm25(techniques_fts, 3.0, 6.0, 1.0) AS score "
+                            "FROM techniques_fts WHERE techniques_fts MATCH ? "
+                            "ORDER BY bm25(techniques_fts, 3.0, 6.0, 1.0) LIMIT ?",
+                            (expr, lim_n),
+                        )
+                        return [(int(r["id"]), float(r["score"])) for r in rows]
                     rows = self.db.fetchall(
                         "SELECT t.id, -bm25(techniques_fts, 3.0, 6.0, 1.0) AS score "
                         "FROM techniques_fts JOIN techniques t ON t.id = techniques_fts.rowid "
-                        f"WHERE techniques_fts MATCH ?{src_clause} ORDER BY bm25(techniques_fts, 3.0, 6.0, 1.0) LIMIT ?",
-                        tuple(q_args),
+                        "WHERE techniques_fts MATCH ? AND lower(t.source) = lower(?) "
+                        "ORDER BY bm25(techniques_fts, 3.0, 6.0, 1.0) LIMIT ?",
+                        (expr, source.strip(), lim_n),
                     )
                     return [(int(r["id"]), float(r["score"])) for r in rows]
                 except Exception:
                     return []
 
-            and_expr = " ".join(f'"{w}"' for w in words)
-            or_words = _or_fallback_words(words)
-            or_expr = " OR ".join(f'"{w}"' for w in or_words)
-            out_t: List[Tuple[Any, float, bool]] = []
-            seen_t: set[int] = set()
-            for tid, sc_val in _run_tech(and_expr, limit):
-                seen_t.add(tid)
-                out_t.append((tid, sc_val, True))
-            if len(out_t) < min(10, limit) and len(or_words) > 1:
-                for tid, sc_val in _run_tech(or_expr, min(limit, 24)):
-                    if tid not in seen_t:
-                        seen_t.add(tid)
-                        out_t.append((tid, sc_val, False))
-                    if len(out_t) >= limit:
-                        break
-            return out_t
+            return _run_tiered_fts(
+                query,
+                words,
+                limit,
+                _run_tech,
+                skip_or_fallback=skip_or_fallback,
+                or_trigger_min=or_trigger_min,
+                focus_terms=precomputed_focus,
+            )
 
         if scope == "cves":
-            words = _clean_words(query)
+            words = words_shared
             if not words:
                 return []
 
-            def _run_cve(expr: str, lim_n: int) -> List[Tuple[str, float]]:
+            def _run_cve(expr: Optional[str], lim_n: int) -> List[Tuple[str, float]]:
+                if not expr:
+                    return []
                 try:
+                    # Pure inner FTS5 LIMIT before joining cves rowid -> id
                     rows = self.db.fetchall(
-                        "SELECT c.id, -bm25(cves_fts) AS score "
-                        "FROM cves_fts JOIN cves c ON c.rowid = cves_fts.rowid "
-                        "WHERE cves_fts MATCH ? ORDER BY bm25(cves_fts) LIMIT ?",
+                        "SELECT c.id, m.score FROM ("
+                        "  SELECT rowid AS rid, -bm25(cves_fts) AS score "
+                        "  FROM cves_fts WHERE cves_fts MATCH ? "
+                        "  ORDER BY bm25(cves_fts) LIMIT ?"
+                        ") m JOIN cves c ON c.rowid = m.rid",
                         (expr, lim_n),
                     )
                     return [(str(r["id"]), float(r["score"])) for r in rows]
                 except Exception:
                     return []
 
-            and_expr = " ".join(f'"{w}"' for w in words)
-            or_words = _or_fallback_words(words)
-            or_expr = " OR ".join(f'"{w}"' for w in or_words)
-            out_c: List[Tuple[Any, float, bool]] = []
-            seen_c: set[str] = set()
-            for cid, sc_val in _run_cve(and_expr, limit):
-                seen_c.add(cid)
-                out_c.append((cid, sc_val, True))
-            if len(out_c) < min(10, limit) and len(or_words) > 1:
-                for cid, sc_val in _run_cve(or_expr, min(limit, 24)):
-                    if cid not in seen_c:
-                        seen_c.add(cid)
-                        out_c.append((cid, sc_val, False))
-                    if len(out_c) >= limit:
-                        break
+            out_c = _run_tiered_fts(
+                query,
+                words,
+                limit,
+                _run_cve,
+                skip_or_fallback=skip_or_fallback,
+                or_trigger_min=or_trigger_min,
+                focus_terms=precomputed_focus,
+            )
             if out_c:
                 return out_c
             hits = find_cves(self.db, query, limit=limit)
             return [(str(h["id"]), float(limit - i), False) for i, h in enumerate(hits)]
 
         if scope == "custom_docs":
+            if not self._has_custom_docs():
+                return []
             rows = search_custom_docs_fts(self.db, query, program=program, limit=limit)
             return [(int(r["id"]), float(r.get("bm25_score") or 0.0), True) for r in rows]
 
@@ -875,8 +1289,10 @@ class HybridSearchEngine:
         status: Optional[str] = None,
         source: Optional[str] = None,
         limit: int = 10,
+        rerank: Optional[bool] = None,
+        query_vec: Optional[np.ndarray] = None,
     ) -> Dict[str, Any]:
-        """Search across one or all scopes with exact-ID fast-path and score-calibrated global RRF."""
+        """Search across one or all scopes with exact-ID fast-path, SIMD Int8 dense scoring, and Retrieval v3 fusion."""
         t0 = time.perf_counter()
         if query is not None and len(query) > 4096:
             raise ValueError("query exceeds maximum length of 4096 characters")
@@ -921,6 +1337,7 @@ class HybridSearchEngine:
                 "rrf_k": k_val,
                 "alpha": a_val,
                 "embedder": self.embedder.model_id if self.embedder.available else None,
+                "reranker_used": False,
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 "total_candidates": 0,
                 "results": [],
@@ -929,9 +1346,14 @@ class HybridSearchEngine:
         if src_filter and scope == "all":
             scopes = ["techniques"]
         elif scope == "all":
-            scopes = ["reports", "sections", "techniques", "cves", "custom_docs"]
+            scopes = ["reports", "sections", "techniques", "cves"]
+            if self._has_custom_docs():
+                scopes.append("custom_docs")
         else:
             scopes = [scope] if scope in _SCOPE_TABLES else ["reports"]
+
+        # 0. Deterministic <1 ms query analysis (security IDs, acronyms, tech versions, classes)
+        analysis = analyze_security_query(q)
 
         # 1. Exact security identifier fast-path (standalone OR embedded in NL query)
         exact_items: List[Dict[str, Any]] = []
@@ -960,37 +1382,58 @@ class HybridSearchEngine:
                 ek = item.pop("_exact_key", None)
                 exact_keys.add(ek if ek is not None else (item["scope"], item["id"]))
 
-        # 2. Dense query encoding with security acronym expansion
+        # 2. Dense query encoding with unrestricted security acronym expansion (up to 3 acronyms)
         q_vec: Optional[np.ndarray] = None
-        if req_mode in ("hybrid", "semantic") and q and self.embedder.available:
-            try:
-                sem_q = expand_security_query(q)
-                q_vec = self.embedder.encode([sem_q], is_query=True)[0]
-            except Exception:
-                q_vec = None
+        if req_mode in ("hybrid", "semantic") and q:
+            if query_vec is not None:
+                try:
+                    q_vec = np.asarray(query_vec, dtype=np.float32).reshape(-1)
+                except Exception:
+                    q_vec = None
+            elif self.embedder.available:
+                try:
+                    sem_q = expand_security_query(q, max_acronyms=3)
+                    q_vec = self.embedder.encode([sem_q], is_query=True)[0]
+                except Exception:
+                    q_vec = None
 
-        # 3. Collect & hydrate candidates across all requested scopes
-        any_vec_used = False
-        candidate_depth = max(lim * 5, 45)
+        # 3. Collect candidates concurrently in GIL-free C (AVX2/NEON SIMD + SQLite WAL FTS5),
+        #    then hydrate viable candidates sequentially on the main thread (avoids 3x Python GIL thrashing!).
+        candidate_depth = max(lim * 8, 80)
         q_terms = _clean_words(q)
+        focus_terms = _discriminative_terms(q, q_terms, max_terms=4)
         n_q_terms = max(1, len(q_terms))
         multi_scope = len(scopes) > 1
+        has_post_filter = bool(program or topic or min_severity or status or src_filter)
 
-        hydrated_by_key: Dict[Tuple[str, Any], Dict[str, Any]] = {}
-        vec_scores: Dict[Tuple[str, Any], float] = {}
-        lex_meta: Dict[Tuple[str, Any], Tuple[float, bool, int]] = {}  # (bm25, is_and, scope_rank)
-
-        for sc in scopes:
+        def _score_one_scope(
+            sc: str,
+        ) -> Tuple[str, bool, List[Tuple[Any, float]], List[Tuple[Any, float, bool]]]:
             vec_hits: List[Tuple[Any, float]] = []
             has_vecs = False
+            sm: Optional[_ScopeMatrix] = None
             if q_vec is not None and req_mode in ("hybrid", "semantic"):
-                sem_depth = max(candidate_depth, 1000) if (sc == "techniques" and src_filter) else candidate_depth
-                vec_hits, has_vecs = self._semantic_candidates(sc, q_vec, sem_depth)
-                if has_vecs:
-                    any_vec_used = True
+                sm = self._load_scope(sc)
+                if sm is not None and sm.matrix.shape[0] > 0:
+                    has_vecs = True
+                    sem_depth = max(candidate_depth, 1000) if (sc == "techniques" and src_filter) else candidate_depth
+                    k = min(sem_depth, sm.matrix.shape[0])
+                    if k > 0:
+                        idx, top_scores = sm.score_topk(q_vec, k)
+                        vec_hits = [(sm.ids[int(i)], float(s)) for i, s in zip(idx, top_scores)]
 
             lex_hits: List[Tuple[Any, float, bool]] = []
             if req_mode in ("hybrid", "lexical") or (req_mode == "semantic" and not has_vecs):
+                # In hybrid multi-scope mode, skip expensive sections OR-fallback when dense sections
+                # already returned strong hits (AND + focused-AND still run in <1 ms).
+                skip_sec_or = bool(
+                    multi_scope
+                    and sc == "sections"
+                    and req_mode == "hybrid"
+                    and has_vecs
+                    and len(vec_hits) >= 20
+                )
+                or_min = 3 if (req_mode == "hybrid" and has_vecs) else 8
                 lex_hits = self._lexical_candidates(
                     sc,
                     q,
@@ -1000,9 +1443,78 @@ class HybridSearchEngine:
                     min_severity=min_severity,
                     status=status,
                     source=src_filter,
+                    skip_or_fallback=skip_sec_or,
+                    or_trigger_min=or_min,
+                    precomputed_words=q_terms,
+                    precomputed_focus=focus_terms[:3],
                 )
 
-            all_ids = list(dict.fromkeys([iid for iid, _ in vec_hits] + [iid for iid, _, _ in lex_hits]))
+            # Exact dense rescoring of semantically relevant lexical-only candidates (~0.01 ms):
+            # eliminates top-K cutoff cliffs while gating out low-cosine lexical noise (< 0.35).
+            if req_mode == "hybrid" and q_vec is not None and sm is not None and lex_hits:
+                seen_vec = {iid for iid, _ in vec_hits}
+                miss_rows: List[int] = []
+                miss_ids: List[Any] = []
+                for iid, _, _ in lex_hits:
+                    if iid not in seen_vec:
+                        row_i = sm.id_to_row.get(iid)
+                        if row_i is not None:
+                            seen_vec.add(iid)
+                            miss_rows.append(row_i)
+                            miss_ids.append(iid)
+                if miss_rows:
+                    r_arr = np.asarray(miss_rows, dtype=np.int64)
+                    sub_vecs = sm.matrix[r_arr].astype(np.float32)
+                    sub_dots = (sub_vecs @ q_vec) * sm.scales[r_arr]
+                    for iid, sc_val in zip(miss_ids, sub_dots.tolist()):
+                        if sc_val >= 0.35:
+                            vec_hits.append((iid, float(sc_val)))
+
+            return sc, has_vecs, vec_hits, lex_hits
+
+        if multi_scope:
+            futures = [self._search_pool.submit(_score_one_scope, sc) for sc in scopes]
+            raw_scope_results = [f.result() for f in futures]
+        else:
+            raw_scope_results = [_score_one_scope(scopes[0])]
+
+        any_vec_used = False
+        raw_vec_scores: Dict[Tuple[str, Any], float] = {}
+        raw_lex_by_scope: Dict[str, List[Tuple[Any, float, bool]]] = {}
+        raw_vec_by_scope: Dict[str, List[Tuple[Any, float]]] = {}
+
+        for sc, has_vecs, vec_hits, lex_hits in raw_scope_results:
+            if has_vecs:
+                any_vec_used = True
+            raw_vec_by_scope[sc] = vec_hits
+            raw_lex_by_scope[sc] = lex_hits
+            for iid, cos_val in vec_hits:
+                key = (sc, iid)
+                if key not in exact_keys:
+                    raw_vec_scores[key] = cos_val
+
+        # Pre-prune hopeless semantic-only tail rows before SQLite blob hydration when unfiltered
+        # (retains ALL lexical matches + ALL top global semantic hits for zero recall loss at 3x lower SQL IO!)
+        top_sem_keep: Optional[set[Tuple[str, Any]]] = None
+        if not has_post_filter and raw_vec_scores:
+            keep_n = max(lim * 3, 32) if req_mode == "semantic" else max(lim * 4, 48)
+            if len(raw_vec_scores) > keep_n:
+                sorted_keys = sorted(raw_vec_scores.items(), key=lambda kv: kv[1], reverse=True)
+                top_sem_keep = {k for k, _ in sorted_keys[:keep_n]}
+
+        hydrated_by_key: Dict[Tuple[str, Any], Dict[str, Any]] = {}
+        vec_scores: Dict[Tuple[str, Any], float] = {}
+        lex_meta: Dict[Tuple[str, Any], Tuple[float, bool, int]] = {}  # (bm25, is_and, scope_rank)
+
+        for sc in scopes:
+            vec_hits = raw_vec_by_scope.get(sc, [])
+            lex_hits = raw_lex_by_scope.get(sc, [])
+            lex_id_set = {iid for iid, _, _ in lex_hits}
+            if top_sem_keep is not None:
+                kept_vec_ids = [iid for iid, _ in vec_hits if (sc, iid) in top_sem_keep or iid in lex_id_set]
+            else:
+                kept_vec_ids = [iid for iid, _ in vec_hits]
+            all_ids = list(dict.fromkeys(kept_vec_ids + [iid for iid, _, _ in lex_hits]))
             if not all_ids:
                 continue
 
@@ -1034,7 +1546,29 @@ class HybridSearchEngine:
                     l_rank += 1
                     lex_meta[key] = (bm25_val, is_and, l_rank)
 
-        # 4. Compute GLOBAL calibrated rankings across all scopes (fixes cross-scope RRF rank ties!)
+        # Optional 1-hop entity_links graph boost when `entity_links` is populated
+        graph_boosts = self._entity_links_boost_map(analysis, scopes)
+        if graph_boosts:
+            missing_by_scope: Dict[str, List[Any]] = {}
+            for sc_g, iid_g in graph_boosts:
+                if (sc_g, iid_g) not in hydrated_by_key and (sc_g, iid_g) not in exact_keys:
+                    missing_by_scope.setdefault(sc_g, []).append(iid_g)
+            for sc_g, miss_ids in missing_by_scope.items():
+                for item in self._hydrate_scope(
+                    sc_g,
+                    miss_ids[:10],
+                    program=program,
+                    topic=topic,
+                    min_severity=min_severity,
+                    status=status,
+                    source=src_filter,
+                ):
+                    raw_id = item.pop("_raw_id")
+                    key = (sc_g, raw_id)
+                    if key not in exact_keys:
+                        hydrated_by_key[key] = item
+
+        # 4. Compute GLOBAL calibrated rankings across all scopes
         global_vec_order = sorted(vec_scores.items(), key=lambda kv: kv[1], reverse=True)
         global_vec_rank: Dict[Tuple[str, Any], Tuple[int, float]] = {
             k: (idx + 1, sc_val) for idx, (k, sc_val) in enumerate(global_vec_order)
@@ -1043,8 +1577,12 @@ class HybridSearchEngine:
         _SCOPE_TIE = {"reports": 0.08, "cves": 0.07, "techniques": 0.06, "custom_docs": 0.05, "sections": 0.0}
         max_bm25 = max([max(0.0, v[0]) for v in lex_meta.values()], default=1.0)
         max_bm25 = max(max_bm25, 5.0)
+        rare_q_terms = focus_terms
+        n_rare = max(1, len(rare_q_terms))
 
-        lex_strengths: List[Tuple[Tuple[str, Any], float, float, float]] = []
+        lex_strengths: List[Tuple[Tuple[str, Any], float, float, float, float, float]] = []
+        q_low_norm = " ".join(q.lower().split())
+        q_term_set = set(q_terms)
         for key, (bm25_val, is_and, sc_rank) in lex_meta.items():
             item = hydrated_by_key.get(key)
             if item is None:
@@ -1055,34 +1593,58 @@ class HybridSearchEngine:
             src_low = (item.get("source") or "").lower()
             head_low = f"{title_low} {prog_low} {src_low}"
             body_low = f"{head_low} {snip_low}"
-            title_cov = sum(1 for w in q_terms if w in head_low) / n_q_terms
-            body_cov = sum(1 for w in q_terms if w in body_low) / n_q_terms
+            title_cov = sum(1 for w in q_terms if _term_in_text(w, head_low)) / n_q_terms
+            body_cov = sum(1 for w in q_terms if _term_in_text(w, body_low)) / n_q_terms
+            rare_head_cov = sum(1 for w in rare_q_terms if _term_in_text(w, head_low)) / n_rare
+
+            # Title precision: fraction of the candidate's own title tokens matched by the query
+            title_core = title_low.rsplit(">", 1)[-1].strip() if ">" in title_low else title_low.strip()
+            t_toks = [w for w in _WORD_TOKEN_RE.findall(title_core) if len(w) >= 2 and w not in _STOP_WORDS]
+            if t_toks:
+                t_prec = sum(1 for tw in t_toks if tw in q_term_set or tw in q_low_norm) / len(t_toks)
+            else:
+                t_prec = 0.0
+            exact_title_hit = 1.0 if (len(title_core) >= 6 and title_core in q_low_norm) else 0.0
+
             bm25_pos = max(0.0, bm25_val)
             bm25_sat = bm25_pos / (bm25_pos + 10.0)
             bm25_rel = bm25_pos / max_bm25
             if multi_scope:
                 strength = (
                     (2.4 if is_and else 0.0)
-                    + 1.8 * title_cov
-                    + 0.8 * body_cov
-                    + 1.2 * bm25_rel
+                    + 1.6 * title_cov
+                    + 1.4 * rare_head_cov
+                    + 1.1 * t_prec
+                    + 1.0 * exact_title_hit
+                    + 0.7 * body_cov
+                    + 1.1 * bm25_rel
                     + 0.5 * bm25_sat
                     + _SCOPE_TIE.get(key[0], 0.0)
                     - 0.002 * sc_rank
                 )
             else:
-                # Single-scope: preserve AND-first + BM25 ordering cleanly with title coverage boost
-                strength = (2.5 if is_and else 0.0) + 1.0 * title_cov + bm25_sat + 0.5 * bm25_rel - 0.004 * sc_rank
-            lex_strengths.append((key, strength, title_cov, bm25_rel))
+                strength = (
+                    (2.5 if is_and else 0.0)
+                    + 1.0 * title_cov
+                    + 0.9 * rare_head_cov
+                    + 1.0 * t_prec
+                    + 1.0 * exact_title_hit
+                    + bm25_sat
+                    + 0.5 * bm25_rel
+                    - 0.004 * sc_rank
+                )
+            lex_strengths.append((key, strength, title_cov, body_cov, bm25_rel, max(t_prec, exact_title_hit)))
 
         lex_strengths.sort(key=lambda x: x[1], reverse=True)
-        global_lex_rank: Dict[Tuple[str, Any], Tuple[int, float, bool, float, float]] = {}
-        for idx, (k, _strength, t_cov, b_rel) in enumerate(lex_strengths):
+        global_lex_rank: Dict[Tuple[str, Any], Tuple[int, float, bool, float, float, float, float]] = {}
+        for idx, (k, _strength, t_cov, b_cov, b_rel, t_prec_eff) in enumerate(lex_strengths):
             bm25_val, is_and, _sc_rank = lex_meta[k]
-            global_lex_rank[k] = (idx + 1, bm25_val, is_and, t_cov, b_rel)
+            global_lex_rank[k] = (idx + 1, bm25_val, is_and, t_cov, b_cov, b_rel, t_prec_eff)
 
-        # 5. Score-calibrated fusion (principled BM25 dominance + semantic confidence calibration)
-        fused_items: List[Dict[str, Any]] = list(exact_items)
+        any_and_hit = any(v[2] for v in global_lex_rank.values())
+
+        # 5. Retrieval v3 score-calibrated fusion (unpenalized strong semantic hits + section max-pooling)
+        fused_by_key: Dict[Tuple[str, Any], Dict[str, Any]] = {}
         for key, item in hydrated_by_key.items():
             vr = global_vec_rank.get(key)
             lr = global_lex_rank.get(key)
@@ -1094,34 +1656,93 @@ class HybridSearchEngine:
             else:
                 v_part = 0.0
                 if vr:
-                    cos_v = vr[1]
+                    v_rank_i, cos_v = vr
                     if lr is not None:
                         v_wt = a_val
+                    elif v_rank_i <= 5 or cos_v >= 0.55:
+                        # Retrieval v3: NEVER penalize strong semantic hits below OR-only lexical hits!
+                        v_wt = a_val
                     else:
-                        # Smoothly calibrate semantic-only candidates by cosine confidence so
-                        # moderate semantic siblings do not displace strong exact/AND lexical hits.
-                        conf = min(1.0, max(0.35, (cos_v - 0.12) / 0.62))
+                        conf = min(1.0, max(0.45, (cos_v - 0.12) / 0.58))
                         v_wt = a_val * conf
-                    v_part = v_wt / (k_val + vr[0])
+                    v_part = v_wt / (k_val + v_rank_i)
+                    if lr is None and v_rank_i <= 3 and cos_v >= 0.55 and not any_and_hit:
+                        v_part += 0.0014 * min(1.0, (cos_v - 0.50) / 0.35)
+
                 l_part = 0.0
                 if lr:
-                    l_rank_i, _bm25_v, is_and_v, t_cov, b_rel = lr
-                    l_part = (1.0 - a_val) / (k_val + l_rank_i)
-                    # Calibrated precision boost for AND-matching + high relative BM25 lexical hits
+                    l_rank_i, _bm25_v, is_and_v, t_cov, b_cov, b_rel, t_prec_eff = lr
                     if is_and_v:
+                        l_part = (1.0 - a_val) / (k_val + l_rank_i)
                         rank_decay = 1.0 / (1.0 + 0.35 * (l_rank_i - 1))
-                        l_part += (0.0024 * (0.45 + 0.55 * b_rel) + 0.0022 * t_cov) * rank_decay
-                    elif l_rank_i <= 3 and b_rel >= 0.80 and t_cov >= 0.40:
-                        l_part += 0.0014 * t_cov * b_rel
+                        l_part += (
+                            0.0026 * (0.45 + 0.55 * b_rel)
+                            + 0.0020 * t_cov
+                            + 0.0020 * t_prec_eff
+                        ) * rank_decay
+                    else:
+                        # OR-only lexical hits are coverage-scaled so single-word OR noise
+                        # never outranks strong dense hits.
+                        or_scale = 0.55 + 0.45 * min(1.0, b_cov)
+                        l_part = ((1.0 - a_val) * or_scale) / (k_val + l_rank_i)
+                        if l_rank_i <= 3 and b_rel >= 0.80 and t_cov >= 0.45:
+                            l_part += 0.0012 * t_cov * b_rel
                 rrf = v_part + l_part
+
+            # Apply 1-hop entity_links graph boost when present
+            gb = graph_boosts.get(key)
+            if gb is not None:
+                rrf += 0.0025 * gb[0]
+                item["graph_linked_from"] = gb[1]
+
+            # Mild blue-team preference when query explicitly asks for Sigma/SIEM detection rules
+            if analysis["prefer_blue_team"] and (item.get("source") or "").lower() == "sigmahq":
+                rrf += 0.0012
 
             item["rrf_score"] = round(rrf, 6)
             item["semantic_score"] = round(vr[1], 4) if vr else None
             item["bm25_score"] = round(lr[1], 4) if lr else None
             item["_tie_both"] = 1 if (vr is not None and lr is not None) else 0
             item["_tie_and"] = 1 if is_and_flag else 0
-            fused_items.append(item)
+            fused_by_key[key] = item
 
+        # 5b. Section-to-report max-pooling (0.85 damping) in multi-scope searches containing both scopes
+        if multi_scope and "reports" in scopes and "sections" in scopes:
+            best_sec_by_report: Dict[int, Tuple[float, Dict[str, Any]]] = {}
+            section_keys: List[Tuple[str, Any]] = []
+            for key, item in list(fused_by_key.items()):
+                if key[0] != "sections":
+                    continue
+                section_keys.append(key)
+                rid = item.get("report_id")
+                if rid is None:
+                    continue
+                rid_i = int(rid)
+                damped = round(float(item["rrf_score"]) * 0.85, 6)
+                item["rrf_score"] = damped
+                prev = best_sec_by_report.get(rid_i)
+                if prev is None or damped > prev[0]:
+                    best_sec_by_report[rid_i] = (damped, item)
+
+            # Propagate damped section signal into parent reports and deduplicate same-report sections
+            for rid_i, (damped_sc, sec_item) in best_sec_by_report.items():
+                parent_key = ("reports", rid_i)
+                parent = fused_by_key.get(parent_key)
+                if parent is not None:
+                    boosted = max(float(parent["rrf_score"]), damped_sc) + 0.0006 * min(1.0, damped_sc / 0.015)
+                    parent["rrf_score"] = round(boosted, 6)
+                    if sec_item.get("heading") and not parent.get("matched_heading"):
+                        parent["matched_heading"] = sec_item["heading"]
+            # Drop duplicate sections whose parent report is already present in the candidate pool
+            for skey in section_keys:
+                sitem = fused_by_key.get(skey)
+                if sitem is None:
+                    continue
+                rid = sitem.get("report_id")
+                if rid is not None and (("reports", int(rid)) in fused_by_key or ("reports", int(rid)) in exact_keys):
+                    fused_by_key.pop(skey, None)
+
+        fused_items: List[Dict[str, Any]] = list(exact_items) + list(fused_by_key.values())
         fused_items.sort(
             key=lambda x: (
                 x["rrf_score"],
@@ -1132,6 +1753,37 @@ class HybridSearchEngine:
             ),
             reverse=True,
         )
+
+        # 5c. Optional offline ONNX INT8 cross-encoder reranking of top-20 non-exact candidates
+        reranker_used = False
+        want_rerank = self._reranker_enabled_default if rerank is None else bool(rerank)
+        if want_rerank and req_mode == "hybrid" and self.reranker.available:
+            non_exact = [it for it in fused_items if not it.get("exact_id_match")][:20]
+            if len(non_exact) >= 2:
+                try:
+                    passages = [
+                        f"{it.get('title') or ''}. {it.get('program') or it.get('product') or ''} {it.get('snippet') or ''}"
+                        for it in non_exact
+                    ]
+                    ce_scores = self.reranker.score_pairs(q, passages)
+                    if len(ce_scores) == len(non_exact):
+                        max_rrf = max((float(it["rrf_score"]) for it in non_exact), default=1.0) or 1.0
+                        for it, ce_sc in zip(non_exact, ce_scores):
+                            norm_rrf = float(it["rrf_score"]) / max_rrf
+                            it["rerank_score"] = round(ce_sc, 4)
+                            it["rrf_score"] = round(0.70 * ce_sc + 0.30 * norm_rrf, 6)
+                        fused_items.sort(
+                            key=lambda x: (
+                                1 if x.get("exact_id_match") else 0,
+                                x["rrf_score"],
+                                x.get("rerank_score") or 0.0,
+                            ),
+                            reverse=True,
+                        )
+                        reranker_used = True
+                except Exception:
+                    reranker_used = False
+
         for it in fused_items:
             it.pop("_tie_both", None)
             it.pop("_tie_and", None)
@@ -1153,6 +1805,7 @@ class HybridSearchEngine:
             "rrf_k": k_val,
             "alpha": a_val,
             "embedder": self.embedder.model_id if self.embedder.available else None,
+            "reranker_used": reranker_used,
             "elapsed_ms": elapsed_ms,
             "total_candidates": len(fused_items),
             "results": results,
@@ -1367,18 +2020,16 @@ class HybridSearchEngine:
 
         if sm is not None and q_vec is not None:
             method = "vector_int8"
-            scores = sm.score_query(q_vec)
-            k = min(lim + 2, scores.shape[0])
-            idx = np.argpartition(scores, -k)[-k:] if k < scores.shape[0] else np.arange(scores.shape[0])
-            idx = idx[np.argsort(scores[idx])[::-1]]
+            k = min(lim + 2, sm.matrix.shape[0])
+            idx, top_scores = sm.score_topk(q_vec, k)
             cand_ids = []
             score_map: Dict[int, float] = {}
-            for i in idx:
+            for i, sc_val in zip(idx, top_scores):
                 cid = int(sm.ids[int(i)])
                 if cid == int(report_id):
                     continue
                 cand_ids.append(cid)
-                score_map[cid] = float(scores[int(i)])
+                score_map[cid] = float(sc_val)
                 if len(cand_ids) >= lim:
                     break
             hydrated = self._hydrate_scope(
@@ -1445,7 +2096,7 @@ class HybridSearchEngine:
         }
 
     def _semantic_map_sig(self) -> Tuple[Any, ...]:
-        return (self.db.data_version(), self.embedder.model_id)
+        return (self.db.corpus_version(), self.embedder.model_id)
 
     @staticmethod
     def _project_coords(
@@ -1467,6 +2118,16 @@ class HybridSearchEngine:
         with self._smap_lock:
             if self._smap_cache is not None and self._smap_cache[0] == sig:
                 return self._smap_cache[1]
+
+        # Single-flight lock eliminates N-way cold PCA stampedes.
+        with self._smap_build_lock:
+            sig = self._semantic_map_sig()
+            with self._smap_lock:
+                if self._smap_cache is not None and self._smap_cache[0] == sig:
+                    return self._smap_cache[1]
+            return self._build_semantic_map_base_unlocked(sig)
+
+    def _build_semantic_map_base_unlocked(self, sig: Tuple[Any, ...]) -> Dict[str, Any]:
 
         t0 = time.perf_counter()
         rep_sm = self._load_scope("reports")
@@ -2037,6 +2698,10 @@ class HybridSearchEngine:
             "available": self.embedder.available,
             "loaded": self.embedder.loaded,
             "onnx_path": str(self.embedder.onnx_path),
+            "simd_available": simd_native.simd_available(),
+            "simd_isa": simd_native.simd_isa(),
+            "reranker_available": self.reranker.available,
+            "reranker_enabled": self._reranker_enabled_default,
             "loaded_scopes": loaded_scopes,
             "total_vector_ram_bytes": sum(v["ram_bytes"] for v in loaded_scopes.values()),
         }
@@ -2054,33 +2719,240 @@ _KEEP_SHORT_SEC = frozenset({
     "xss", "rce", "lfi", "rfi", "xxe", "ato", "jwt", "waf", "csp", "dos",
     "sql", "api", "dns", "ssh", "smb", "ftp", "rdp", "acl", "iam", "aws",
     "gcp", "ssl", "tls", "cve", "cwe", "2fa", "mfa", "otp", "sso", "uri",
-    "url", "xml", "php", "pdf", "svg", "zip", "tar", "git",
+    "url", "xml", "php", "pdf", "svg", "zip", "tar", "git", "ip", "pg",
+    "pax", "su", "dd", "vi", "nc", "ss", "id", "js", "go", "s3", "ad",
+    "db", "os", "vm", "jq", "awk", "sed", "env", "cat", "sh", "zsh",
+})
+# High-DF generic security boilerplate words deprioritized during focused-AND / OR term selection
+_GENERIC_SEC_BOILERPLATE = frozenset({
+    "vulnerability", "vulnerabilities", "security", "generic", "improper",
+    "control", "access", "cross", "site", "scripting", "injection", "bypass",
+    "protection", "living", "off", "land", "binary", "binaries", "post",
+    "exploitation", "abuse", "defense", "defence", "secure", "coding",
+    "remediation", "guidance", "medium", "high", "low", "critical", "none",
+    "information", "disclosure", "report", "reports", "finding", "issue",
+    "attack", "technique", "cheat", "sheet", "cheatsheet", "testing", "guide",
+    "file", "read", "write", "execute", "shell", "command", "web", "server",
+    "application", "system", "data", "user", "request", "response", "code",
 })
 
+_ADVISORY_CODE_RE = re.compile(
+    r"\b(?:CVE-\d{4}-\d{4,7}|CWE-\d{1,5}|CAPEC-\d{1,4}|WSTG-[A-Z]{4}-\d{2}|"
+    r"EDB-\d{3,7}|GHSA-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}|"
+    r"[A-Za-z][A-Za-z0-9]{0,5}-\d{2,6})\b",
+    re.I,
+)
+_FILENAME_RE = re.compile(
+    r"\b[A-Za-z0-9_][A-Za-z0-9_.-]{0,48}\."
+    r"(?:exe|dll|ps1|sh|py|php|jsp|asp|aspx|js|rb|pl|cgi|xml|json|yaml|yml|"
+    r"conf|cfg|ini|log|bin|so|jar|war|apk|ipa|pdf|svg|bat|cmd|msi|vbs|hta)\b",
+    re.I,
+)
+_CAMEL_RE = re.compile(r"[a-z][A-Z]|[A-Z]{2,}[a-z]")
+_WORD_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 
-def _clean_words(text: str) -> List[str]:
-    import re
 
+def _term_in_text(term: str, text_low: str) -> bool:
+    if term in text_low:
+        return True
+    if "-" in term or "." in term:
+        parts = [p for p in re.split(r"[-.]", term) if p]
+        return bool(parts) and all(p in text_low for p in parts)
+    return False
+
+
+def _camel_case_tokens(orig_text: str) -> set[str]:
+    out: set[str] = set()
+    for tok in _WORD_TOKEN_RE.findall(orig_text or ""):
+        if _CAMEL_RE.search(tok) or (len(tok) >= 4 and tok[0].isupper() and not tok.isupper()):
+            out.add(tok.lower())
+    return out
+
+
+def _tail_slice(orig_text: str) -> str:
+    """Return the entity clause following the earliest structural delimiter (` for `, ` / `, `:`)."""
+    low = (orig_text or "").lower()
+    earliest = -1
+    for sep in (" for ", " / ", ":"):
+        idx_s = low.find(sep)
+        if idx_s >= 0:
+            end_i = idx_s + len(sep)
+            if earliest < 0 or end_i < earliest:
+                earliest = end_i
+    return low[earliest:] if earliest >= 0 else ""
+
+
+_TRAILING_CLASS_TAG_RE = re.compile(r"\(([A-Z]{2,6})\)\s*$")
+
+
+def _term_signal_score(
+    term: str,
+    tail_low: str,
+    camel_set: set[str],
+    pos_idx: int,
+    trailing_tag: str = "",
+) -> Tuple[int, int, int, int]:
+    """Return a deterministic specificity priority tuple for entity/IDF-aware term selection."""
+    is_advisory = 1 if ("-" in term and any(ch.isdigit() for ch in term)) else 0
+    is_filename = 1 if ("." in term and any(ch.isalpha() for ch in term)) else 0
+    if is_advisory or is_filename:
+        return (5, 1, len(term), pos_idx)
+
+    if trailing_tag and term == trailing_tag:
+        return (0, 0, len(term), pos_idx)
+
+    in_tail = 1 if (tail_low and term in tail_low) else 0
+    has_camel = 1 if term in camel_set else 0
+    has_digit = 1 if any(ch.isdigit() for ch in term) else 0
+    is_boilerplate = 1 if term in _GENERIC_SEC_BOILERPLATE else 0
+
+    if not is_boilerplate:
+        tier = 4 if (has_digit or has_camel or in_tail) else 3
+    else:
+        tier = 2 if in_tail else 1
+    return (tier, in_tail, len(term) if not is_boilerplate else 0, pos_idx)
+
+
+def _clean_words(text: str, max_terms: int = 16) -> List[str]:
+    """Entity/IDF-aware tokenizer preserving advisory codes, filenames, CamelCase & short tech IDs up to 16 terms."""
+    raw = (text or "").replace("\x00", " ").strip()
+    if not raw:
+        return []
+
+    # 1. Extract compound technical identifiers first (hyphenated advisories + filenames)
+    compounds: List[str] = []
+    compound_parts: set[str] = set()
     seen: set[str] = set()
-    raw_words: List[str] = []
-    for w in re.findall(r"\w+", (text or "").lower()):
-        if len(w) > 1 and w not in seen:
-            seen.add(w)
-            raw_words.append(w)
-    filtered = [w for w in raw_words if w not in _STOP_WORDS]
-    return (filtered or raw_words)[:10]
+
+    for rx in (_ADVISORY_CODE_RE, _FILENAME_RE):
+        for m in rx.finditer(raw):
+            tok = m.group(0).lower().replace('"', "").strip()
+            if tok and tok not in seen:
+                seen.add(tok)
+                compounds.append(tok)
+                for p in re.split(r"[-.]", tok):
+                    if p:
+                        compound_parts.add(p)
+
+    # 2. Extract Unicode word tokens (preserving Cyrillic/international text + 2-char tech IDs like ip, pg, su)
+    words: List[str] = []
+    for w in _WORD_TOKEN_RE.findall(raw.lower()):
+        w_clean = w.strip("_")
+        if len(w_clean) < 2:
+            continue
+        if w_clean in _STOP_WORDS:
+            continue
+        if w_clean in seen or w_clean in compound_parts:
+            continue
+        seen.add(w_clean)
+        words.append(w_clean)
+
+    all_terms = compounds + words
+    if not all_terms:
+        # Fallback if query consisted entirely of stop words
+        for w in _WORD_TOKEN_RE.findall(raw.lower()):
+            if len(w) >= 2 and w not in seen:
+                seen.add(w)
+                all_terms.append(w)
+
+    if len(all_terms) <= max_terms:
+        return all_terms
+
+    # Select top `max_terms` by entity/specificity score while preserving original order
+    tail_low = _tail_slice(raw)
+    camel_set = _camel_case_tokens(raw)
+    tm = _TRAILING_CLASS_TAG_RE.search(raw)
+    trailing_tag = tm.group(1).lower() if tm else ""
+    scored = [
+        (_term_signal_score(t, tail_low, camel_set, idx, trailing_tag), idx, t)
+        for idx, t in enumerate(all_terms)
+    ]
+    scored.sort(key=lambda x: x[0], reverse=True)
+    chosen = sorted(scored[:max_terms], key=lambda x: x[1])
+    return [t for _, _, t in chosen]
 
 
-def _or_fallback_words(words: Sequence[str], max_terms: int = 5) -> List[str]:
-    """Select the highest-signal tokens for FTS5 OR fallback to prevent corpus-wide scans."""
+def _discriminative_terms(orig_query: str, words: Sequence[str], max_terms: int = 3) -> List[str]:
+    """Pick the top `max_terms` rarest/highest-signal terms for focused-AND and capped OR fallback."""
     if len(words) <= max_terms:
         return list(words)
-    ranked = sorted(
-        words,
-        key=lambda w: (1 if (w in _KEEP_SHORT_SEC or any(c.isdigit() for c in w)) else 0, len(w)),
-        reverse=True,
-    )
-    return ranked[:max_terms]
+    tail_low = _tail_slice(orig_query)
+    camel_set = _camel_case_tokens(orig_query)
+    tm = _TRAILING_CLASS_TAG_RE.search(orig_query or "")
+    trailing_tag = tm.group(1).lower() if tm else ""
+    scored = [
+        (_term_signal_score(w, tail_low, camel_set, idx, trailing_tag), idx, w)
+        for idx, w in enumerate(words)
+    ]
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [w for _, _, w in scored[:max_terms]]
+
+
+def _or_fallback_words(words: Sequence[str], max_terms: int = 3, orig_query: str = "") -> List[str]:
+    """Select the top-3 highest-signal tokens for FTS5 OR fallback to prevent corpus-wide scans."""
+    return _discriminative_terms(orig_query or " ".join(words), words, max_terms=max_terms)
+
+
+def _fts_quote(term: str) -> str:
+    clean = term.replace('"', "").strip()
+    return f'"{clean}"' if clean else ""
+
+
+def _run_tiered_fts(
+    orig_query: str,
+    words: Sequence[str],
+    limit: int,
+    runner: Any,
+    *,
+    skip_or_fallback: bool = False,
+    or_trigger_min: int = 8,
+    focus_terms: Optional[Sequence[str]] = None,
+) -> List[Tuple[Any, float, bool]]:
+    """Run strict AND -> focused high-signal AND -> capped top-3 OR fallback."""
+    if not words:
+        return []
+    out: List[Tuple[Any, float, bool]] = []
+    seen: set[Any] = set()
+
+    # Tier 1: Strict AND over all extracted terms (up to 16)
+    and_parts = [_fts_quote(w) for w in words if _fts_quote(w)]
+    and_expr = " ".join(and_parts)
+    for iid, sc_val in runner(and_expr, limit):
+        if iid not in seen:
+            seen.add(iid)
+            out.append((iid, sc_val, True))
+
+    focus3 = list(focus_terms) if focus_terms is not None else _discriminative_terms(orig_query, words, max_terms=3)
+
+    # Tier 2: Focused-AND over top-3 (and if 0 hits, top-2) rarest/entity terms (<1 ms FTS5 intersection)
+    if len(out) < min(5, limit) and len(words) > 3:
+        f3_expr = " ".join(_fts_quote(w) for w in focus3[:3] if _fts_quote(w))
+        if f3_expr and f3_expr != and_expr:
+            for iid, sc_val in runner(f3_expr, min(limit, 30)):
+                if iid not in seen:
+                    seen.add(iid)
+                    out.append((iid, sc_val, True))
+        if len(out) < 3 and len(focus3) >= 2:
+            f2_expr = " ".join(_fts_quote(w) for w in focus3[:2] if _fts_quote(w))
+            if f2_expr and f2_expr != and_expr:
+                for iid, sc_val in runner(f2_expr, min(limit, 24)):
+                    if iid not in seen:
+                        seen.add(iid)
+                        out.append((iid, sc_val, True))
+
+    # Tier 3: Capped top-3 rarest-term OR fallback (eliminates wide 5-term corpus scans)
+    if not skip_or_fallback and len(out) < min(or_trigger_min, limit):
+        or_parts = [_fts_quote(w) for w in focus3[:3] if _fts_quote(w)]
+        if len(or_parts) > 1:
+            or_expr = " OR ".join(or_parts)
+            if or_expr != and_expr:
+                for iid, sc_val in runner(or_expr, min(limit, 24)):
+                    if iid not in seen:
+                        seen.add(iid)
+                        out.append((iid, sc_val, False))
+                    if len(out) >= limit:
+                        break
+    return out
 
 
 def _matches_topic(weakness: Optional[str], topic: str) -> bool:

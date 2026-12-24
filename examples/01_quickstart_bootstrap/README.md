@@ -1,6 +1,6 @@
 # 01: Quickstart & Bootstrap (Zero to Running in 5 Minutes)
 
-Get **Boresight** verified and running **100% offline** in under five minutes. Everything in this directory runs locally against `data/boresight.db`, `asmie/build/libasmie.so`, and local ONNX/GGUF weights with **zero cloud APIs and zero outbound HTTP traffic**.
+Get **Boresight** verified and running **100% offline** in under five minutes. Everything in this directory runs locally against `data/boresight.db`, ASMIE `v0.4.0` (`libasmie.{so,dylib,dll}`), and local ONNX/GGUF weights with **zero cloud APIs and zero outbound HTTP traffic**.
 
 ---
 
@@ -11,7 +11,7 @@ Before running, Boresight expects the workspace layout below (checked automatica
 | Component | Default Path | Purpose |
 |---|---|---|
 | Python 3.12 Runtime & CLI | `.venv/bin/python`, `.venv/bin/boresight` | Editable Boresight package, SDK, CLI, FastAPI & MCP servers |
-| ASMIE v0.4.0 Bare-Metal Engine | `asmie/build/libasmie.so` | ISO C99 + `x86_64-avx2-fma` LLM engine (KV INT8, ASPX prefix cache, LoRA) |
+| ASMIE v0.4.0 Bare-Metal Engine | `asmie/build/libasmie.{so,dylib,dll}` | ISO C99 + AVX2/NEON/RVV LLM engine (KV INT8, ASPX prefix cache, LoRA) |
 | Local LLM Weights & Tokenizer | `data/models/llm/qwen2.5-coder-3b-instruct-q4_0.gguf` | Local analyst, ReAct planner & RFC 8259 JSON triage model |
 | Offline ONNX INT8 Embedder | `data/models/embedders/all-MiniLM-L6-v2/` | 384-dim sentence embeddings (`model_int8.onnx` + `tokenizer.json`) |
 | Single-File Knowledge Base | `data/boresight.db` | 15,316 H1 reports, 43,082 passages, 10,088 lateral entries (11 sources), 6,354 CVEs, 74,840 Int8 vectors |
@@ -32,7 +32,7 @@ Before running, Boresight expects the workspace layout below (checked automatica
 
 ## 5-Minute Walkthrough
 
-Run all commands from the repository root (`/home/matteo/Development/cyber-asmie`):
+Run all commands from the repository root (`/path/to/boresight`):
 
 ### Step 1: Bootstrap & Health Check (~5 seconds)
 

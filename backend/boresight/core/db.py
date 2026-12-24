@@ -5,13 +5,18 @@ STRICT OFFLINE INVARIANT: This module performs ZERO outbound network requests.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import random
 import re
 import sqlite3
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
@@ -99,11 +104,229 @@ WSTG_CATEGORY_TOPIC: Dict[str, str] = {
 
 _V3_INDEXES: Tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS reports_bounty ON reports(bounty DESC, votes DESC)",
+    "CREATE INDEX IF NOT EXISTS reports_weakness_eff ON reports(COALESCE(weakness, NULLIF(weakness_guess, '')))",
     "CREATE INDEX IF NOT EXISTS techniques_source_lower ON techniques(lower(source))",
     "CREATE INDEX IF NOT EXISTS cves_product_lower ON cves(lower(product))",
     "CREATE INDEX IF NOT EXISTS cves_vendor_lower ON cves(lower(vendor))",
+    "CREATE INDEX IF NOT EXISTS cves_kev_epss ON cves(kev DESC, epss DESC)",
     "CREATE INDEX IF NOT EXISTS tool_receipts_caller ON tool_receipts(caller, id DESC)",
+    "CREATE INDEX IF NOT EXISTS tool_receipts_key_id ON tool_receipts(key_id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS sections_report_seq_uniq ON sections(report_id, seq)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS techniques_source_key ON techniques(source_key) WHERE source_key IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS entity_links_src ON entity_links(src_type, src_id)",
+    "CREATE INDEX IF NOT EXISTS entity_links_dst ON entity_links(dst_type, dst_id)",
+    "CREATE INDEX IF NOT EXISTS entity_links_rel ON entity_links(rel, src_type, dst_type)",
+    "CREATE INDEX IF NOT EXISTS osv_adv_eco_pkg ON osv_advisories(lower(ecosystem), lower(package))",
+    "CREATE INDEX IF NOT EXISTS osv_adv_pkg ON osv_advisories(lower(package))",
+    "CREATE INDEX IF NOT EXISTS engagements_status ON engagements(status, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS engagement_artifacts_slug ON engagement_artifacts(engagement_slug, id DESC)",
 )
+
+_STATE_SCHEMA_SQL = """
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 15000;
+
+CREATE TABLE IF NOT EXISTS agent_sessions (
+  id               TEXT PRIMARY KEY,
+  title            TEXT,
+  mode             TEXT NOT NULL DEFAULT 'agent',
+  program          TEXT,
+  model_id         TEXT,
+  lora_id          TEXT,
+  system_hash      TEXT,
+  status           TEXT NOT NULL DEFAULT 'active',
+  total_tokens_in  INTEGER NOT NULL DEFAULT 0,
+  total_tokens_out INTEGER NOT NULL DEFAULT 0,
+  created_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  updated_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS agent_sessions_updated ON agent_sessions(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS agent_messages (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id     TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+  turn_index     INTEGER NOT NULL,
+  role           TEXT NOT NULL,
+  content        TEXT NOT NULL,
+  tool_name      TEXT,
+  tool_call_id   TEXT,
+  citations_json TEXT,
+  tokens         INTEGER NOT NULL DEFAULT 0,
+  latency_ms     INTEGER,
+  tok_per_sec    REAL,
+  created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS agent_messages_session ON agent_messages(session_id, turn_index);
+
+CREATE TABLE IF NOT EXISTS tool_receipts (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  receipt_id        TEXT UNIQUE NOT NULL,
+  session_id        TEXT REFERENCES agent_sessions(id) ON DELETE SET NULL,
+  message_id        INTEGER REFERENCES agent_messages(id) ON DELETE SET NULL,
+  caller            TEXT NOT NULL,
+  tool_name         TEXT NOT NULL,
+  args_json         TEXT NOT NULL,
+  args_sha256       TEXT NOT NULL,
+  result_sha256     TEXT NOT NULL,
+  result_summary    TEXT,
+  prev_receipt_hmac TEXT,
+  receipt_hmac      TEXT NOT NULL,
+  hmac_alg          TEXT NOT NULL DEFAULT 'hmac-sha256-v2',
+  key_id            TEXT,
+  global_prev_hmac  TEXT,
+  duration_ms       INTEGER NOT NULL DEFAULT 0,
+  is_error          INTEGER NOT NULL DEFAULT 0,
+  created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS tool_receipts_session ON tool_receipts(session_id, id);
+CREATE INDEX IF NOT EXISTS tool_receipts_tool    ON tool_receipts(tool_name, created_at DESC);
+CREATE INDEX IF NOT EXISTS tool_receipts_caller  ON tool_receipts(caller, id DESC);
+CREATE INDEX IF NOT EXISTS tool_receipts_key_id  ON tool_receipts(key_id);
+
+CREATE TABLE IF NOT EXISTS agent_memory (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  scope             TEXT NOT NULL DEFAULT 'global',
+  scope_key         TEXT,
+  kind              TEXT NOT NULL DEFAULT 'observation',
+  content           TEXT NOT NULL,
+  source_report_ids TEXT,
+  session_id        TEXT REFERENCES agent_sessions(id) ON DELETE SET NULL,
+  created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS agent_memory_scope ON agent_memory(scope, scope_key, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS engagements (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  slug        TEXT UNIQUE NOT NULL,
+  name        TEXT NOT NULL,
+  target      TEXT,
+  program     TEXT,
+  scope_json  TEXT,
+  status      TEXT NOT NULL DEFAULT 'active',
+  notes       TEXT,
+  created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS engagements_status ON engagements(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS engagement_artifacts (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  engagement_slug TEXT NOT NULL REFERENCES engagements(slug) ON DELETE CASCADE,
+  kind            TEXT NOT NULL,
+  title           TEXT NOT NULL,
+  ref_id          TEXT,
+  payload_json    TEXT,
+  content_md      TEXT,
+  content_sha256  TEXT,
+  created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS engagement_artifacts_slug ON engagement_artifacts(engagement_slug, id DESC);
+"""
+
+_CORPUS_ADDITIVE_TABLES_SQL = """
+CREATE TABLE IF NOT EXISTS entity_links (
+  src_type   TEXT NOT NULL,
+  src_id     TEXT NOT NULL,
+  rel        TEXT NOT NULL,
+  dst_type   TEXT NOT NULL,
+  dst_id     TEXT NOT NULL,
+  weight     REAL NOT NULL DEFAULT 1.0,
+  source     TEXT,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  PRIMARY KEY (src_type, src_id, rel, dst_type, dst_id)
+);
+
+CREATE TABLE IF NOT EXISTS osv_advisories (
+  id              TEXT PRIMARY KEY,
+  ecosystem       TEXT NOT NULL,
+  package         TEXT NOT NULL,
+  aliases_json    TEXT,
+  summary         TEXT,
+  details         TEXT,
+  severity        TEXT,
+  cvss            REAL,
+  affected_ranges TEXT NOT NULL,
+  fixed_versions  TEXT,
+  published       TEXT,
+  modified        TEXT,
+  refs_json       TEXT,
+  updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS engagements (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  slug        TEXT UNIQUE NOT NULL,
+  name        TEXT NOT NULL,
+  target      TEXT,
+  program     TEXT,
+  scope_json  TEXT,
+  status      TEXT NOT NULL DEFAULT 'active',
+  notes       TEXT,
+  created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS engagement_artifacts (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  engagement_slug TEXT NOT NULL REFERENCES engagements(slug) ON DELETE CASCADE,
+  kind            TEXT NOT NULL,
+  title           TEXT NOT NULL,
+  ref_id          TEXT,
+  payload_json    TEXT,
+  content_md      TEXT,
+  content_sha256  TEXT,
+  created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+"""
+
+_SQL_STATE_TABLE_RE = re.compile(
+    r"\b(?:tool_receipts|agent_sessions|agent_messages|agent_memory|engagements|engagement_artifacts)\b",
+    re.I,
+)
+_SQL_CORPUS_TABLE_RE = re.compile(
+    r"\b(?:reports|sections|techniques|cves|cve_info|cve_map|programs|program_assets|"
+    r"custom_docs|report_tags|report_refs|entity_links|osv_advisories|embedding_meta|"
+    r"report_embeddings|section_embeddings|technique_embeddings|cve_embeddings|"
+    r"custom_doc_embeddings|meta|fetch_runs|trainset_builds|portable_packs)\b",
+    re.I,
+)
+_ENG_SLUG_CLEAN_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+def _is_state_only_sql(sql: str) -> bool:
+    return bool(_SQL_STATE_TABLE_RE.search(sql)) and not bool(_SQL_CORPUS_TABLE_RE.search(sql))
+
+
+class _ThreadConnHolder:
+    """Owns one per-thread SQLite connection and closes it automatically on thread exit."""
+
+    __slots__ = ("conn", "_closed", "__weakref__")
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+        self._closed = False
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+
+    def __del__(self) -> None:
+        self.close()
 
 
 def parse_exact_security_id(q: str) -> Optional[Tuple[str, str]]:
@@ -165,27 +388,54 @@ def fts_query(q: str, in_writeups: bool, any_word: bool = False) -> Optional[str
 
 
 class Database:
-    """Thread-safe SQLite database handle supporting WAL and strict read-only modes."""
+    """Thread-safe SQLite database handle supporting WAL, strict read-only, and split state DB modes."""
 
     def __init__(
         self,
         db_path: Optional[str | Path] = None,
         *,
         readonly: bool = False,
+        state_db_path: Optional[str | Path] = None,
         settings: Optional[BoresightSettings] = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.db_path = Path(db_path).expanduser().resolve() if db_path is not None else self.settings.db_path
         self.readonly = bool(readonly)
+
+        raw_state = state_db_path
+        if raw_state is None:
+            raw_state = getattr(self.settings, "state_db_path", None)
+        if raw_state is None:
+            env_state = (os.environ.get("BORESIGHT_STATE_DB") or "").strip()
+            if env_state:
+                raw_state = env_state
+        if raw_state is not None:
+            resolved_state = Path(raw_state).expanduser().resolve()
+            self.has_state_db = resolved_state != self.db_path
+            self.state_db_path = resolved_state
+            self.state_readonly = False if self.has_state_db else self.readonly
+        else:
+            self.has_state_db = False
+            self.state_db_path = self.db_path
+            self.state_readonly = self.readonly
+
         self._local = threading.local()
-        self._conns: List[sqlite3.Connection] = []
+        self._state_local = threading.local()
+        self._conn_refs: List[weakref.ref[_ThreadConnHolder]] = []
+        self._state_conn_refs: List[weakref.ref[_ThreadConnHolder]] = []
         self._conns_lock = threading.Lock()
         self._write_lock = threading.RLock()
+        self._state_write_lock = threading.RLock()
         self._init_lock = threading.Lock()
         self._initialized = False
+        self._stamp_lock = threading.Lock()
+        self._stamp_seq = 0
 
-        # In-memory caches invalidated automatically when DB data_version changes
+        # In-memory caches invalidated strictly by corpus/custom_doc/embedding meta stamps
         self._graph_lock = threading.Lock()
+        self._graph_build_lock = threading.Lock()
+        self._prog_matrix_build_lock = threading.Lock()
+        self._cve_matrix_build_lock = threading.Lock()
         self._graph_cache: Optional[Tuple[float, str, Dict[str, Any]]] = None
         self._dots_cache: "OrderedDict[str, Dict[str, List[int]]]" = OrderedDict()
         self._program_matrix_cache: Optional[Tuple[str, List[Dict[str, Any]]]] = None
@@ -193,11 +443,26 @@ class Database:
 
         self._ensure_ready()
 
-    def _open_conn(self) -> sqlite3.Connection:
+    @property
+    def _conns(self) -> List[sqlite3.Connection]:
+        """Return currently live corpus connections (auto-prunes exited threads)."""
+        with self._conns_lock:
+            alive_refs: List[weakref.ref[_ThreadConnHolder]] = []
+            conns: List[sqlite3.Connection] = []
+            for ref in self._conn_refs:
+                holder = ref()
+                if holder is not None and not holder._closed:
+                    alive_refs.append(ref)
+                    conns.append(holder.conn)
+            self._conn_refs = alive_refs
+            return conns
+
+    def _open_conn(self) -> _ThreadConnHolder:
         if self.readonly:
             if not self.db_path.exists():
                 raise FileNotFoundError(f"Boresight database not found: {self.db_path}")
-            uri = f"file:{self.db_path}?mode=ro"
+            # Windows- and POSIX-safe RFC 8089 file:// URI with ?mode=ro
+            uri = self.db_path.as_uri() + "?mode=ro"
             conn = sqlite3.connect(uri, uri=True, timeout=15.0, check_same_thread=False)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout = 15000;")
@@ -213,9 +478,36 @@ class Database:
                 conn.execute("PRAGMA synchronous = NORMAL;")
             except sqlite3.OperationalError:
                 pass
+        holder = _ThreadConnHolder(conn)
         with self._conns_lock:
-            self._conns.append(conn)
-        return conn
+            self._conn_refs = [r for r in self._conn_refs if r() is not None]
+            self._conn_refs.append(weakref.ref(holder))
+        return holder
+
+    def _open_state_conn(self) -> _ThreadConnHolder:
+        self.state_db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(
+            str(self.state_db_path), timeout=15.0, check_same_thread=False, isolation_level=None
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 15000;")
+        conn.execute("PRAGMA foreign_keys = ON;")
+        try:
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
+        except sqlite3.OperationalError:
+            pass
+        holder = _ThreadConnHolder(conn)
+        with self._conns_lock:
+            self._state_conn_refs = [r for r in self._state_conn_refs if r() is not None]
+            self._state_conn_refs.append(weakref.ref(holder))
+        return holder
+
+    @staticmethod
+    def _ensure_column(conn: sqlite3.Connection, table: str, column: str, col_def: str) -> None:
+        cols = {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if cols and column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
 
     def _ensure_ready(self) -> None:
         if self._initialized:
@@ -233,32 +525,64 @@ class Database:
                     with self._write_lock:
                         conn.executescript(schema_sql)
                 elif row is not None:
-                    # Ensure v0.3.0 performance indexes exist idempotently on writable DBs
+                    # Idempotently apply additive v0.4 tables, columns, and canonical indexes
                     try:
                         with self._write_lock:
+                            conn.executescript(_CORPUS_ADDITIVE_TABLES_SQL)
+                            self._ensure_column(conn, "techniques", "source_key", "TEXT")
+                            self._ensure_column(conn, "tool_receipts", "key_id", "TEXT")
+                            self._ensure_column(conn, "tool_receipts", "global_prev_hmac", "TEXT")
                             for idx_sql in _V3_INDEXES:
-                                conn.execute(idx_sql)
+                                try:
+                                    conn.execute(idx_sql)
+                                except sqlite3.OperationalError:
+                                    pass
                     except sqlite3.OperationalError:
                         pass
+            if self.has_state_db:
+                sconn = self.state_conn()
+                try:
+                    with self._state_write_lock:
+                        sconn.executescript(_STATE_SCHEMA_SQL)
+                        self._ensure_column(sconn, "tool_receipts", "key_id", "TEXT")
+                        self._ensure_column(sconn, "tool_receipts", "global_prev_hmac", "TEXT")
+                except sqlite3.OperationalError:
+                    pass
             self._initialized = True
 
     def conn(self) -> sqlite3.Connection:
-        c = getattr(self._local, "conn", None)
-        if c is None:
-            c = self._open_conn()
-            self._local.conn = c
-        return c
+        holder = getattr(self._local, "holder", None)
+        if holder is None or holder._closed:
+            holder = self._open_conn()
+            self._local.holder = holder
+        return holder.conn
+
+    def state_conn(self) -> sqlite3.Connection:
+        """Return connection for operational state tables (separate DB when `state_db_path` set)."""
+        if not self.has_state_db:
+            return self.conn()
+        holder = getattr(self._state_local, "holder", None)
+        if holder is None or holder._closed:
+            holder = self._open_state_conn()
+            self._state_local.holder = holder
+        return holder.conn
 
     def close(self) -> None:
         with self._conns_lock:
-            for c in self._conns:
-                try:
-                    c.close()
-                except Exception:
-                    pass
-            self._conns.clear()
-        if hasattr(self._local, "conn"):
-            delattr(self._local, "conn")
+            for ref in self._conn_refs:
+                holder = ref()
+                if holder is not None:
+                    holder.close()
+            self._conn_refs.clear()
+            for ref in self._state_conn_refs:
+                holder = ref()
+                if holder is not None:
+                    holder.close()
+            self._state_conn_refs.clear()
+        if hasattr(self._local, "holder"):
+            delattr(self._local, "holder")
+        if hasattr(self._state_local, "holder"):
+            delattr(self._state_local, "holder")
 
     def __enter__(self) -> "Database":
         return self
@@ -267,10 +591,42 @@ class Database:
         self.close()
 
     def fetchone(self, sql: str, params: Sequence[Any] = ()) -> Optional[sqlite3.Row]:
-        return self.conn().execute(sql, tuple(params)).fetchone()
+        target = self.state_conn() if (self.has_state_db and _is_state_only_sql(sql)) else self.conn()
+        return target.execute(sql, tuple(params)).fetchone()
 
     def fetchall(self, sql: str, params: Sequence[Any] = ()) -> List[sqlite3.Row]:
-        return self.conn().execute(sql, tuple(params)).fetchall()
+        target = self.state_conn() if (self.has_state_db and _is_state_only_sql(sql)) else self.conn()
+        return target.execute(sql, tuple(params)).fetchall()
+
+    def state_fetchone(self, sql: str, params: Sequence[Any] = ()) -> Optional[sqlite3.Row]:
+        return self.state_conn().execute(sql, tuple(params)).fetchone()
+
+    def state_fetchall(self, sql: str, params: Sequence[Any] = ()) -> List[sqlite3.Row]:
+        return self.state_conn().execute(sql, tuple(params)).fetchall()
+
+    @staticmethod
+    def _begin_with_busy_retry(c: sqlite3.Connection, max_attempts: int = 6) -> None:
+        for attempt in range(max_attempts):
+            try:
+                c.execute("BEGIN IMMEDIATE")
+                return
+            except sqlite3.OperationalError as exc:
+                if not _is_busy_error(exc) or attempt >= max_attempts - 1:
+                    raise
+                delay = min(0.25, 0.015 * (2**attempt)) + random.uniform(0.0, 0.015)
+                time.sleep(delay)
+
+    @staticmethod
+    def _commit_with_busy_retry(c: sqlite3.Connection, max_attempts: int = 4) -> None:
+        for attempt in range(max_attempts):
+            try:
+                c.execute("COMMIT")
+                return
+            except sqlite3.OperationalError as exc:
+                if not _is_busy_error(exc) or attempt >= max_attempts - 1:
+                    raise
+                delay = min(0.20, 0.015 * (2**attempt)) + random.uniform(0.0, 0.015)
+                time.sleep(delay)
 
     @contextmanager
     def write_tx(self) -> Iterator[sqlite3.Connection]:
@@ -278,10 +634,10 @@ class Database:
             raise PermissionError("Database is opened in read-only mode")
         with self._write_lock:
             c = self.conn()
-            c.execute("BEGIN IMMEDIATE")
+            self._begin_with_busy_retry(c)
             try:
                 yield c
-                c.execute("COMMIT")
+                self._commit_with_busy_retry(c)
             except BaseException:
                 try:
                     c.execute("ROLLBACK")
@@ -289,26 +645,85 @@ class Database:
                     pass
                 raise
 
-    def data_version(self) -> str:
-        """Ultra-fast (<0.2 ms) version token invalidating caches on local or external DB writes."""
+    @contextmanager
+    def state_write_tx(self) -> Iterator[sqlite3.Connection]:
+        """Writable transaction for operational tables (writable even when corpus DB is `:ro` if split)."""
+        if not self.has_state_db:
+            with self.write_tx() as conn:
+                yield conn
+            return
+        if self.state_readonly:
+            raise PermissionError("State database is opened in read-only mode")
+        with self._state_write_lock:
+            c = self.state_conn()
+            self._begin_with_busy_retry(c)
+            try:
+                yield c
+                self._commit_with_busy_retry(c)
+            except BaseException:
+                try:
+                    c.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+
+    def bump_meta_stamp(self, key: str, conn: Optional[sqlite3.Connection] = None) -> str:
+        """Advance a monotonic `meta` cache stamp (`data_at`, `custom_docs_at`, `embeddings_at`)."""
+        if self.readonly:
+            raise PermissionError("Database is opened in read-only mode")
+        with self._stamp_lock:
+            self._stamp_seq += 1
+            seq = self._stamp_seq
+        now = _now_iso()
+        val = f"{now}#{seq}"
+        if conn is not None:
+            conn.execute(
+                "INSERT INTO meta(k, v, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = excluded.updated_at",
+                (key, val, now),
+            )
+            return val
+        with self.write_tx() as c:
+            c.execute(
+                "INSERT INTO meta(k, v, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = excluded.updated_at",
+                (key, val, now),
+            )
+        return val
+
+    def corpus_version(self) -> str:
+        """Ultra-fast (<0.05 ms) corpus+embeddings stamp immune to operational/receipt/custom_doc writes."""
         c = self.conn()
-        dv_row = c.execute("PRAGMA data_version").fetchone()
-        dv = int(dv_row[0]) if dv_row else 0
-        da_row = c.execute("SELECT v FROM meta WHERE k = 'data_at'").fetchone()
-        da = str(da_row[0]) if (da_row and da_row[0] is not None) else ""
-        return f"{da}:{dv}:{c.total_changes}"
+        rows = c.execute(
+            "SELECT k, v FROM meta WHERE k IN ('data_at', 'embeddings_at')"
+        ).fetchall()
+        vals = {str(r[0]): (str(r[1]) if r[1] is not None else "") for r in rows}
+        return f"{vals.get('data_at', '')}|{vals.get('embeddings_at', '')}"
+
+    def data_version(self) -> str:
+        """Ultra-fast (<0.05 ms) monotonic stamp keyed strictly on corpus, custom_docs, and embeddings.
+
+        Never thrashes RAM caches when operational tables (`tool_receipts`, `agent_sessions`,
+        `agent_messages`, `agent_memory`, `engagements`) are written.
+        """
+        c = self.conn()
+        rows = c.execute(
+            "SELECT k, v FROM meta WHERE k IN ('data_at', 'custom_docs_at', 'embeddings_at')"
+        ).fetchall()
+        vals = {str(r[0]): (str(r[1]) if r[1] is not None else "") for r in rows}
+        return f"{vals.get('data_at', '')}|{vals.get('custom_docs_at', '')}|{vals.get('embeddings_at', '')}"
 
     def _classify_untyped(self) -> None:
         if self.readonly:
             return
-        rows = self.fetchall("SELECT id, title FROM reports WHERE weakness IS NULL AND weakness_guess IS NULL")
+        rows = self.fetchall("SELECT id, title, body FROM reports WHERE weakness IS NULL AND weakness_guess IS NULL")
         if not rows:
             return
         try:
             with self.write_tx() as conn:
                 conn.executemany(
                     "UPDATE reports SET weakness_guess = ? WHERE id = ?",
-                    [(guess_weakness(r["title"]), r["id"]) for r in rows],
+                    [(guess_weakness(r["title"], body=r["body"]), r["id"]) for r in rows],
                 )
         except sqlite3.OperationalError:
             # DB may be busy with concurrent ingest; retry on next read
@@ -322,7 +737,7 @@ class Database:
             self._cve_matrix_cache = None
 
     def get_graph(self) -> Dict[str, Any]:
-        version = self.data_version()
+        version = self.corpus_version()
         now = time.time()
         with self._graph_lock:
             if self._graph_cache is not None:
@@ -330,12 +745,27 @@ class Database:
                 if cached_ver == version and (now - cached_at) < 6 * 3600:
                     return cached_graph
 
+        with self._graph_build_lock:
+            version = self.corpus_version()
+            now = time.time()
+            with self._graph_lock:
+                if self._graph_cache is not None:
+                    cached_at, cached_ver, cached_graph = self._graph_cache
+                    if cached_ver == version and (now - cached_at) < 6 * 3600:
+                        return cached_graph
+            return self._build_graph_unlocked(version, now)
+
+    def _build_graph_unlocked(self, version: str, now: float) -> Dict[str, Any]:
         self._classify_untyped()
-        rows = self.fetchall(
-            f"SELECT id, title, severity, {WEAK_SQL} AS weakness, bounty, votes, {PROGRAM_SQL} AS program, "
-            "COALESCE(summary, '') || ' ' || COALESCE(substr(body, 1, 3000), '') AS text "
-            "FROM reports ORDER BY votes DESC, id DESC"
-        )
+        cur = self.conn().cursor()
+        cur.row_factory = None
+        # Static internal column SQL macros (WEAK_SQL / PROGRAM_SQL), zero user input
+        rows = cur.execute(
+            f"SELECT id, title, severity, {WEAK_SQL}, bounty, votes, {PROGRAM_SQL}, "  # nosec B608
+            "COALESCE(summary, '') || ' ' || COALESCE(substr(body, 1, 3000), ''), "
+            "(body IS NOT NULL) "
+            "FROM reports"
+        ).fetchall()
 
         classes: Dict[str, Dict[str, Any]] = {}
         weak_map: Dict[str, Dict[str, Any]] = {}
@@ -343,15 +773,24 @@ class Database:
         programs: Dict[str, Dict[str, Any]] = {}
         pairs: Dict[Tuple[str, str], int] = {}
         total_bounty = 0.0
+        with_body = 0
+        cls_cache: Dict[Optional[str], Any] = {}
+        sev_lookup = {s: i for i, s in enumerate(SEVERITIES)}
+        other_id = OTHER.id
 
-        for r in rows:
-            weakness = r["weakness"]
-            cdef = class_of(weakness)
+        for rid_raw, title_raw, sev_raw, weakness, bounty_raw, votes_raw, prog, text_raw, has_body in rows:
+            if has_body:
+                with_body += 1
+            cdef = cls_cache.get(weakness)
+            if cdef is None:
+                cdef = class_of(weakness)
+                cls_cache[weakness] = cdef
+            cid = cdef.id
             wname = weakness or UNCLASSIFIED
-            c = classes.get(cdef.id)
+            c = classes.get(cid)
             if c is None:
-                c = {"id": cdef.id, "name": cdef.name, "count": 0, "bounty": 0.0, "weaknesses": []}
-                classes[cdef.id] = c
+                c = {"id": cid, "name": cdef.name, "count": 0, "bounty": 0.0, "weaknesses": []}
+                classes[cid] = c
             w = weak_map.get(wname)
             if w is None:
                 w = {"name": wname, "count": 0, "bounty": 0.0, "sev": ""}
@@ -359,31 +798,35 @@ class Database:
                 dots[wname] = []
                 c["weaknesses"].append(w)
 
-            bounty = float(r["bounty"] or 0.0)
-            votes = int(r["votes"] or 0)
-            sidx = sev_index(r["severity"])
+            bounty = float(bounty_raw) if bounty_raw else 0.0
+            votes = int(votes_raw) if votes_raw else 0
+            rid = int(rid_raw)
+            sidx = sev_lookup.get(sev_raw.lower().strip(), 0) if sev_raw else 0
             c["count"] += 1
             w["count"] += 1
             c["bounty"] += bounty
             w["bounty"] += bounty
             total_bounty += bounty
-            dots[wname].append((votes, int(r["id"]), sidx))
+            dots[wname].append((votes, rid, sidx))
 
-            prog = r["program"]
             if prog:
                 p = programs.get(prog)
                 if p is None:
-                    p = {"count": 0, "bounty": 0.0, "classes": {}, "sev": {}}
+                    p = {"count": 0, "bounty": 0.0, "classes": {}, "sev_items": {}}
                     programs[prog] = p
                 p["count"] += 1
                 p["bounty"] += bounty
-                p["classes"][cdef.id] = p["classes"].get(cdef.id, 0) + 1
-                p["sev"][cdef.id] = p["sev"].get(cdef.id, "") + str(sidx)
+                p["classes"][cid] = p["classes"].get(cid, 0) + 1
+                sev_list = p["sev_items"].get(cid)
+                if sev_list is None:
+                    p["sev_items"][cid] = [(votes, rid, sidx)]
+                else:
+                    sev_list.append((votes, rid, sidx))
 
-            if cdef.id != OTHER.id:
-                hay_low = f"{r['title']} {r['text']}".lower()
-                for mid in find_mentioned_classes(hay_low, cdef.id):
-                    key = (cdef.id, mid) if cdef.id < mid else (mid, cdef.id)
+            if cid != other_id:
+                hay_low = f"{title_raw} {text_raw}".lower()
+                for mid in find_mentioned_classes(hay_low, cid):
+                    key = (cid, mid) if cid < mid else (mid, cid)
                     pairs[key] = pairs.get(key, 0) + 1
 
         order_idx = {cid: i for i, cid in enumerate(CLASS_ORDER)}
@@ -405,23 +848,22 @@ class Database:
             r["name"]: r["logo_file"]
             for r in self.fetchall("SELECT name, logo_file FROM programs WHERE logo_file IS NOT NULL")
         }
-        top_programs = [
-            {
-                "name": name,
-                "count": p["count"],
-                "bounty": p["bounty"],
-                "logo": logos.get(name),
-                "classes": sorted(p["classes"].items(), key=lambda kv: kv[1], reverse=True)[:6],
-                "byClass": sorted(p["sev"].items(), key=lambda kv: len(kv[1]), reverse=True),
-            }
-            for name, p in sorted(programs.items(), key=lambda kv: (-kv[1]["count"], kv[0]))
-        ]
-        # Convert tuple entries to lists for JSON parity
-        for tp in top_programs:
-            tp["classes"] = [[k, v] for k, v in tp["classes"]]
-            tp["byClass"] = [[k, v] for k, v in tp["byClass"]]
-
-        with_body = int(self.fetchone("SELECT COUNT(*) AS n FROM reports WHERE body IS NOT NULL")["n"])
+        top_programs: List[Dict[str, Any]] = []
+        for name, p in sorted(programs.items(), key=lambda kv: (-kv[1]["count"], kv[0])):
+            by_cls_pairs: List[List[Any]] = []
+            for cid, items in sorted(p["sev_items"].items(), key=lambda kv: len(kv[1]), reverse=True):
+                items.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                by_cls_pairs.append([cid, "".join(str(x[2]) for x in items)])
+            top_programs.append(
+                {
+                    "name": name,
+                    "count": p["count"],
+                    "bounty": p["bounty"],
+                    "logo": logos.get(name),
+                    "classes": [[k, v] for k, v in sorted(p["classes"].items(), key=lambda kv: kv[1], reverse=True)[:6]],
+                    "byClass": by_cls_pairs,
+                }
+            )
 
         year_map: Dict[int, Dict[str, Any]] = {}
         for r in self.fetchall(
@@ -831,112 +1273,20 @@ class Database:
     def get_program_matrix(self, limit: int = 120) -> Dict[str, Any]:
         """Return top programs with bounty/severity/write-up/subdomain stats for the Program Treemap."""
         lim = min(max(int(limit) if limit is not None else 120, 1), 500)
-        version = self.data_version()
+        version = self.corpus_version()
         with self._graph_lock:
             cached = self._program_matrix_cache
         if cached is not None and cached[0] == version:
             all_progs = cached[1]
         else:
-            self._classify_untyped()
-            logos = {
-                r["name"]: (r["handle"], r["logo_file"])
-                for r in self.fetchall("SELECT name, handle, logo_file FROM programs")
-            }
-            sub_counts = {
-                str(r["handle"]).lower(): int(r["total"] or 0)
-                for r in self.fetchall("SELECT handle, total FROM program_assets")
-            }
-            rows = self.fetchall(
-                f"SELECT {PROGRAM_SQL} AS pname, program AS handle, severity, {WEAK_SQL} AS weakness, "
-                "bounty, substate, (body IS NOT NULL AND length(body) > 0) AS has_body "
-                "FROM reports"
-            )
-            agg: Dict[str, Dict[str, Any]] = {}
-            for r in rows:
-                pname = r["pname"]
-                if not pname:
-                    continue
-                entry = agg.get(pname)
-                if entry is None:
-                    p_handle, p_logo = logos.get(pname, (None, None))
-                    h = (r["handle"] or p_handle or "").strip().lower() or None
-                    entry = {
-                        "name": pname,
-                        "handle": h,
-                        "reports": 0,
-                        "full_writeups": 0,
-                        "total_bounty": 0.0,
-                        "bounties": [],
-                        "max_bounty": 0.0,
-                        "valid_n": 0,
-                        "known_substate_n": 0,
-                        "classes": {},
-                        "sev_counts": [0, 0, 0, 0, 0],
-                        "logo_file": p_logo,
-                    }
-                    agg[pname] = entry
-                elif not entry["handle"] and r["handle"]:
-                    entry["handle"] = str(r["handle"]).strip().lower()
-
-                entry["reports"] += 1
-                if r["has_body"]:
-                    entry["full_writeups"] += 1
-                b = float(r["bounty"] or 0.0)
-                if b > 0:
-                    entry["total_bounty"] += b
-                    entry["bounties"].append(b)
-                    if b > entry["max_bounty"]:
-                        entry["max_bounty"] = b
-                sub = r["substate"]
-                if sub:
-                    entry["known_substate_n"] += 1
-                    if sub == "resolved":
-                        entry["valid_n"] += 1
-                cid = class_of(r["weakness"]).id
-                entry["classes"][cid] = entry["classes"].get(cid, 0) + 1
-                sidx = sev_index(r["severity"])
-                entry["sev_counts"][sidx] += 1
-
-            all_progs = []
-            for pname, e in agg.items():
-                b_sorted = sorted(e["bounties"])
-                if b_sorted:
-                    mid = len(b_sorted) // 2
-                    med = (
-                        b_sorted[mid]
-                        if len(b_sorted) % 2 == 1
-                        else (b_sorted[mid - 1] + b_sorted[mid]) / 2.0
-                    )
+            with self._prog_matrix_build_lock:
+                version = self.corpus_version()
+                with self._graph_lock:
+                    cached = self._program_matrix_cache
+                if cached is not None and cached[0] == version:
+                    all_progs = cached[1]
                 else:
-                    med = 0.0
-                valid_rate = (
-                    round(100.0 * e["valid_n"] / e["known_substate_n"], 1)
-                    if e["known_substate_n"] > 0
-                    else 0.0
-                )
-                cls_sorted = sorted(e["classes"].items(), key=lambda kv: (-kv[1], kv[0]))
-                top_cls_id = cls_sorted[0][0] if cls_sorted else OTHER.id
-                handle_low = (e["handle"] or "").lower()
-                all_progs.append(
-                    {
-                        "name": pname,
-                        "handle": e["handle"],
-                        "reports": e["reports"],
-                        "full_writeups": e["full_writeups"],
-                        "total_bounty": round(e["total_bounty"], 2),
-                        "median_bounty": round(med, 2),
-                        "max_bounty": round(e["max_bounty"], 2),
-                        "valid_rate": valid_rate,
-                        "top_class": top_cls_id,
-                        "classes": [[k, v] for k, v in cls_sorted[:6]],
-                        "sev_counts": e["sev_counts"],
-                        "subdomains": sub_counts.get(handle_low, 0),
-                        "logo_file": e["logo_file"],
-                    }
-                )
-            all_progs.sort(key=lambda x: (-x["reports"], -x["total_bounty"], x["name"]))
-            with self._graph_lock:
-                self._program_matrix_cache = (version, all_progs)
+                    all_progs = self._build_program_matrix_unlocked(version)
 
         return {
             "total_programs": len(all_progs),
@@ -945,65 +1295,282 @@ class Database:
             "programs": all_progs[:lim],
         }
 
+    def _build_program_matrix_unlocked(self, version: str) -> List[Dict[str, Any]]:
+        self._classify_untyped()
+        logos = {
+            r["name"]: (r["handle"], r["logo_file"])
+            for r in self.fetchall("SELECT name, handle, logo_file FROM programs")
+        }
+        sub_counts = {
+            str(r["handle"]).lower(): int(r["total"] or 0)
+            for r in self.fetchall("SELECT handle, total FROM program_assets")
+        }
+        rows = self.fetchall(
+            f"SELECT {PROGRAM_SQL} AS pname, program AS handle, severity, {WEAK_SQL} AS weakness, "
+            "bounty, substate, (body IS NOT NULL AND length(body) > 0) AS has_body "
+            "FROM reports"
+        )
+        agg: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            pname = r["pname"]
+            if not pname:
+                continue
+            entry = agg.get(pname)
+            if entry is None:
+                p_handle, p_logo = logos.get(pname, (None, None))
+                h = (r["handle"] or p_handle or "").strip().lower() or None
+                entry = {
+                    "name": pname,
+                    "handle": h,
+                    "reports": 0,
+                    "full_writeups": 0,
+                    "total_bounty": 0.0,
+                    "bounties": [],
+                    "max_bounty": 0.0,
+                    "valid_n": 0,
+                    "known_substate_n": 0,
+                    "classes": {},
+                    "sev_counts": [0, 0, 0, 0, 0],
+                    "logo_file": p_logo,
+                }
+                agg[pname] = entry
+            elif not entry["handle"] and r["handle"]:
+                entry["handle"] = str(r["handle"]).strip().lower()
+
+            entry["reports"] += 1
+            if r["has_body"]:
+                entry["full_writeups"] += 1
+            b = float(r["bounty"] or 0.0)
+            if b > 0:
+                entry["total_bounty"] += b
+                entry["bounties"].append(b)
+                if b > entry["max_bounty"]:
+                    entry["max_bounty"] = b
+            sub = r["substate"]
+            if sub:
+                entry["known_substate_n"] += 1
+                if sub == "resolved":
+                    entry["valid_n"] += 1
+            cid = class_of(r["weakness"]).id
+            entry["classes"][cid] = entry["classes"].get(cid, 0) + 1
+            sidx = sev_index(r["severity"])
+            entry["sev_counts"][sidx] += 1
+
+        all_progs: List[Dict[str, Any]] = []
+        for pname, e in agg.items():
+            b_sorted = sorted(e["bounties"])
+            if b_sorted:
+                mid = len(b_sorted) // 2
+                med = (
+                    b_sorted[mid]
+                    if len(b_sorted) % 2 == 1
+                    else (b_sorted[mid - 1] + b_sorted[mid]) / 2.0
+                )
+            else:
+                med = 0.0
+            valid_rate = (
+                round(100.0 * e["valid_n"] / e["known_substate_n"], 1)
+                if e["known_substate_n"] > 0
+                else 0.0
+            )
+            cls_sorted = sorted(e["classes"].items(), key=lambda kv: (-kv[1], kv[0]))
+            top_cls_id = cls_sorted[0][0] if cls_sorted else OTHER.id
+            handle_low = (e["handle"] or "").lower()
+            all_progs.append(
+                {
+                    "name": pname,
+                    "handle": e["handle"],
+                    "reports": e["reports"],
+                    "full_writeups": e["full_writeups"],
+                    "total_bounty": round(e["total_bounty"], 2),
+                    "median_bounty": round(med, 2),
+                    "max_bounty": round(e["max_bounty"], 2),
+                    "valid_rate": valid_rate,
+                    "top_class": top_cls_id,
+                    "classes": [[k, v] for k, v in cls_sorted[:6]],
+                    "sev_counts": e["sev_counts"],
+                    "subdomains": sub_counts.get(handle_low, 0),
+                    "logo_file": e["logo_file"],
+                }
+            )
+        all_progs.sort(key=lambda x: (-x["reports"], -x["total_bounty"], x["name"]))
+        with self._graph_lock:
+            self._program_matrix_cache = (version, all_progs)
+        return all_progs
+
+    def get_program_detail(self, handle_or_name: str, *, top_reports_limit: int = 12) -> Optional[Dict[str, Any]]:
+        """Lightweight single-program lookup matching either `handle` or display `name`."""
+        key = (handle_or_name or "").replace("\x00", "").strip()
+        if not key:
+            return None
+        lim = min(max(int(top_reports_limit or 12), 1), 100)
+
+        prog_row = self.fetchone(
+            "SELECT name, handle, logo_file FROM programs "
+            "WHERE lower(handle) = lower(?) OR lower(name) = lower(?) LIMIT 1",
+            (key, key),
+        )
+        canonical_name = str(prog_row["name"]) if prog_row else None
+        canonical_handle = (
+            str(prog_row["handle"]).strip().lower()
+            if (prog_row and prog_row["handle"])
+            else None
+        )
+        logo_file = prog_row["logo_file"] if prog_row else None
+
+        # Fast indexed lookup via `reports_handle` (lower(program)) + `reports_program` (exact canonical name)
+        indexed_conds: List[str] = ["lower(program) = lower(?)"]
+        indexed_vals: List[Any] = [canonical_handle or key]
+        if canonical_name:
+            indexed_conds.append(f"{PROGRAM_SQL} = ?")
+            indexed_vals.append(canonical_name)
+        elif key:
+            indexed_conds.append(f"{PROGRAM_SQL} = ?")
+            indexed_vals.append(key)
+
+        rows = self.fetchall(
+            f"SELECT id, title, {PROGRAM_SQL} AS pname, program AS handle, severity, "
+            f"{WEAK_SQL} AS weakness, bounty, votes, substate, disclosed_at, "
+            "(body IS NOT NULL AND length(body) > 0) AS has_body "
+            f"FROM reports WHERE {' OR '.join(indexed_conds)} ORDER BY votes DESC, id DESC",
+            tuple(indexed_vals),
+        )
+        if not rows:
+            # Rare fallback: case-insensitive display name not present in `programs` table
+            rows = self.fetchall(
+                f"SELECT id, title, {PROGRAM_SQL} AS pname, program AS handle, severity, "
+                f"{WEAK_SQL} AS weakness, bounty, votes, substate, disclosed_at, "
+                "(body IS NOT NULL AND length(body) > 0) AS has_body "
+                f"FROM reports WHERE lower({PROGRAM_SQL}) = lower(?) ORDER BY votes DESC, id DESC",
+                (key,),
+            )
+        if not rows and prog_row is None:
+            return None
+
+        pname = canonical_name or (str(rows[0]["pname"]) if rows else key)
+        handle = canonical_handle
+        total_bounty = 0.0
+        bounties: List[float] = []
+        max_bounty = 0.0
+        full_writeups = 0
+        valid_n = 0
+        known_substate_n = 0
+        classes: Dict[str, int] = {}
+        sev_counts = [0, 0, 0, 0, 0]
+
+        for r in rows:
+            if not handle and r["handle"]:
+                handle = str(r["handle"]).strip().lower()
+            if r["has_body"]:
+                full_writeups += 1
+            b = float(r["bounty"] or 0.0)
+            if b > 0:
+                total_bounty += b
+                bounties.append(b)
+                if b > max_bounty:
+                    max_bounty = b
+            sub = r["substate"]
+            if sub:
+                known_substate_n += 1
+                if sub == "resolved":
+                    valid_n += 1
+            cid = class_of(r["weakness"]).id
+            classes[cid] = classes.get(cid, 0) + 1
+            sev_counts[sev_index(r["severity"])] += 1
+
+        if logo_file is None and pname:
+            lrow = self.fetchone(
+                "SELECT handle, logo_file FROM programs WHERE lower(name) = lower(?) LIMIT 1",
+                (pname,),
+            )
+            if lrow:
+                logo_file = lrow["logo_file"]
+                if not handle and lrow["handle"]:
+                    handle = str(lrow["handle"]).strip().lower()
+
+        b_sorted = sorted(bounties)
+        if b_sorted:
+            mid = len(b_sorted) // 2
+            med = b_sorted[mid] if len(b_sorted) % 2 == 1 else (b_sorted[mid - 1] + b_sorted[mid]) / 2.0
+        else:
+            med = 0.0
+        valid_rate = round(100.0 * valid_n / known_substate_n, 1) if known_substate_n > 0 else 0.0
+        cls_sorted = sorted(classes.items(), key=lambda kv: (-kv[1], kv[0]))
+        top_cls_id = cls_sorted[0][0] if cls_sorted else OTHER.id
+
+        sub_count = 0
+        surface: Optional[Dict[str, Any]] = None
+        if handle:
+            arow = self.fetchone(
+                "SELECT handle, total, roots, branches, source, source_updated FROM program_assets WHERE lower(handle) = lower(?)",
+                (handle,),
+            )
+            if arow:
+                sub_count = int(arow["total"] or 0)
+                try:
+                    surface = {
+                        "handle": arow["handle"],
+                        "total": sub_count,
+                        "roots": json.loads(arow["roots"] or "[]")[:20],
+                        "branches": json.loads(arow["branches"] or "[]")[:20],
+                        "source": arow["source"],
+                        "source_updated": arow["source_updated"],
+                    }
+                except Exception:
+                    surface = {"handle": arow["handle"], "total": sub_count}
+
+        top_reports = [
+            {
+                "id": int(r["id"]),
+                "title": r["title"],
+                "severity": r["severity"] if r["severity"] != "none" else None,
+                "weakness": r["weakness"],
+                "class_id": class_of(r["weakness"]).id,
+                "bounty_usd": float(r["bounty"]) if r["bounty"] else None,
+                "votes": int(r["votes"] or 0),
+                "status": status_label(r["substate"]),
+                "disclosed_at": r["disclosed_at"],
+                "has_writeup": bool(r["has_body"]),
+            }
+            for r in rows[:lim]
+        ]
+
+        return {
+            "name": pname,
+            "handle": handle,
+            "logo_file": logo_file,
+            "reports": len(rows),
+            "full_writeups": full_writeups,
+            "total_bounty": round(total_bounty, 2),
+            "median_bounty": round(med, 2),
+            "max_bounty": round(max_bounty, 2),
+            "valid_rate": valid_rate,
+            "top_class": top_cls_id,
+            "classes": [[k, v] for k, v in cls_sorted[:10]],
+            "sev_counts": sev_counts,
+            "severities": list(SEVERITIES),
+            "subdomains": sub_count,
+            "surface": surface,
+            "top_reports": top_reports,
+        }
+
     def get_cve_matrix(self, limit: int = 6000) -> Dict[str, Any]:
         """Return compact CVE points `[id, year, epss, cvss, kev, has_check, sev_idx, product, name_short]`."""
         lim = min(max(int(limit) if limit is not None else 6000, 1), 20_000)
-        version = self.data_version()
+        version = self.corpus_version()
         with self._graph_lock:
             cached = self._cve_matrix_cache
         if cached is not None and cached[0] == version:
             base = cached[1]
         else:
-            rows = self.fetchall(
-                "SELECT c.id, c.name, c.severity, c.vendor, c.product, c.cvss, c.epss, c.kev, "
-                "(c.template IS NOT NULL) AS has_check, m.year AS map_year "
-                "FROM cves c LEFT JOIN cve_map m ON m.id = c.id "
-                "ORDER BY c.kev DESC, (c.template IS NOT NULL) DESC, c.epss DESC NULLS LAST, c.cvss DESC NULLS LAST, c.id DESC"
-            )
-            pts: List[List[Any]] = []
-            kev_n = 0
-            chk_n = 0
-            yr_min = 9999
-            yr_max = 0
-            for r in rows:
-                cid = str(r["id"])
-                yr = int(r["map_year"]) if r["map_year"] else 0
-                if yr == 0 and len(cid) >= 8 and cid[:4].upper() == "CVE-":
-                    try:
-                        yr = int(cid[4:8])
-                    except ValueError:
-                        yr = 0
-                if yr > 0:
-                    if yr < yr_min:
-                        yr_min = yr
-                    if yr > yr_max:
-                        yr_max = yr
-                epss_val = round(float(r["epss"]), 5) if r["epss"] is not None else 0.0
-                cvss_val = round(float(r["cvss"]), 1) if r["cvss"] is not None else None
-                kev_flag = 1 if r["kev"] else 0
-                chk_flag = 1 if r["has_check"] else 0
-                if kev_flag:
-                    kev_n += 1
-                if chk_flag:
-                    chk_n += 1
-                sidx = sev_index(r["severity"])
-                prod = " / ".join(p for p in (r["vendor"], r["product"]) if p)[:40]
-                name = (r["name"] or cid).strip()
-                name_short = (name[:70] + "...") if len(name) > 72 else name
-                pts.append([cid, yr, epss_val, cvss_val, kev_flag, chk_flag, sidx, prod, name_short])
-
-            base = {
-                "total": len(pts),
-                "kev_count": kev_n,
-                "with_check_count": chk_n,
-                "year_min": yr_min if yr_min < 9999 else 2000,
-                "year_max": yr_max if yr_max > 0 else 2026,
-                "fields": ["id", "year", "epss", "cvss", "kev", "has_check", "sev_idx", "product", "name_short"],
-                "severities": list(SEVERITIES),
-                "points": pts,
-            }
-            with self._graph_lock:
-                self._cve_matrix_cache = (version, base)
+            with self._cve_matrix_build_lock:
+                version = self.corpus_version()
+                with self._graph_lock:
+                    cached = self._cve_matrix_cache
+                if cached is not None and cached[0] == version:
+                    base = cached[1]
+                else:
+                    base = self._build_cve_matrix_unlocked(version)
 
         sliced = base["points"][:lim]
         return {
@@ -1017,6 +1584,59 @@ class Database:
             "severities": base["severities"],
             "points": sliced,
         }
+
+    def _build_cve_matrix_unlocked(self, version: str) -> Dict[str, Any]:
+        rows = self.fetchall(
+            "SELECT c.id, c.name, c.severity, c.vendor, c.product, c.cvss, c.epss, c.kev, "
+            "(c.template IS NOT NULL) AS has_check, m.year AS map_year "
+            "FROM cves c LEFT JOIN cve_map m ON m.id = c.id "
+            "ORDER BY c.kev DESC, (c.template IS NOT NULL) DESC, c.epss DESC NULLS LAST, c.cvss DESC NULLS LAST, c.id DESC"
+        )
+        pts: List[List[Any]] = []
+        kev_n = 0
+        chk_n = 0
+        yr_min = 9999
+        yr_max = 0
+        for r in rows:
+            cid = str(r["id"])
+            yr = int(r["map_year"]) if r["map_year"] else 0
+            if yr == 0 and len(cid) >= 8 and cid[:4].upper() == "CVE-":
+                try:
+                    yr = int(cid[4:8])
+                except ValueError:
+                    yr = 0
+            if yr > 0:
+                if yr < yr_min:
+                    yr_min = yr
+                if yr > yr_max:
+                    yr_max = yr
+            epss_val = round(float(r["epss"]), 5) if r["epss"] is not None else 0.0
+            cvss_val = round(float(r["cvss"]), 1) if r["cvss"] is not None else None
+            kev_flag = 1 if r["kev"] else 0
+            chk_flag = 1 if r["has_check"] else 0
+            if kev_flag:
+                kev_n += 1
+            if chk_flag:
+                chk_n += 1
+            sidx = sev_index(r["severity"])
+            prod = " / ".join(p for p in (r["vendor"], r["product"]) if p)[:40]
+            name = (r["name"] or cid).strip()
+            name_short = (name[:70] + "...") if len(name) > 72 else name
+            pts.append([cid, yr, epss_val, cvss_val, kev_flag, chk_flag, sidx, prod, name_short])
+
+        base = {
+            "total": len(pts),
+            "kev_count": kev_n,
+            "with_check_count": chk_n,
+            "year_min": yr_min if yr_min < 9999 else 2000,
+            "year_max": yr_max if yr_max > 0 else 2026,
+            "fields": ["id", "year", "epss", "cvss", "kev", "has_check", "sev_idx", "product", "name_short"],
+            "severities": list(SEVERITIES),
+            "points": pts,
+        }
+        with self._graph_lock:
+            self._cve_matrix_cache = (version, base)
+        return base
 
     def get_report(self, report_id: int) -> Optional[Dict[str, Any]]:
         """Return one report strictly offline from SQLite (zero remote requests)."""
@@ -1129,7 +1749,7 @@ class Database:
                     "SELECT id, source, topic, class_id, path, substr(text, 1, 480) AS snippet, url "
                     "FROM techniques WHERE source = 'OWASP-WSTG' AND topic = ? AND path LIKE ? ESCAPE '\\' "
                     "ORDER BY id LIMIT ?",
-                    (m_topic, f"{m_prefix}%", lim),
+                    (m_topic, escape_like(m_prefix), lim),
                 )
                 if rows:
                     return [{**dict(r), "_exact_alias_id": ident} for r in rows]
@@ -1140,7 +1760,7 @@ class Database:
                     "SELECT id, source, topic, class_id, path, substr(text, 1, 480) AS snippet, url "
                     "FROM techniques WHERE source = 'OWASP-WSTG' AND topic = ? AND path LIKE ? ESCAPE '\\' "
                     "ORDER BY id LIMIT ?",
-                    (m_topic, f"{parts[2]}-%", lim),
+                    (m_topic, escape_like(f"{parts[2]}-"), lim),
                 )
                 if rows:
                     return [{**dict(r), "_exact_alias_id": ident} for r in rows]
@@ -1367,6 +1987,7 @@ class Database:
 
         return {
             "db_path": str(self.db_path),
+            "state_db_path": str(self.state_db_path) if self.has_state_db else None,
             "db_bytes": db_bytes,
             "data_at": meta_rows.get("data_at"),
             "meta": meta_rows,
@@ -1387,6 +2008,231 @@ class Database:
             "portable_packs": packs,
             "recent_fetch_runs": runs,
         }
+
+    # -------------------------------------------------------------------------
+    # Operator Engagements & Artifacts CRUD (routed cleanly to state DB)
+    # -------------------------------------------------------------------------
+
+    @staticmethod
+    def _normalize_engagement_slug(raw: str) -> str:
+        cleaned = (raw or "").replace("\x00", "").strip().lower()
+        if ".." in cleaned or "/" in cleaned or "\\" in cleaned:
+            raise ValueError("engagement slug must not contain path separators or '..'")
+        slug = _ENG_SLUG_CLEAN_RE.sub("-", cleaned).strip("-")
+        if not slug or not any(ch.isalnum() for ch in slug):
+            raise ValueError("engagement slug must contain alphanumeric characters")
+        return slug[:128]
+
+    @staticmethod
+    def _shape_engagement(row: Any) -> Dict[str, Any]:
+        d = dict(row)
+        raw_scope = d.pop("scope_json", None)
+        if isinstance(raw_scope, str) and raw_scope.strip():
+            try:
+                d["scope"] = json.loads(raw_scope)
+            except Exception:
+                d["scope"] = raw_scope
+        else:
+            d["scope"] = []
+        return d
+
+    def list_engagements(
+        self,
+        *,
+        status: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Dict[str, Any]:
+        lim = min(max(int(limit or 50), 1), 200)
+        off = max(int(offset or 0), 0)
+        try:
+            has_tbl = self.state_fetchone(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='engagements'"
+            )
+            if not has_tbl:
+                return {"total": 0, "engagements": []}
+        except Exception:
+            return {"total": 0, "engagements": []}
+        where = "WHERE status = ?" if (status and status.strip()) else ""
+        args: List[Any] = [status.strip().lower()] if where else []
+        total = int(self.state_fetchone(f"SELECT COUNT(*) AS n FROM engagements {where}", tuple(args))["n"])
+        rows = self.state_fetchall(
+            f"SELECT e.id, e.slug, e.name, e.target, e.program, e.scope_json, e.status, e.notes, "
+            f"e.created_at, e.updated_at, "
+            f"(SELECT COUNT(*) FROM engagement_artifacts a WHERE a.engagement_slug = e.slug) AS artifact_count "
+            f"FROM engagements e {where} ORDER BY e.updated_at DESC, e.id DESC LIMIT ? OFFSET ?",
+            tuple(args + [lim, off]),
+        )
+        return {"total": total, "engagements": [self._shape_engagement(r) for r in rows]}
+
+    def get_engagement(self, slug: str, *, include_artifacts: bool = True) -> Optional[Dict[str, Any]]:
+        try:
+            row = self.state_fetchone(
+                "SELECT id, slug, name, target, program, scope_json, status, notes, created_at, updated_at "
+                "FROM engagements WHERE slug = ?",
+                (slug,),
+            )
+        except Exception:
+            return None
+        if not row:
+            return None
+        out = self._shape_engagement(row)
+        if include_artifacts:
+            out["artifacts"] = self.list_engagement_artifacts(slug)
+        return out
+
+    def upsert_engagement(
+        self,
+        *,
+        slug: str,
+        name: str,
+        target: Optional[str] = None,
+        program: Optional[str] = None,
+        scope: Any = None,
+        status: str = "active",
+        notes: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        clean_slug = self._normalize_engagement_slug(slug)
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise ValueError("engagement name is required")
+        clean_status = (status or "active").strip().lower()
+        if clean_status not in ("active", "paused", "completed", "archived"):
+            raise ValueError("status must be one of: active, paused, completed, archived")
+        scope_json = json.dumps(scope if scope is not None else [])
+        now = _now_iso()
+        with self.state_write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO engagements (slug, name, target, program, scope_json, status, notes, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(slug) DO UPDATE SET
+                    name = excluded.name,
+                    target = excluded.target,
+                    program = excluded.program,
+                    scope_json = excluded.scope_json,
+                    status = excluded.status,
+                    notes = excluded.notes,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    clean_slug,
+                    clean_name,
+                    target.strip() if target and target.strip() else None,
+                    program.strip() if program and program.strip() else None,
+                    scope_json,
+                    clean_status,
+                    notes,
+                    now,
+                    now,
+                ),
+            )
+        eng = self.get_engagement(clean_slug)
+        assert eng is not None
+        return eng
+
+    def delete_engagement(self, slug: str) -> bool:
+        with self.state_write_tx() as conn:
+            cur = conn.execute("DELETE FROM engagements WHERE slug = ?", (slug,))
+            return cur.rowcount > 0
+
+    def add_engagement_artifact(
+        self,
+        engagement_slug: str,
+        *,
+        kind: str,
+        title: str,
+        ref_id: Optional[str] = None,
+        payload: Any = None,
+        content_md: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        clean_kind = (kind or "other").strip().lower()[:32]
+        clean_title = (title or "").strip()[:256]
+        if not clean_title:
+            raise ValueError("artifact title is required")
+        payload_json = json.dumps(payload, default=str) if payload is not None else None
+        hash_src = (content_md or payload_json or clean_title).encode("utf-8", errors="replace")
+        digest = hashlib.sha256(hash_src).hexdigest()
+        now = _now_iso()
+        with self.state_write_tx() as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM engagements WHERE slug = ?", (engagement_slug,)
+            ).fetchone()
+            if not exists:
+                raise KeyError(f"Engagement not found: {engagement_slug}")
+            cur = conn.execute(
+                """
+                INSERT INTO engagement_artifacts (
+                    engagement_slug, kind, title, ref_id, payload_json, content_md, content_sha256, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    engagement_slug,
+                    clean_kind,
+                    clean_title,
+                    str(ref_id) if ref_id is not None else None,
+                    payload_json,
+                    content_md,
+                    digest,
+                    now,
+                ),
+            )
+            conn.execute(
+                "UPDATE engagements SET updated_at = ? WHERE slug = ?",
+                (now, engagement_slug),
+            )
+            art_id = int(cur.lastrowid)
+        row = self.state_fetchone(
+            "SELECT id, engagement_slug, kind, title, ref_id, payload_json, content_md, content_sha256, created_at "
+            "FROM engagement_artifacts WHERE id = ?",
+            (art_id,),
+        )
+        assert row is not None
+        d = dict(row)
+        pj = d.pop("payload_json", None)
+        if pj:
+            try:
+                d["payload"] = json.loads(pj)
+            except Exception:
+                d["payload"] = pj
+        else:
+            d["payload"] = None
+        return d
+
+    def list_engagement_artifacts(
+        self,
+        engagement_slug: str,
+        *,
+        kind: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        lim = min(max(int(limit or 100), 1), 500)
+        args: List[Any] = [engagement_slug]
+        extra = ""
+        if kind and kind.strip():
+            extra = " AND kind = ?"
+            args.append(kind.strip().lower())
+        try:
+            rows = self.state_fetchall(
+                f"SELECT id, engagement_slug, kind, title, ref_id, payload_json, content_md, content_sha256, created_at "
+                f"FROM engagement_artifacts WHERE engagement_slug = ?{extra} ORDER BY id DESC LIMIT ?",
+                tuple(args + [lim]),
+            )
+        except Exception:
+            return []
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            pj = d.pop("payload_json", None)
+            if pj:
+                try:
+                    d["payload"] = json.loads(pj)
+                except Exception:
+                    d["payload"] = pj
+            else:
+                d["payload"] = None
+            out.append(d)
+        return out
 
 
 _DEFAULT_DB: Optional[Database] = None

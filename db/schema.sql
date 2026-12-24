@@ -174,6 +174,7 @@ CREATE TABLE IF NOT EXISTS sections (
 );
 
 CREATE INDEX IF NOT EXISTS sections_report ON sections(report_id, seq);
+CREATE UNIQUE INDEX IF NOT EXISTS sections_report_seq_uniq ON sections(report_id, seq);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS sections_fts USING fts5(
   heading, text,
@@ -220,18 +221,20 @@ CREATE INDEX IF NOT EXISTS report_refs_ref ON report_refs(ref_id);
 -- 6. Reference Payloads & Techniques (PayloadsAllTheThings, MIT)
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS techniques (
-  id       INTEGER PRIMARY KEY,
-  source   TEXT NOT NULL,                  -- 'PayloadsAllTheThings'
-  topic    TEXT NOT NULL,
-  class_id TEXT,                           -- maps to one of 17 taxonomy class IDs
-  path     TEXT NOT NULL,
-  text     TEXT NOT NULL,
-  url      TEXT NOT NULL
+  id         INTEGER PRIMARY KEY,
+  source     TEXT NOT NULL,                -- 'PayloadsAllTheThings', 'MITRE-ATTACK', etc.
+  topic      TEXT NOT NULL,
+  class_id   TEXT,                         -- maps to one of 17 taxonomy class IDs
+  path       TEXT NOT NULL,
+  text       TEXT NOT NULL,
+  url        TEXT NOT NULL,
+  source_key TEXT                          -- deterministic natural key for non-destructive upsert
 );
 
 CREATE INDEX IF NOT EXISTS techniques_topic ON techniques(topic);
 CREATE INDEX IF NOT EXISTS techniques_class ON techniques(class_id);
 CREATE INDEX IF NOT EXISTS techniques_source_lower ON techniques(lower(source));
+CREATE UNIQUE INDEX IF NOT EXISTS techniques_source_key ON techniques(source_key) WHERE source_key IS NOT NULL;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS techniques_fts USING fts5(
   topic, path, text,
@@ -586,9 +589,11 @@ CREATE TABLE IF NOT EXISTS tool_receipts (
   args_sha256       TEXT NOT NULL,         -- SHA-256 hex of args_json
   result_sha256     TEXT NOT NULL,         -- SHA-256 hex of canonical result payload
   result_summary    TEXT,                  -- compact preview (<= 512 chars) for UI audit drawer
-  prev_receipt_hmac TEXT,                  -- hash-chain pointer to previous receipt in same session
-  receipt_hmac      TEXT NOT NULL,         -- HMAC-SHA256(key, receipt_id|session_id|tool_name|args_sha256|result_sha256|prev_receipt_hmac|created_at)
-  hmac_alg          TEXT NOT NULL DEFAULT 'hmac-sha256',
+  prev_receipt_hmac TEXT,                  -- hash-chain pointer to previous receipt in same session (or global chain when session_id IS NULL)
+  receipt_hmac      TEXT NOT NULL,         -- HMAC-SHA256 over canonical JSON receipt payload
+  hmac_alg          TEXT NOT NULL DEFAULT 'hmac-sha256-v2',
+  key_id            TEXT,                  -- keyring identifier (kid) used to sign this receipt
+  global_prev_hmac  TEXT,                  -- hash-chain pointer to immediately preceding global receipt
   duration_ms       INTEGER NOT NULL DEFAULT 0,
   is_error          INTEGER NOT NULL DEFAULT 0,
   created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
@@ -597,6 +602,7 @@ CREATE TABLE IF NOT EXISTS tool_receipts (
 CREATE INDEX IF NOT EXISTS tool_receipts_session ON tool_receipts(session_id, id);
 CREATE INDEX IF NOT EXISTS tool_receipts_tool    ON tool_receipts(tool_name, created_at DESC);
 CREATE INDEX IF NOT EXISTS tool_receipts_caller  ON tool_receipts(caller, id DESC);
+CREATE INDEX IF NOT EXISTS tool_receipts_key_id  ON tool_receipts(key_id);
 
 -- Persistent local episodic memory across analyst sessions (100% offline)
 CREATE TABLE IF NOT EXISTS agent_memory (
@@ -611,3 +617,76 @@ CREATE TABLE IF NOT EXISTS agent_memory (
 );
 
 CREATE INDEX IF NOT EXISTS agent_memory_scope ON agent_memory(scope, scope_key, created_at DESC);
+
+-- -----------------------------------------------------------------------------
+-- 12. Security Knowledge Graph, OSV Advisories & Operator Engagements
+-- -----------------------------------------------------------------------------
+-- Normalized cross-entity security graph for <2ms 1-hop expansion:
+--   report -> cwe, cve -> cwe, cwe <-> capec, capec -> attack,
+--   sigma -> attack, exploitdb -> cve
+CREATE TABLE IF NOT EXISTS entity_links (
+  src_type   TEXT NOT NULL,                -- report | cve | cwe | capec | attack | technique | sigma | exploitdb
+  src_id     TEXT NOT NULL,                -- canonical uppercase/numeric identifier
+  rel        TEXT NOT NULL,                -- has_cwe | maps_to_capec | maps_to_attack | detects_attack | exploits_cve | related_cwe
+  dst_type   TEXT NOT NULL,
+  dst_id     TEXT NOT NULL,
+  weight     REAL NOT NULL DEFAULT 1.0,
+  source     TEXT,                         -- provenance tag (h1 | nvd | mitre-cwe | mitre-capec | sigmahq | exploit-db)
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  PRIMARY KEY (src_type, src_id, rel, dst_type, dst_id)
+);
+
+CREATE INDEX IF NOT EXISTS entity_links_src ON entity_links(src_type, src_id);
+CREATE INDEX IF NOT EXISTS entity_links_dst ON entity_links(dst_type, dst_id);
+CREATE INDEX IF NOT EXISTS entity_links_rel ON entity_links(rel, src_type, dst_type);
+
+-- OSV.dev / GHSA ecosystem vulnerability advisories for PURL & semver matching
+CREATE TABLE IF NOT EXISTS osv_advisories (
+  id              TEXT PRIMARY KEY,        -- e.g. 'GHSA-xxxx-xxxx-xxxx', 'PYSEC-2023-...'
+  ecosystem       TEXT NOT NULL,           -- PyPI | npm | Go | Maven | crates.io | Debian | Alpine
+  package         TEXT NOT NULL,           -- package name
+  aliases_json    TEXT,                    -- JSON array of CVE/GHSA aliases
+  summary         TEXT,
+  details         TEXT,
+  severity        TEXT,                    -- critical | high | medium | low | none
+  cvss            REAL,
+  affected_ranges TEXT NOT NULL,           -- JSON array of OSV range objects/events
+  fixed_versions  TEXT,                    -- JSON array of fixed version strings
+  published       TEXT,
+  modified        TEXT,
+  refs_json       TEXT,                    -- JSON array of advisory reference URLs
+  updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS osv_adv_eco_pkg ON osv_advisories(lower(ecosystem), lower(package));
+CREATE INDEX IF NOT EXISTS osv_adv_pkg     ON osv_advisories(lower(package));
+
+-- Operator engagement workspaces & saved dossiers/artifacts (routable to state DB)
+CREATE TABLE IF NOT EXISTS engagements (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  slug        TEXT UNIQUE NOT NULL,
+  name        TEXT NOT NULL,
+  target      TEXT,
+  program     TEXT,
+  scope_json  TEXT,                        -- JSON array/object of scope definitions
+  status      TEXT NOT NULL DEFAULT 'active', -- active | paused | completed | archived
+  notes       TEXT,
+  created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS engagements_status ON engagements(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS engagement_artifacts (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  engagement_slug TEXT NOT NULL REFERENCES engagements(slug) ON DELETE CASCADE,
+  kind            TEXT NOT NULL,           -- hunt | enrich | triage | note | session | receipt | report | cve | other
+  title           TEXT NOT NULL,
+  ref_id          TEXT,                    -- optional link to report/cve/session/doc ID
+  payload_json    TEXT,                    -- optional JSON structured payload
+  content_md      TEXT,                    -- optional Markdown report/dossier
+  content_sha256  TEXT,
+  created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS engagement_artifacts_slug ON engagement_artifacts(engagement_slug, id DESC);

@@ -3,11 +3,12 @@
 
 Demonstrates every Streamable HTTP MCP feature exposed by `boresight serve`:
   1. Proper `Origin` matching the server host + `initialize` + `notifications/initialized` (HTTP 202)
-  2. JSON-RPC 2.0 batching (`[ping, tools/list, prompts/list]` in one POST)
-  3. Tool calls (`boresight_plan_tests`, lateral `source="SigmaHQ"` semantic search,
+  2. JSON-RPC 2.0 batching (`[ping, tools/list, prompts/list, resources/list]` in one POST)
+  3. Inspects `outputSchema` across all 16 tools and reads `boresight://*` MCP Resources
+  4. Tool calls (`boresight_plan_tests`, lateral `source="SigmaHQ"` semantic search,
      and `hexbrain_find_cves` alias) with `_receipt` HMAC-SHA256 inspection
-  4. Built-in prompt retrieval (`prompts/get` -> `check_finding`)
-  5. Built-in HTTP MCP security guards:
+  5. Built-in prompt retrieval (`prompts/get` -> `check_finding`)
+  6. Built-in HTTP MCP security guards:
      - Disallowed `Origin` header -> HTTP 403 (`-32000`)
      - `GET /api/mcp` -> HTTP 405 (`Allow: POST`)
      - Oversized batch (>10 messages) -> HTTP 400 (`-32600`)
@@ -134,17 +135,31 @@ def main() -> int:
             assert notif_status == 202, f"Expected 202 for notification, got {notif_status}"
 
             # 2. JSON-RPC 2.0 batch call
-            _section("2. JSON-RPC 2.0 Batch Call ([ping, tools/list, prompts/list])")
+            _section("2. JSON-RPC 2.0 Batch Call ([ping, tools/list, prompts/list, resources/list])")
             batch_res = mcp.batch([
                 {"method": "ping"},
                 {"method": "tools/list"},
                 {"method": "prompts/list"},
+                {"method": "resources/list"},
             ])
-            ping_r, tools_r, prompts_r = batch_res[0]["result"], batch_res[1]["result"], batch_res[2]["result"]
+            ping_r = batch_res[0]["result"]
+            tools_r = batch_res[1]["result"]
+            prompts_r = batch_res[2]["result"]
+            resources_r = batch_res[3]["result"]
+            n_out_schema = sum(1 for t in tools_r["tools"] if isinstance(t.get("outputSchema"), dict))
             print(f"Batch responses: {len(batch_res)}")
-            print(f"  [0] ping         -> {ping_r}")
-            print(f"  [1] tools/list   -> {len(tools_r['tools'])} tools")
-            print(f"  [2] prompts/list -> {[p['name'] for p in prompts_r['prompts']]}")
+            print(f"  [0] ping           -> {ping_r}")
+            print(f"  [1] tools/list     -> {len(tools_r['tools'])} tools (outputSchema: {n_out_schema})")
+            print(f"  [2] prompts/list   -> {[p['name'] for p in prompts_r['prompts']]}")
+            print(f"  [3] resources/list -> {[r['uri'] for r in resources_r['resources']]}")
+
+            # 2b. MCP Resources templates & read
+            _section("2b. MCP Resources (resources/templates/list + resources/read)")
+            tpls_r = mcp.request("resources/templates/list")["resourceTemplates"]
+            print(f"Resource templates ({len(tpls_r)}): {[t['uriTemplate'] for t in tpls_r]}")
+            for uri in ("boresight://stats", "boresight://cve/CVE-2021-41773"):
+                rr = mcp.request("resources/read", {"uri": uri})
+                print(f"  - {uri:<32} -> {len(rr['contents'][0]['text']):,} chars")
 
             # 3. Tool calls (canonical, lateral source-filtered, legacy hexbrain_* alias)
             _section("3. Tool Calls (plan_tests + SigmaHQ semantic search + hexbrain_find_cves)")

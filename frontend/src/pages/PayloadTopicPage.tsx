@@ -26,24 +26,22 @@ export default function PayloadTopicPage() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    let live = true;
+    const ctrl = new AbortController();
     setLoading(true);
-    getPayloadTopic(topicName, sourceFilter || undefined)
+    getPayloadTopic(topicName, sourceFilter || undefined, ctrl.signal)
       .then((res) => {
-        if (!live) return;
+        if (ctrl.signal.aborted) return;
         setClassId(res.class_id);
         setSources(res.sources);
         setRows(res.rows);
       })
-      .catch(() => {
-        if (live) setRows([]);
+      .catch((err) => {
+        if (!ctrl.signal.aborted && (err as Error)?.name !== "AbortError") setRows([]);
       })
       .finally(() => {
-        if (live) setLoading(false);
+        if (!ctrl.signal.aborted) setLoading(false);
       });
-    return () => {
-      live = false;
-    };
+    return () => ctrl.abort();
   }, [topicName, sourceFilter]);
 
   return (

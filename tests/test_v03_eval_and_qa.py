@@ -120,13 +120,18 @@ def test_v03_retrieval_v2_and_sql_perf_slas(tmp_path: Path) -> None:
     assert ex["lexical_hit1"] == 9 and ex["lexical_hit1_rate"] == 1.0
     assert ex["quick_search_hits"] == 9 and ex["quick_search_rate"] == 1.0
 
-    # 2) Held-out scope='all' N=100 hybrid MRR@10 >= 0.88 and >= lexical
+    # 2) Held-out triplets N=100: de-leaked pairwise discrimination >= 70% + hybrid >= lexical (or legacy MRR@10 >= 0.88)
     all_modes = data["triplets"]["scope_all"]["modes"]
     assert data["triplets"]["scope_all"]["n"] == 100
     hyb_mrr = float(all_modes["hybrid"]["mrr_at_10"])
     lex_mrr = float(all_modes["lexical"]["mrr_at_10"])
-    assert hyb_mrr >= 0.88, f"Hybrid scope='all' MRR@10 below SLA: {hyb_mrr}"
     assert hyb_mrr >= lex_mrr, f"Hybrid MRR@10 ({hyb_mrr}) trailed lexical ({lex_mrr})"
+    if data["triplets"].get("de_leaked"):
+        pw = data["triplets"]["pairwise"]
+        assert float(pw["pairwise_accuracy"]) >= 0.70, f"De-leaked triplet pairwise acc below SLA: {pw}"
+        assert float(data["acronyms"]["modes"]["hybrid"]["mrr_at_10"]) >= 0.95
+    else:
+        assert hyb_mrr >= 0.88, f"Hybrid scope='all' MRR@10 below SLA: {hyb_mrr}"
 
     # 3) Acronym IMDS P@10 >= 0.80
     imds_hyb_p10 = float(data["acronyms"]["per_query"]["IMDS"]["hybrid"]["p10"])
@@ -331,6 +336,7 @@ def _build_mini_verified_pack(tmp_path: Path, repo_root: Path) -> Path:
     return pack_dir
 
 
+@pytest.mark.synthetic
 def test_v03_pack_import_tar_zip_and_slip_symlink_rejection(tmp_path: Path, repo_root: Path) -> None:
     from boresight.pipeline import pack_exporter
 
@@ -1011,7 +1017,7 @@ def test_v03_mcp_http_and_stdio_resources_all_5_uris_and_errors(
         assert tmpls == {"boresight://report/{id}", "boresight://cve/{id}", "boresight://program/{name}"}
 
         stats = json.loads(replies[10]["result"]["contents"][0]["text"])
-        assert stats["version"] == "0.3.0" and stats["tools_count"] == 16
+        assert stats["version"] == "0.4.0" and stats["tools_count"] == 16
 
         classes = json.loads(replies[11]["result"]["contents"][0]["text"])
         assert classes["total_reports"] == 15316
@@ -1025,8 +1031,8 @@ def test_v03_mcp_http_and_stdio_resources_all_5_uris_and_errors(
         prog = json.loads(replies[14]["result"]["contents"][0]["text"])
         assert prog["program"] == "Shopify" and prog["total_reports"] > 0
 
-        # Unknown URI & non-numeric report ID return clean JSON-RPC -32602 errors
-        assert replies[20]["error"]["code"] == -32602
+        # Unknown URI returns MCP 2025-06-18 -32002 Resource Not Found; non-numeric report ID returns -32602
+        assert replies[20]["error"]["code"] == -32002
         assert replies[21]["error"]["code"] == -32602
 
     # 1) HTTP MCP (`POST /api/mcp`)

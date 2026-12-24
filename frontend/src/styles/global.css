@@ -47,7 +47,41 @@ select {
 
 ::selection {
   background: var(--signal);
-  color: var(--bg);
+  color: var(--signal-ink);
+}
+
+/* Accessible skip-to-main navigation link */
+.skipLink {
+  position: fixed;
+  left: 12px;
+  top: -64px;
+  z-index: 100;
+  padding: 8px 14px;
+  border-radius: 6px;
+  background: var(--signal);
+  color: var(--signal-ink);
+  font-size: 0.82rem;
+  font-weight: 600;
+  font-variation-settings: "MONO" 0.55;
+  text-decoration: none;
+  box-shadow: 0 8px 24px rgba(var(--shadow-rgb), 0.35);
+  transition: top 0.14s ease;
+}
+
+.skipLink:focus {
+  top: 12px;
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .tabular {
@@ -79,4 +113,15 @@ select {
 * {
   scrollbar-width: thin;
   scrollbar-color: var(--line-hi) transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+  }
+  .skipLink {
+    transition: none;
+  }
 }

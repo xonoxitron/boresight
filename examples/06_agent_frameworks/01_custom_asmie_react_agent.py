@@ -238,7 +238,7 @@ def run_local_react_agent(
             "dry_run": True,
             "steps": len(observations),
             "tools_called": [o["tool"] for o in observations],
-            "fenced": "<untrusted_report_content" in evidence,
+            "fenced": ("<untrusted_data" in evidence or "<untrusted_report_content" in evidence),
         }
 
     assert llm is not None

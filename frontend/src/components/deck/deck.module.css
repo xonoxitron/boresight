@@ -15,6 +15,12 @@
   width: 100%;
   height: 100%;
   cursor: grab;
+  touch-action: none;
+}
+
+.canvas:focus-visible {
+  outline: 2px solid var(--signal);
+  outline-offset: -3px;
 }
 
 .canvas:active {
@@ -236,6 +242,28 @@
   pointer-events: none;
 }
 
+.lensCenterMsgInteractive {
+  pointer-events: auto;
+  background: rgba(var(--bg-rgb), 0.72);
+}
+
+.retryBtn {
+  margin-top: 4px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 5px;
+  background: var(--signal);
+  color: var(--signal-ink);
+  font-size: 0.76rem;
+  font-weight: 600;
+  font-variation-settings: "MONO" 0.55;
+  pointer-events: auto;
+}
+
+.retryBtn:hover {
+  filter: brightness(1.08);
+}
+
 .lensCenterMsg strong {
   color: var(--ink);
   font-weight: 500;
@@ -352,9 +380,62 @@
   }
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .rail {
+    animation: none;
+  }
+}
+
+.railBackdrop {
+  display: none;
+}
+
 @media (max-width: 1180px) {
   .rail {
     width: 320px;
+  }
+}
+
+@media (max-width: 960px) {
+  .railBackdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 28;
+    background: rgba(var(--shadow-rgb), 0.45);
+  }
+  .rail {
+    position: fixed;
+    top: 52px;
+    right: 0;
+    bottom: 0;
+    width: min(380px, 92vw);
+    z-index: 30;
+    box-shadow: -16px 0 42px rgba(var(--shadow-rgb), 0.4);
+  }
+}
+
+@media (max-width: 720px) {
+  .coordHud {
+    display: none;
+  }
+  .legendHud {
+    max-width: calc(100% - 28px);
+  }
+}
+
+@media (max-width: 640px) {
+  .rail {
+    top: auto;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: 100%;
+    height: 68dvh;
+    border-left: 0;
+    border-top: 1px solid var(--line-hi);
+    border-radius: 12px 12px 0 0;
+    box-shadow: 0 -16px 42px rgba(var(--shadow-rgb), 0.45);
   }
 }
 
@@ -458,7 +539,7 @@
   padding: 0 10px;
   border-radius: 5px;
   background: var(--signal);
-  color: var(--bg);
+  color: var(--signal-ink);
   font-size: 0.73rem;
   font-weight: 600;
   font-variation-settings: "MONO" 0.5;
@@ -821,4 +902,99 @@
 
 .chainPill:hover {
   border-color: var(--signal);
+}
+
+/* Accessible Table View fallback for canvas lenses */
+.tableViewWrap {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  padding: 14px 18px 64px;
+  background: var(--bg);
+  z-index: 15;
+  user-select: text;
+}
+
+.tableViewHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+  font-size: 0.78rem;
+  color: var(--dim);
+  font-variation-settings: "MONO" 0.55;
+}
+
+.tableViewHead strong {
+  color: var(--ink);
+}
+
+.deckTable {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  font-size: 0.8rem;
+}
+
+.deckTable th {
+  text-align: left;
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--line-hi);
+  background: var(--raise);
+  color: var(--dim);
+  font-size: 0.68rem;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  font-variation-settings: "MONO" 0.6;
+  position: sticky;
+  top: 0;
+}
+
+.deckTable td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  color: var(--ink);
+  vertical-align: top;
+}
+
+.deckTable tbody tr {
+  cursor: pointer;
+}
+
+.deckTable tbody tr:hover {
+  background: rgba(var(--signal-rgb), 0.07);
+}
+
+.deckTableBtn {
+  text-align: left;
+  color: var(--ink);
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: var(--line-hi);
+  text-underline-offset: 2px;
+}
+
+.deckTableBtn:hover {
+  color: var(--signal);
+}
+
+.tableMoreBtn {
+  margin-top: 12px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 5px;
+  background: var(--raise);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  font-size: 0.75rem;
+  font-variation-settings: "MONO" 0.55;
+}
+
+.tableMoreBtn:hover {
+  border-color: var(--signal);
+  color: var(--signal);
 }

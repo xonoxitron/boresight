@@ -2,15 +2,68 @@
 
 from __future__ import annotations
 
+import importlib.resources as importlib_resources
+import json
 import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import __version__
 
 BORESIGHT_VERSION = __version__
+
+_ALL_TOKEN_SCOPES: Tuple[str, ...] = ("read", "write", "llm", "admin")
+_VALID_TOKEN_SCOPES = frozenset(_ALL_TOKEN_SCOPES)
+
+
+def _default_threads() -> int:
+    """Dynamic physical-core default: min(6, max(1, cpu_count // 2))."""
+    return min(6, max(1, (os.cpu_count() or 2) // 2))
+
+
+def _resolve_packaged_resource(rel_parts: Tuple[str, ...], fallback: Path) -> Path:
+    """Locate a repository or wheel-packaged resource with `importlib.resources` fallback."""
+    if fallback.exists():
+        return fallback.resolve()
+
+    # Check package directory and wheel data directories via importlib.resources
+    search_variants: List[Tuple[str, ...]] = [rel_parts]
+    if len(rel_parts) >= 2:
+        search_variants.append((rel_parts[-1],))
+    if rel_parts[:2] == ("asmie", "bindings"):
+        search_variants.extend([("asmie",), ("_vendor", "asmie"), ("_vendor",)])
+
+    try:
+        pkg_root = importlib_resources.files("boresight")
+        for variant in search_variants:
+            node = pkg_root
+            for part in variant:
+                node = node.joinpath(part)
+            try:
+                cand = Path(str(node))
+                if cand.exists():
+                    return cand.resolve()
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    pkg_dir = Path(__file__).resolve().parent
+    extra_roots = (
+        pkg_dir,
+        pkg_dir.parent,
+        Path(sys.prefix) / "share" / "boresight",
+        Path(sys.prefix) / "boresight",
+    )
+    for base in extra_roots:
+        for variant in search_variants:
+            cand = base.joinpath(*variant)
+            if cand.exists():
+                return cand.resolve()
+
+    return fallback.resolve()
 
 
 def _default_root() -> Path:
@@ -25,7 +78,7 @@ def _default_root() -> Path:
 
 
 def _resolve_asmie_lib(root: Path) -> Path:
-    """Resolve libasmie.{so,dylib,dll} with env override -> CMake -> Make -> system fallback."""
+    """Resolve libasmie.{so,dylib,dll} with env override -> CMake -> Make -> package -> system fallback."""
     env_lib = os.environ.get("BORESIGHT_ASMIE_LIB") or os.environ.get("ASMIE_LIB_PATH")
     if env_lib and env_lib.strip():
         return Path(env_lib).expanduser().resolve()
@@ -38,17 +91,22 @@ def _resolve_asmie_lib(root: Path) -> Path:
         lib_names = ("libasmie.so", "libasmie.dylib", "asmie.dll", "libasmie.dll")
 
     candidates: List[Path] = []
+    pkg_dir = Path(__file__).resolve().parent
     build_dirs = (
         root / "asmie" / "build",
         root / "asmie" / "build" / "native",
         root / "asmie" / "build" / "Release",
         root / "asmie" / "build" / "bin",
+        pkg_dir / "native",
+        pkg_dir / "asmie",
+        Path(sys.prefix) / "lib",
+        Path(sys.prefix) / "share" / "boresight" / "lib",
     )
     for bdir in build_dirs:
         for name in lib_names:
             candidates.append(bdir / name)
 
-    sys_dirs: tuple[Path, ...] = (
+    sys_dirs: Tuple[Path, ...] = (
         (
             Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32",
             Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "asmie" / "bin",
@@ -98,6 +156,101 @@ def _parse_float(val: Optional[str], default: float) -> float:
         return default
 
 
+def _normalize_scopes(raw_scopes: Any) -> List[str]:
+    if isinstance(raw_scopes, str):
+        parts = [p.strip().lower() for p in raw_scopes.replace("+", ",").split(",") if p.strip()]
+    elif isinstance(raw_scopes, (list, tuple, set)):
+        parts = [str(p).strip().lower() for p in raw_scopes if str(p).strip()]
+    else:
+        return list(_ALL_TOKEN_SCOPES)
+    clean: List[str] = []
+    for p in parts:
+        if p == "*" or p == "all":
+            return list(_ALL_TOKEN_SCOPES)
+        if p in _VALID_TOKEN_SCOPES and p not in clean:
+            clean.append(p)
+    return clean or ["read"]
+
+
+def parse_api_tokens(
+    raw: Optional[str],
+    *,
+    legacy_token: Optional[str] = None,
+) -> Dict[str, List[str]]:
+    """Parse `BORESIGHT_API_TOKENS` (JSON string, JSON file path, or comma-separated `tok[:scopes]`).
+
+    Legacy `BORESIGHT_API_TOKEN` is merged with full `("read", "write", "llm", "admin")` scopes
+    for zero-breakage backwards compatibility and zero-downtime multi-token rotation.
+    """
+    tokens: Dict[str, List[str]] = {}
+    if legacy_token and legacy_token.strip():
+        tokens[legacy_token.strip()] = list(_ALL_TOKEN_SCOPES)
+
+    spec = (raw or "").strip()
+    if not spec:
+        return tokens
+
+    payload_text = spec
+    if not spec.startswith(("{", "[")):
+        try:
+            cand = Path(spec).expanduser()
+            if cand.is_file():
+                payload_text = cand.read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
+
+    if payload_text.startswith(("{", "[")):
+        try:
+            parsed = json.loads(payload_text)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            if "tokens" in parsed and isinstance(parsed["tokens"], (list, dict)):
+                parsed = parsed["tokens"]
+            if isinstance(parsed, dict):
+                for tok, sc in parsed.items():
+                    t = str(tok or "").strip()
+                    if t:
+                        tokens[t] = _normalize_scopes(sc)
+                return tokens
+        if isinstance(parsed, list):
+            for entry in parsed:
+                if isinstance(entry, str) and entry.strip():
+                    tokens[entry.strip()] = list(_ALL_TOKEN_SCOPES)
+                elif isinstance(entry, dict):
+                    t = str(entry.get("token") or "").strip()
+                    if t:
+                        tokens[t] = _normalize_scopes(entry.get("scopes"))
+            return tokens
+
+    # Comma-separated fallback: `tok1:read+llm,tok2:admin,tok3`
+    for chunk in payload_text.split(","):
+        item = chunk.strip()
+        if not item:
+            continue
+        if ":" in item:
+            tok_part, scope_part = item.rsplit(":", 1)
+            tok = tok_part.strip()
+            if tok:
+                tokens[tok] = _normalize_scopes(scope_part)
+        else:
+            tokens[item] = list(_ALL_TOKEN_SCOPES)
+    return tokens
+
+
+def _infer_llm_template(model_id: str, model_path: Path) -> str:
+    low = f"{model_id} {model_path.name}".lower()
+    if "qwen3" in low:
+        return "qwen3"
+    if "llama-3" in low or "llama3" in low or "llama-4" in low or "llama4" in low:
+        return "llama3"
+    if "gemma-3" in low or "gemma3" in low or "gemma-2" in low:
+        return "gemma3"
+    if "phi-4" in low or "phi4" in low or "phi-3" in low:
+        return "phi4"
+    return "chatml"
+
+
 # Verified SHA-256 checksums for provisioned models (used by `boresight doctor` and `boresight models`).
 KNOWN_MODEL_SHA256: Dict[str, str] = {
     "qwen2.5-coder-3b-instruct-q4_0.gguf": "282085f05511706c7b59b32ccabfc452f214771076298c29183e595c576417e0",
@@ -128,6 +281,14 @@ EMBEDDER_PRESETS: Dict[str, Dict[str, object]] = {
         "max_length": 512,
         "onnx_file": "model_int8.onnx",
         "sha256": KNOWN_MODEL_SHA256["bge-small-en-v1.5/model_int8.onnx"],
+    },
+}
+
+RERANKER_PRESETS: Dict[str, Dict[str, object]] = {
+    "ms-marco-MiniLM-L-6-v2": {
+        "model_id": "ms-marco-MiniLM-L-6-v2-int8",
+        "max_length": 512,
+        "onnx_file": "model_int8.onnx",
     },
 }
 
@@ -171,6 +332,19 @@ class BoresightSettings:
     frontend_dist_dir: Optional[Path] = None
     trainset_dir: Optional[Path] = None
     portable_dir: Optional[Path] = None
+    # Wave 1 extended operational & runtime configuration
+    state_db_path: Optional[Path] = None
+    api_tokens: Dict[str, List[str]] = field(default_factory=dict)
+    api_tokens_raw: Optional[str] = None
+    rate_limit_rpm: int = 0
+    asmie_sandbox: bool = False
+    reranker_enabled: bool = False
+    reranker_dir: Optional[Path] = None
+    metrics_enabled: bool = True
+    aspx_disk_cache: bool = True
+    aspx_cache_dir: Optional[Path] = None
+    asmie_max_waiters: int = 8
+    llm_template: str = "chatml"
 
     def __post_init__(self) -> None:
         if self.receipt_key_path is None:
@@ -180,17 +354,26 @@ class BoresightSettings:
         if self.subdomains_dir is None:
             self.subdomains_dir = self.data_dir / "subdomains"
         if self.frontend_dist_dir is None:
-            self.frontend_dist_dir = self.root_dir / "frontend" / "dist"
+            self.frontend_dist_dir = _resolve_packaged_resource(
+                ("frontend", "dist"), self.root_dir / "frontend" / "dist"
+            )
         if self.trainset_dir is None:
             self.trainset_dir = self.data_dir / "trainset"
         if self.portable_dir is None:
             self.portable_dir = self.data_dir / "portable"
+        if self.reranker_dir is None:
+            self.reranker_dir = self.models_dir / "rerankers" / "ms-marco-MiniLM-L-6-v2"
+        if self.aspx_cache_dir is None:
+            self.aspx_cache_dir = self.data_dir / ".aspx_cache"
+        if self.api_token and self.api_token not in self.api_tokens:
+            self.api_tokens = {**self.api_tokens, self.api_token: list(_ALL_TOKEN_SCOPES)}
 
     @classmethod
     def from_env(
         cls,
         *,
         db_path: Optional[str | Path] = None,
+        state_db_path: Optional[str | Path] = None,
         embedder_dir: Optional[str | Path] = None,
         lora_path: Optional[str | Path] = None,
     ) -> "BoresightSettings":
@@ -205,15 +388,33 @@ class BoresightSettings:
             )
         )
         resolved_db = Path(raw_db).expanduser().resolve()
+
+        raw_state_db = (
+            str(state_db_path)
+            if state_db_path is not None
+            else (os.environ.get("BORESIGHT_STATE_DB") or "").strip()
+        )
+        resolved_state_db = Path(raw_state_db).expanduser().resolve() if raw_state_db else None
+
         data_dir = Path(os.environ.get("BORESIGHT_DATA_DIR", str(root / "data"))).expanduser().resolve()
         models_dir = Path(
             os.environ.get("BORESIGHT_MODELS_DIR", str(root / "data" / "models"))
         ).expanduser().resolve()
 
+        schema_path = _resolve_packaged_resource(("db", "schema.sql"), root / "db" / "schema.sql")
+        frontend_dist_dir = _resolve_packaged_resource(
+            ("frontend", "dist"), root / "frontend" / "dist"
+        )
+
         asmie_lib = _resolve_asmie_lib(root)
-        asmie_py_dir = Path(
-            os.environ.get("BORESIGHT_ASMIE_PY_DIR", str(root / "asmie" / "bindings" / "python"))
-        ).expanduser().resolve()
+        env_asmie_py = os.environ.get("BORESIGHT_ASMIE_PY_DIR")
+        if env_asmie_py and env_asmie_py.strip():
+            asmie_py_dir = Path(env_asmie_py).expanduser().resolve()
+        else:
+            asmie_py_dir = _resolve_packaged_resource(
+                ("asmie", "bindings", "python"),
+                root / "asmie" / "bindings" / "python",
+            )
 
         llm_model = Path(
             os.environ.get(
@@ -227,6 +428,9 @@ class BoresightSettings:
                 str(models_dir / "llm" / "qwen2.5-coder-3b-instruct.tokenizer.json"),
             )
         ).expanduser().resolve()
+        llm_model_id = (os.environ.get("BORESIGHT_LLM_ID") or "qwen2.5-coder-3b-instruct").strip()
+        llm_template_env = (os.environ.get("BORESIGHT_LLM_TEMPLATE") or "").strip().lower()
+        llm_template = llm_template_env or _infer_llm_template(llm_model_id, llm_model)
 
         raw_lora = str(lora_path) if lora_path is not None else os.environ.get("BORESIGHT_LORA_PATH")
         resolved_lora = Path(raw_lora).expanduser().resolve() if raw_lora and raw_lora.strip() else None
@@ -246,6 +450,13 @@ class BoresightSettings:
             )
             if resolved_emb_dir.name in EMBEDDER_PRESETS:
                 emb_name = resolved_emb_dir.name
+
+        raw_reranker_dir = (os.environ.get("BORESIGHT_RERANKER_DIR") or "").strip()
+        resolved_reranker_dir = (
+            Path(raw_reranker_dir).expanduser().resolve()
+            if raw_reranker_dir
+            else (models_dir / "rerankers" / "ms-marco-MiniLM-L-6-v2")
+        )
 
         origins_raw = ",".join(
             filter(
@@ -269,22 +480,35 @@ class BoresightSettings:
         if not logos_dir.exists() and (data_dir / "logos").exists():
             logos_dir = data_dir / "logos"
 
+        api_token = (os.environ.get("BORESIGHT_API_TOKEN") or "").strip() or None
+        api_tokens_raw = (os.environ.get("BORESIGHT_API_TOKENS") or "").strip() or None
+        api_tokens = parse_api_tokens(api_tokens_raw, legacy_token=api_token)
+
+        raw_sandbox = os.environ.get("BORESIGHT_ASMIE_SANDBOX")
+        if raw_sandbox is None:
+            raw_sandbox = os.environ.get("BORESIGHT_SANDBOX")
+
+        raw_aspx_dir = (os.environ.get("BORESIGHT_ASPX_CACHE_DIR") or "").strip()
+        aspx_cache_dir = (
+            Path(raw_aspx_dir).expanduser().resolve() if raw_aspx_dir else (data_dir / ".aspx_cache")
+        )
+
         return cls(
             root_dir=root,
             db_path=resolved_db,
-            schema_path=root / "db" / "schema.sql",
+            schema_path=schema_path,
             data_dir=data_dir,
             models_dir=models_dir,
             asmie_lib_path=asmie_lib,
             asmie_py_dir=asmie_py_dir,
             llm_model_path=llm_model,
             llm_tokenizer_path=llm_tok,
-            llm_model_id=(os.environ.get("BORESIGHT_LLM_ID") or "qwen2.5-coder-3b-instruct").strip(),
+            llm_model_id=llm_model_id,
             lora_path=resolved_lora,
             lora_sha256=lora_sha,
             embedder_name=emb_name,
             embedder_dir=resolved_emb_dir,
-            threads=max(1, _parse_int(os.environ.get("BORESIGHT_THREADS"), 6)),
+            threads=max(1, _parse_int(os.environ.get("BORESIGHT_THREADS"), _default_threads())),
             kv_dtype=(os.environ.get("BORESIGHT_KV_DTYPE") or "i8").strip().lower(),
             max_seq_len=max(512, _parse_int(os.environ.get("BORESIGHT_MAX_SEQ_LEN"), 4096)),
             max_batch_tokens=max(1, _parse_int(os.environ.get("BORESIGHT_MAX_BATCH_TOKENS"), 64)),
@@ -294,10 +518,10 @@ class BoresightSettings:
             offline=_parse_bool(os.environ.get("BORESIGHT_OFFLINE"), True),
             host=(os.environ.get("BORESIGHT_HOST") or "127.0.0.1").strip(),
             port=_parse_int(os.environ.get("BORESIGHT_PORT"), 8787),
-            api_token=(os.environ.get("BORESIGHT_API_TOKEN") or "").strip() or None,
+            api_token=api_token,
             readonly=_parse_bool(os.environ.get("BORESIGHT_READONLY"), False),
             asmie_pool_timeout_s=max(
-                1.0, _parse_float(os.environ.get("BORESIGHT_POOL_TIMEOUT"), 120.0)
+                0.5, _parse_float(os.environ.get("BORESIGHT_POOL_TIMEOUT"), 120.0)
             ),
             allowed_origins=allowed_origins,
             public_url=(os.environ.get("BORESIGHT_PUBLIC_URL") or "").strip() or None,
@@ -306,9 +530,21 @@ class BoresightSettings:
             receipt_key_path=receipt_key,
             logos_dir=logos_dir,
             subdomains_dir=subdomains_dir,
-            frontend_dist_dir=root / "frontend" / "dist",
+            frontend_dist_dir=frontend_dist_dir,
             trainset_dir=data_dir / "trainset",
             portable_dir=data_dir / "portable",
+            state_db_path=resolved_state_db,
+            api_tokens=api_tokens,
+            api_tokens_raw=api_tokens_raw,
+            rate_limit_rpm=max(0, _parse_int(os.environ.get("BORESIGHT_RATE_LIMIT_RPM"), 0)),
+            asmie_sandbox=_parse_bool(raw_sandbox, False),
+            reranker_enabled=_parse_bool(os.environ.get("BORESIGHT_RERANKER"), False),
+            reranker_dir=resolved_reranker_dir,
+            metrics_enabled=_parse_bool(os.environ.get("BORESIGHT_METRICS"), True),
+            aspx_disk_cache=_parse_bool(os.environ.get("BORESIGHT_ASPX_DISK_CACHE"), True),
+            aspx_cache_dir=aspx_cache_dir,
+            asmie_max_waiters=max(1, min(64, _parse_int(os.environ.get("BORESIGHT_CTX_MAX_WAITERS"), 8))),
+            llm_template=llm_template,
         )
 
 

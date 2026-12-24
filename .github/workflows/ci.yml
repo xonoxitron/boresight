@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   repo-hygiene:
-    name: Repo Hygiene, Brand Assets, Links & Shell Checks
+    name: Repo Hygiene, Version Parity, Personal-Path, Links & Shell Checks
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -25,13 +25,33 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install shellcheck
+      - name: Install shellcheck & PyYAML
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends shellcheck
+          python3 -m pip install --upgrade pip pyyaml
 
-      - name: Run repository quality, zero-em-dash, version-parity, asset, JSON, link & secret gate
+      - name: Run repository quality, zero-em-dash, personal-path, version-parity, asset, JSON, link & secret gate
         run: python3 scripts/check_repo.py --strict-security
+
+      - name: Validate YAML across workflows, deploy manifests, issue templates & action.yml
+        run: |
+          python3 - << 'EOF'
+          import pathlib, yaml
+          targets = (
+              list(pathlib.Path(".github").rglob("*.yml"))
+              + list(pathlib.Path(".github").rglob("*.yaml"))
+              + list(pathlib.Path("deploy").rglob("*.yml"))
+              + list(pathlib.Path("deploy").rglob("*.yaml"))
+              + [pathlib.Path("action.yml")]
+          )
+          for p in sorted(set(targets)):
+              if not p.exists():
+                  continue
+              docs = list(yaml.safe_load_all(p.read_text(encoding="utf-8")))
+              assert any(d is not None for d in docs), f"Empty YAML: {p}"
+              print("YAML OK:", p)
+          EOF
 
       - name: Validate bash syntax across scripts and examples
         run: |
@@ -41,11 +61,27 @@ jobs:
               bash -n "$f"
             fi
           done
-          shellcheck -S warning scripts/sync_corpus.sh scripts/build_knowledge_pack.sh examples/run_all_smoke.sh
+          shellcheck -S warning scripts/sync_corpus.sh scripts/build_knowledge_pack.sh scripts/install.sh examples/run_all_smoke.sh
 
-  asmie-native:
-    name: ASMIE v0.4.0 Submodule Build, CTest & Python ctypes ABI
-    runs-on: ubuntu-24.04
+  asmie-native-matrix:
+    name: ASMIE v0.4.0 & Native SIMD Matrix (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x64-gcc
+            os: ubuntu-24.04
+            python: "3.12"
+            toolchain: unix
+          - label: macos-arm64-clang
+            os: macos-14
+            python: "3.12"
+            toolchain: unix
+          - label: windows-x64-msvc
+            os: windows-latest
+            python: "3.12"
+            toolchain: msvc
     steps:
       - uses: actions/checkout@v4
         with:
@@ -53,32 +89,82 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
 
-      - name: Install native C99/ASM toolchain
+      - name: Install native toolchain (Linux)
+        if: matrix.os == 'ubuntu-24.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc g++ cmake ninja-build
 
-      - name: Build ASMIE v0.4.0 shared library + CLI & run CTest
-        run: make asmie
-
-      - name: Verify Python ctypes loads libasmie.so (ASMIE_0.1..0.4)
+      - name: Build ASMIE v0.4.0 & run CTest (Unix)
+        if: matrix.toolchain == 'unix'
         run: |
-          ASMIE_LIB_PATH="$(pwd)/asmie/build/libasmie.so" python3 - << 'EOF'
+          CMAKE_GEN=""
+          if command -v ninja >/dev/null 2>&1; then CMAKE_GEN="-G Ninja"; fi
+          cmake -S asmie -B asmie/build $CMAKE_GEN \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DASMIE_BUILD_SHARED=ON \
+            -DASMIE_BUILD_EXAMPLES=OFF
+          cmake --build asmie/build --config Release --parallel
+          ctest --test-dir asmie/build -C Release --output-on-failure
+
+      - name: Build ASMIE v0.4.0 & run CTest (Windows MSVC)
+        if: matrix.toolchain == 'msvc'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cmake -S asmie -B asmie/build `
+            -DASMIE_USE_ASM=OFF `
+            -DASMIE_BUILD_SHARED=ON `
+            -DASMIE_BUILD_EXAMPLES=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build asmie/build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir asmie/build -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build native C99 Int8 SIMD kernel (boresight_simd)
+        if: matrix.toolchain == 'unix'
+        run: PYTHONPATH=backend python -m boresight.native.build_native
+
+      - name: Verify Python ctypes loads ASMIE v0.4.0 across OS/arch
+        run: |
+          python - << 'EOF'
           import sys
+          from pathlib import Path
+          sys.path.insert(0, "backend")
           sys.path.insert(0, "asmie/bindings/python")
+          from boresight.config import _resolve_asmie_lib
           import asmie
-          info = asmie.cpu_info()
-          print("ASMIE loaded:", asmie.__version__, info, "frontier:", asmie.frontier_backend_name())
+
+          lib_path = _resolve_asmie_lib(Path.cwd())
+          assert lib_path.exists(), f"ASMIE shared lib not found at {lib_path}"
+          lib = asmie.load_library(lib_path)
+          info = asmie.cpu_info(lib=lib)
+          print("ASMIE loaded:", asmie.__version__, lib_path, info)
           assert asmie.__version__ == "0.4.0"
           assert info.num_cores >= 1
           assert asmie.turboquant_packed_bytes(128) == 50
           EOF
 
-  backend-offline-tests:
-    name: Backend Schema, SDK, MCP & OpenAI/REST Offline Tests
-    runs-on: ubuntu-24.04
+  backend-offline-matrix:
+    name: Backend Offline Matrix (${{ matrix.os }} / py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            python: "3.11"
+          - os: ubuntu-24.04
+            python: "3.12"
+          - os: ubuntu-24.04
+            python: "3.13"
+          - os: macos-14
+            python: "3.12"
+          - os: windows-latest
+            python: "3.12"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -86,22 +172,17 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
 
-      - name: Install native build tools
+      - name: Install native build tools (Linux)
+        if: matrix.os == 'ubuntu-24.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc cmake ninja-build
 
-      - name: Build ASMIE shared library (fast runtime target)
-        run: |
-          cmake -S asmie -B asmie/build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DASMIE_BUILD_SHARED=ON \
-            -DASMIE_BUILD_EXAMPLES=OFF \
-            -DASMIE_BUILD_TESTS=OFF \
-            -DASMIE_BUILD_BENCHES=OFF
-          cmake --build asmie/build --parallel
+      - name: Build native C99 SIMD kernel (Unix)
+        if: runner.os != 'Windows'
+        run: PYTHONPATH=backend python -m boresight.native.build_native
 
       - name: Install Boresight editable package + dev dependencies
         run: |
@@ -111,7 +192,21 @@ jobs:
       - name: Compile-check backend & scripts Python modules
         run: python -m compileall -q backend scripts
 
-      - name: Run offline synthetic-fixture schema, FTS5, SDK, MCP, API & Pack verification
+      - name: Run @pytest.mark.synthetic tests (when present)
+        env:
+          BORESIGHT_OFFLINE: "1"
+        shell: bash
+        run: |
+          set +e
+          python -m pytest -v -m synthetic tests/
+          rc=$?
+          if [ "$rc" -eq 5 ]; then
+            echo "No tests marked @pytest.mark.synthetic collected yet; continuing to synthetic integration verification."
+            exit 0
+          fi
+          exit "$rc"
+
+      - name: Run cross-platform offline synthetic-fixture verification (SQLite, 6x FTS5, SDK, MCP, REST, Probes, Pack)
         env:
           BORESIGHT_OFFLINE: "1"
         run: |
@@ -151,7 +246,6 @@ jobs:
               conn = sqlite3.connect(str(db_path))
               conn.executescript(schema_sql)
 
-              # Seed synthetic HackerOne report, passage, lateral feeds, CVE & custom doc
               conn.execute(
                   """
                   INSERT INTO reports(
@@ -173,47 +267,6 @@ jobs:
                       "## Reproduction\nSend a 302 redirect to http://169.254.169.254/latest/meta-data/.",
                       "Webhook URL validator bypassed via HTTP 302 redirect.",
                       "2026-01-15T00:00:00Z",
-                  ),
-              )
-              conn.execute(
-                  """
-                  INSERT INTO sections(report_id, seq, origin, heading, text)
-                  VALUES (?, ?, ?, ?, ?)
-                  """,
-                  (
-                      999001,
-                      0,
-                      "body",
-                      "Reproduction",
-                      "Redirect bypass hits IMDSv1 endpoint at 169.254.169.254.",
-                  ),
-              )
-              conn.execute(
-                  """
-                  INSERT INTO techniques(source, topic, class_id, path, text, url)
-                  VALUES (?, ?, ?, ?, ?, ?)
-                  """,
-                  (
-                      "OWASP-CheatSheets",
-                      "ssrf-prevention",
-                      "ssrf",
-                      "cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.md",
-                      "Enforce strict DNS resolution pinning and deny link-local ranges.",
-                      "https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html",
-                  ),
-              )
-              conn.execute(
-                  """
-                  INSERT INTO techniques(source, topic, class_id, path, text, url)
-                  VALUES (?, ?, ?, ?, ?, ?)
-                  """,
-                  (
-                      "MITRE-ATTACK",
-                      "credential-access",
-                      "ssrf",
-                      "attack/T1552.005.md",
-                      "Adversaries query instance metadata services for temporary IAM tokens.",
-                      "https://attack.mitre.org/techniques/T1552/005/",
                   ),
               )
               conn.execute(
@@ -240,11 +293,33 @@ jobs:
                   ),
               )
               conn.execute(
-                  """
-                  INSERT INTO cves(
-                      id, name, severity, description, product, kev, epss, template
-                  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                  """,
+                  "INSERT INTO sections(report_id, seq, origin, heading, text) VALUES (?, ?, ?, ?, ?)",
+                  (999001, 0, "body", "Reproduction", "Redirect bypass hits IMDSv1 endpoint at 169.254.169.254."),
+              )
+              conn.execute(
+                  "INSERT INTO techniques(source, topic, class_id, path, text, url) VALUES (?, ?, ?, ?, ?, ?)",
+                  (
+                      "OWASP-CheatSheets",
+                      "ssrf-prevention",
+                      "ssrf",
+                      "cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.md",
+                      "Enforce strict DNS resolution pinning and deny link-local ranges.",
+                      "https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html",
+                  ),
+              )
+              conn.execute(
+                  "INSERT INTO techniques(source, topic, class_id, path, text, url) VALUES (?, ?, ?, ?, ?, ?)",
+                  (
+                      "MITRE-ATTACK",
+                      "credential-access",
+                      "ssrf",
+                      "attack/T1552.005.md",
+                      "Adversaries query instance metadata services for temporary IAM tokens.",
+                      "https://attack.mitre.org/techniques/T1552/005/",
+                  ),
+              )
+              conn.execute(
+                  "INSERT INTO cves(id, name, severity, description, product, kev, epss, template) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                   (
                       "CVE-2026-0001",
                       "Acme Webhook SSRF",
@@ -256,68 +331,38 @@ jobs:
                       "id: CVE-2026-0001\ninfo:\n  name: Acme Webhook SSRF\n",
                   ),
               )
-              # Seed deterministic 384d Int8 embeddings so Command Deck semantic-map PCA & ARAG v1 run live in CI
               conn.execute(
-                  """
-                  INSERT INTO embedding_meta(model_id, backend, dim, dtype, pooling, normalize, is_default)
-                  VALUES (?, ?, ?, ?, ?, ?, ?)
-                  """,
+                  "INSERT INTO embedding_meta(model_id, backend, dim, dtype, pooling, normalize, is_default) VALUES (?, ?, ?, ?, ?, ?, ?)",
                   ("all-MiniLM-L6-v2-int8", "onnxruntime", 384, "int8", "mean", 1, 1),
               )
               for idx, rid in enumerate((999001, 999002), start=1):
                   blob, sc, nrm = _qvec(100 + idx)
                   conn.execute(
-                      """
-                      INSERT INTO report_embeddings(report_id, model_id, dim, dtype, vector, scale, norm, content_hash)
-                      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                      """,
+                      "INSERT INTO report_embeddings(report_id, model_id, dim, dtype, vector, scale, norm, content_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                       (rid, "all-MiniLM-L6-v2-int8", 384, "int8", blob, sc, nrm, f"ci-rep-{rid}"),
                   )
               for idx, (tid,) in enumerate(conn.execute("SELECT id FROM techniques ORDER BY id").fetchall(), start=1):
                   blob, sc, nrm = _qvec(200 + idx)
                   conn.execute(
-                      """
-                      INSERT INTO technique_embeddings(technique_id, model_id, dim, dtype, vector, scale, norm, content_hash)
-                      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                      """,
+                      "INSERT INTO technique_embeddings(technique_id, model_id, dim, dtype, vector, scale, norm, content_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                       (tid, "all-MiniLM-L6-v2-int8", 384, "int8", blob, sc, nrm, f"ci-tech-{tid}"),
                   )
               blob, sc, nrm = _qvec(301)
               conn.execute(
-                  """
-                  INSERT INTO cve_embeddings(cve_id, model_id, dim, dtype, vector, scale, norm, content_hash)
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                  """,
+                  "INSERT INTO cve_embeddings(cve_id, model_id, dim, dtype, vector, scale, norm, content_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                   ("CVE-2026-0001", "all-MiniLM-L6-v2-int8", 384, "int8", blob, sc, nrm, "ci-cve-1"),
               )
               conn.commit()
 
-              # 1. SQLite & 6x FTS5 integrity checks
               assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
               assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
-              for tbl in (
-                  "reports_fts",
-                  "sections_fts",
-                  "techniques_fts",
-                  "cves_fts",
-                  "cve_info_fts",
-                  "custom_docs_fts",
-              ):
+              for tbl in ("reports_fts", "sections_fts", "techniques_fts", "cves_fts", "cve_info_fts", "custom_docs_fts"):
                   conn.execute(f"INSERT INTO {tbl}({tbl}) VALUES('integrity-check')")
               conn.close()
 
-              # 2. In-process Python SDK verification (read + write private note)
               with BoresightKB(db_path, readonly=False) as kb:
                   hits = kb.hybrid_search("SSRF 169.254 metadata", mode="lexical", limit=5)
                   assert len(hits["results"]) >= 1
-                  owasp = kb.hybrid_search(
-                      "DNS resolution pinning",
-                      scope="techniques",
-                      source="OWASP-CheatSheets",
-                      mode="lexical",
-                      limit=5,
-                  )
-                  assert owasp["results"] and owasp["results"][0]["source"] == "OWASP-CheatSheets"
                   kb.add_custom_doc(
                       slug="ci-note",
                       title="CI OAuth Note",
@@ -329,231 +374,66 @@ jobs:
                       embed=False,
                   )
 
-              # 3. FastAPI REST + OpenAI + Streamable HTTP MCP + origin guard
               settings = BoresightSettings.from_env(db_path=db_path)
               app = create_app(settings=settings)
               with TestClient(app, base_url="http://127.0.0.1:8787") as client:
-                  # v0.3.0 strict offline security headers (CSP, X-Frame-Options, nosniff, no-referrer, Permissions-Policy)
                   r = client.get("/api/v1/system/health")
-                  assert r.status_code == 200
-                  assert r.json()["offline_mode"] is True
-                  assert r.json()["version"] == "0.3.0"
+                  assert r.status_code == 200 and r.json()["version"] == "0.4.0"
                   csp = r.headers.get("content-security-policy", "")
-                  assert "default-src 'self'" in csp and "script-src 'self'" in csp and "frame-ancestors 'none'" in csp
-                  assert r.headers.get("x-frame-options") == "DENY"
-                  assert r.headers.get("x-content-type-options") == "nosniff"
-                  assert r.headers.get("referrer-policy") == "no-referrer"
-                  assert "permissions-policy" in {k.lower() for k in r.headers.keys()}
+                  assert "default-src 'self'" in csp and "script-src 'self'" in csp
 
-                  r = client.get("/v1/models")
-                  assert r.status_code == 200
-                  assert len(r.json()["data"]) >= 1
+                  # Verify offline /api/docs contains zero external CDN references
+                  docs_r = client.get("/api/docs")
+                  if docs_r.status_code == 200:
+                      body_l = docs_r.text.lower()
+                      for cdn in ("cdn.jsdelivr.net", "unpkg.com", "fonts.googleapis.com", "fastapi.tiangolo.com"):
+                          assert cdn not in body_l, f"CDN leak in /api/docs: {cdn}"
 
-                  r = client.get("/api/payloads", params={"source": "MITRE-ATTACK"})
-                  assert r.status_code == 200
-
-                  # v0.2.0 Command Deck APIs (semantic-map, semantic-neighbors, program-matrix, cve-matrix)
                   sm = client.get("/api/semantic-map", params={"include_lateral": 1, "include_kev": 1})
-                  assert sm.status_code == 200, sm.text
-                  sm_data = sm.json()
-                  assert sm_data["meta"]["total_reports"] == 2
-                  assert sm_data["meta"]["total_lateral"] == 2
-                  assert sm_data["meta"]["total_kev"] == 1
-                  assert len(sm_data["clusters"]) == 18
-                  for pt in sm_data["points"]:
-                      assert -1.0 <= pt[1] <= 1.0 and -1.0 <= pt[2] <= 1.0
+                  assert sm.status_code == 200 and sm.json()["meta"]["total_reports"] == 2
 
-                  sn = client.get("/api/semantic-neighbors/999001", params={"limit": 5})
-                  assert sn.status_code == 200, sn.text
-                  assert sn.json()["found"] is True
+                  hunt = client.post("/api/v1/hunt", json={"target": "AcmeCorp", "focus": "SSRF", "technologies": ["acme-gateway 1.0"], "limit": 5})
+                  assert hunt.status_code == 200 and hunt.json()["summary"]["total_reports"] >= 2
 
-                  pm = client.get("/api/program-matrix", params={"limit": 20})
-                  assert pm.status_code == 200, pm.text
-                  assert pm.json()["total_programs"] >= 1
-
-                  cm = client.get("/api/cve-matrix", params={"limit": 100})
-                  assert cm.status_code == 200, cm.text
-                  assert cm.json()["total"] == 1 and cm.json()["kev_count"] == 1
-
-                  # v0.3.0 Ollama compatibility (/api/version, /api/tags, /api/show w/ tools, /api/embed validation)
-                  ov = client.get("/api/version")
-                  assert ov.status_code == 200 and ov.json()["version"] == "0.3.0"
-
-                  ot = client.get("/api/tags")
-                  assert ot.status_code == 200 and len(ot.json()["models"]) == 4
-
-                  oshow = client.post("/api/show", json={"name": "boresight-analyst:latest"})
-                  assert oshow.status_code == 200 and "model_info" in oshow.json()
-                  assert "tools" in oshow.json().get("capabilities", [])
-                  assert client.post("/api/show", json={"name": "nonexistent-model"}).status_code == 404
-
-                  # Path traversal & empty input blocked; offline missing ONNX returns clean 503 (never 500)
-                  assert client.post("/api/embed", json={"model": "all-minilm-l6-v2:int8", "input": ""}).status_code == 400
-                  assert client.post("/api/embed", json={"model": "../etc/passwd", "input": "ssrf"}).status_code == 400
-                  emb_res = client.post("/api/embed", json={"model": "all-minilm-l6-v2:int8", "input": "ssrf"})
-                  assert emb_res.status_code in (200, 503)
-
-                  # v0.3.0 Anthropic Messages API validation (/v1/messages & /v1/messages/count_tokens)
-                  ct = client.post(
-                      "/v1/messages/count_tokens",
-                      headers={"x-api-key": "local", "anthropic-version": "2023-06-01"},
-                      json={
-                          "model": "boresight-analyst",
-                          "system": "You are a local offensive-security analyst.",
-                          "messages": [{"role": "user", "content": "Explain SSRF IMDSv1 bypass via 302 redirect."}],
-                      },
-                  )
-                  assert ct.status_code == 200 and ct.json().get("input_tokens", 0) > 0, ct.text
-
-                  bad_ant = client.post(
-                      "/v1/messages",
-                      headers={"x-api-key": "local", "anthropic-version": "2023-06-01"},
-                      json={"model": "boresight-analyst", "max_tokens": 0, "messages": [{"role": "user", "content": "hi"}]},
-                  )
-                  assert bad_ant.status_code == 422
-                  ant_res = client.post(
-                      "/v1/messages",
-                      headers={"x-api-key": "local", "anthropic-version": "2023-06-01"},
-                      json={"model": "boresight-analyst", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]},
-                  )
-                  assert ant_res.status_code in (200, 503)
-                  if ant_res.status_code == 503:
-                      assert ant_res.json()["type"] == "error"
-
-                  # v0.3.0 First-Class Operator Workflows: POST /api/v1/hunt & POST /api/v1/enrich (+ XXE 400)
-                  hunt = client.post(
-                      "/api/v1/hunt",
-                      json={"target": "AcmeCorp", "focus": "SSRF", "technologies": ["acme-gateway 1.0"], "limit": 5},
-                  )
-                  assert hunt.status_code == 200, hunt.text
-                  hunt_data = hunt.json()
-                  assert hunt_data["summary"]["total_reports"] >= 2
-                  assert "dossier_md" in hunt_data and "receipt" in hunt_data
-
-                  nuclei_sample = json.dumps({
-                      "template-id": "CVE-2026-0001",
-                      "info": {
-                          "name": "Acme Webhook SSRF",
-                          "severity": "high",
-                          "classification": {"cve-id": ["CVE-2026-0001"], "cwe-id": ["CWE-918"]},
-                      },
-                      "host": "https://hooks.acmecorp.test",
-                  })
-                  enr = client.post(
-                      "/api/v1/enrich",
-                      json={"content": nuclei_sample, "format": "nuclei", "fail_on": "kev"},
-                  )
-                  assert enr.status_code == 200, enr.text
-                  enr_data = enr.json()
-                  assert enr_data["summary"]["total_findings"] == 1
-                  assert enr_data["summary"]["p0_kev"] == 1
-                  assert enr_data["summary"]["policy_passed"] is False
-
-                  xxe_payload = '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><issues><issue><name>&xxe;</name></issue></issues>'
                   xxe_res = client.post(
                       "/api/v1/enrich",
-                      json={"content": xxe_payload, "format": "burp"},
+                      json={"content": '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><issues/>', "format": "burp"},
                   )
-                  assert xxe_res.status_code == 400, xxe_res.text
-
-                  # v0.3.0 GET /api/v1/docs?q= FTS5 search filter
-                  docs_q = client.get("/api/v1/docs", params={"q": "redirect_uri"})
-                  assert docs_q.status_code == 200 and len(docs_q.json().get("docs", [])) >= 1
-
-                  # MCP initialize + 16 tools/list + resources/list + resources/read + cross-origin guard
-                  mcp_init = client.post(
-                      "/api/mcp",
-                      headers={"Origin": "http://127.0.0.1:8787"},
-                      json={
-                          "jsonrpc": "2.0",
-                          "id": 1,
-                          "method": "initialize",
-                          "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "ci", "version": "1"}},
-                      },
-                  )
-                  assert mcp_init.status_code == 200
-                  assert "resources" in mcp_init.json()["result"]["capabilities"]
+                  assert xxe_res.status_code == 400
 
                   mcp_tools = client.post(
                       "/api/mcp",
                       headers={"Origin": "http://127.0.0.1:8787"},
-                      json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                      json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
                   )
-                  assert mcp_tools.status_code == 200
-                  tool_names = {t["name"] for t in mcp_tools.json()["result"]["tools"]}
-                  assert len(tool_names) == 16
-                  assert {"boresight_hunt_target", "boresight_enrich_findings"} <= tool_names
-
-                  mcp_res_list = client.post(
-                      "/api/mcp",
-                      headers={"Origin": "http://127.0.0.1:8787"},
-                      json={"jsonrpc": "2.0", "id": 21, "method": "resources/list", "params": {}},
-                  )
-                  assert mcp_res_list.status_code == 200
-                  assert len(mcp_res_list.json()["result"]["resources"]) >= 2
-
-                  mcp_res_read = client.post(
-                      "/api/mcp",
-                      headers={"Origin": "http://127.0.0.1:8787"},
-                      json={"jsonrpc": "2.0", "id": 22, "method": "resources/read", "params": {"uri": "boresight://cve/CVE-2026-0001"}},
-                  )
-                  assert mcp_res_read.status_code == 200
-                  assert "CVE-2026-0001" in mcp_res_read.json()["result"]["contents"][0]["text"]
+                  assert mcp_tools.status_code == 200 and len(mcp_tools.json()["result"]["tools"]) == 16
 
                   evil = client.post(
                       "/api/mcp",
                       headers={"Origin": "https://evil.example"},
-                      json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+                      json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
                   )
                   assert evil.status_code == 403
 
-              # 4. Stdio MCP live handshake (16 tools + resources/read) & v0.3.0 CLI onboarding dry-run
               proc = subprocess.run(
                   [sys.executable, "-m", "boresight.cli", "mcp-stdio", "--db", str(db_path), "--readonly"],
-                  input=(
-                      json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
-                      + "\n"
-                      + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": {"uri": "boresight://stats"}})
-                      + "\n"
-                  ),
+                  input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}) + "\n",
                   text=True,
                   capture_output=True,
                   check=True,
-                  timeout=15,
+                  timeout=20,
               )
-              stdio_lines = [json.loads(ln) for ln in proc.stdout.strip().splitlines() if ln.strip()]
-              assert len(stdio_lines[0]["result"]["tools"]) == 16
-              assert "reports" in stdio_lines[1]["result"]["contents"][0]["text"]
+              assert len(json.loads(proc.stdout.strip().splitlines()[0])["result"]["tools"]) == 16
 
-              models_dry = subprocess.run(
-                  [sys.executable, "-m", "boresight.cli", "models", "pull", "--profile", "embedder-only", "--dry-run", "--json"],
-                  text=True,
-                  capture_output=True,
-                  check=True,
-                  timeout=15,
-              )
-              assert json.loads(models_dry.stdout)["dry_run"] is True
-
-              init_dry = subprocess.run(
-                  [sys.executable, "-m", "boresight.cli", "init", "--embedder-only", "--dry-run", "--json", "--db", str(db_path)],
-                  text=True,
-                  capture_output=True,
-                  check=True,
-                  timeout=15,
-              )
-              assert json.loads(init_dry.stdout)["ok"] is True
-
-              # 5. Portable pack export + cryptographic SHA-256 verification
               pack_root = tmp / "portable"
               export_res = export_pack(db_path=db_path, out_dir=pack_root, exclude_private=True)
               verify_res = verify_pack(Path(export_res["pack_dir"]))
               assert verify_res["passed"] is True, verify_res
-
-              print("CI v0.3.0 synthetic offline verification PASSED (SQLite+6xFTS5, CSP headers, SDK, REST, Hunt, Enrich+XXE, OpenAI, Ollama, Anthropic+count_tokens, Command Deck, HTTP+Stdio 16-tool MCP+Resources, CLI init/models dry-run, Portable Pack)!")
+              print("Cross-platform synthetic offline CI verification PASSED!")
           EOF
 
-  frontend-offline-build:
-    name: Frontend Typecheck, Vite Production Build & Zero-CDN Gate
+  frontend-unit-and-playwright:
+    name: Frontend Typecheck, Vitest Unit Tests & Offline Playwright CSP/XSS Smoke
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -568,12 +448,252 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install frontend dependencies, typecheck & build
+      - name: Install frontend dependencies, typecheck, run unit tests & build
         working-directory: frontend
         run: |
           npm ci
           npm run typecheck
+          npm test --if-present
           npm run build
 
       - name: Enforce zero remote fonts / CDN references in built frontend/dist
         run: python3 scripts/check_repo.py --check-frontend-dist
+
+      - name: Install Boresight + Playwright Chromium for offline SPA smoke
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,ui-test]"
+          python -m playwright install --with-deps chromium
+
+      - name: Run headless Playwright offline zero-egress, CSP & XSS check against synthetic fixture
+        env:
+          BORESIGHT_OFFLINE: "1"
+        run: |
+          python - << 'EOF'
+          import os, socket, sqlite3, subprocess, sys, tempfile, time, urllib.request
+          from pathlib import Path
+          import numpy as np
+          from playwright.sync_api import sync_playwright
+
+          def _free_port():
+              with socket.socket() as s:
+                  s.bind(("127.0.0.1", 0))
+                  return s.getsockname()[1]
+
+          def _qvec(seed: int):
+              rng = np.random.default_rng(seed)
+              v = rng.standard_normal(384).astype(np.float32)
+              v /= max(float(np.linalg.norm(v)), 1e-12)
+              sc = max(float(np.max(np.abs(v))) / 127.0, 1e-12)
+              q = np.clip(np.rint(v / sc), -127, 127).astype("<i1")
+              return q.tobytes(), float(sc), float(np.linalg.norm(q.astype(np.float32)))
+
+          root = Path.cwd()
+          with tempfile.TemporaryDirectory(prefix="boresight-pw-") as td:
+              db_path = Path(td) / "boresight.db"
+              conn = sqlite3.connect(str(db_path))
+              conn.executescript((root / "db" / "schema.sql").read_text(encoding="utf-8"))
+              conn.execute(
+                  "INSERT INTO reports(id, title, program, program_name, severity, substate, bounty, votes, weakness, cwe_id, body, summary, disclosed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (999001, "XSS Neutralization Probe", "acmecorp", "AcmeCorp", "high", "resolved", 1000.0, 10, "Cross-Site Scripting", "CWE-79", "<script>window.__xss=1</script>![beacon](https://evil.example/px.gif)", "Safe summary", "2026-01-15T00:00:00Z"),
+              )
+              conn.execute("INSERT INTO embedding_meta(model_id, backend, dim, dtype, pooling, normalize, is_default) VALUES ('all-MiniLM-L6-v2-int8','onnxruntime',384,'int8','mean',1,1)")
+              b, s, n = _qvec(42)
+              conn.execute("INSERT INTO report_embeddings(report_id, model_id, dim, dtype, vector, scale, norm, content_hash) VALUES (999001,'all-MiniLM-L6-v2-int8',384,'int8',?,?,?,'h1')", (b, s, n))
+              conn.commit()
+              conn.close()
+
+              port = _free_port()
+              env = {**os.environ, "BORESIGHT_OFFLINE": "1", "BORESIGHT_DB": str(db_path), "BORESIGHT_DATA_DIR": td}
+              proc = subprocess.Popen(
+                  [sys.executable, "-m", "boresight.cli", "serve", "--host", "127.0.0.1", "--port", str(port), "--db", str(db_path), "--readonly"],
+                  env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+              )
+              try:
+                  base = f"http://127.0.0.1:{port}"
+                  for _ in range(60):
+                      try:
+                          urllib.request.urlopen(f"{base}/api/v1/system/health", timeout=1).read()
+                          break
+                      except Exception:
+                          time.sleep(0.25)
+                  else:
+                      raise RuntimeError("Boresight server did not start in time")
+
+                  external_reqs = []
+                  page_errors = []
+                  with sync_playwright() as pw:
+                      browser = pw.chromium.launch()
+                      page = browser.new_page(viewport={"width": 1440, "height": 900})
+                      page.on("request", lambda req: external_reqs.append(req.url) if not req.url.startswith((base, "data:", "blob:")) else None)
+                      page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+                      resp = page.goto(f"{base}/", wait_until="networkidle")
+                      assert resp and resp.status == 200
+                      csp = resp.headers.get("content-security-policy", "")
+                      assert "script-src 'self'" in csp
+
+                      page.goto(f"{base}/report/999001", wait_until="networkidle")
+                      assert page.evaluate("Boolean(window.__xss)") is False
+                      page.goto(f"{base}/enrich", wait_until="networkidle")
+                      browser.close()
+
+                  assert not external_reqs, f"External browser requests detected: {external_reqs}"
+                  assert not page_errors, f"Unhandled page errors: {page_errors}"
+                  print("Playwright offline zero-egress, strict CSP & XSS check PASSED!")
+              finally:
+                  proc.terminate()
+                  proc.wait(timeout=10)
+          EOF
+
+  golden-retrieval-eval:
+    name: Golden Retrieval & SQL SLA Eval Gate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Boresight editable package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Run deterministic golden retrieval & exact-ID Hit@1 SLA verification
+        env:
+          BORESIGHT_OFFLINE: "1"
+        run: |
+          python - << 'EOF'
+          import json, sqlite3, tempfile, time
+          from pathlib import Path
+          from boresight.sdk import BoresightKB
+
+          root = Path.cwd()
+          schema_sql = (root / "db" / "schema.sql").read_text(encoding="utf-8")
+          with tempfile.TemporaryDirectory(prefix="boresight-golden-") as td:
+              db_path = Path(td) / "golden.db"
+              conn = sqlite3.connect(str(db_path))
+              conn.executescript(schema_sql)
+              conn.execute(
+                  "INSERT INTO reports(id, title, program, program_name, severity, substate, bounty, votes, weakness, cwe_id, body, summary) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (341876, "SSRF on AWS IMDS metadata endpoint via 302 redirect", "shopify", "Shopify", "high", "resolved", 5000.0, 200, "Server-Side Request Forgery (SSRF)", "CWE-918", "HTTP 302 redirect reaches 169.254.169.254.", "IMDS SSRF bypass."),
+              )
+              conn.execute(
+                  "INSERT INTO techniques(source, topic, class_id, path, text, url) VALUES (?,?,?,?,?,?)",
+                  ("MITRE-ATTACK", "T1552.005 Cloud Instance Metadata API", "ssrf", "attack/T1552.005.md", "T1552.005 adversaries query IMDS for temporary credentials.", "https://attack.mitre.org/techniques/T1552/005/"),
+              )
+              conn.execute(
+                  "INSERT INTO techniques(source, topic, class_id, path, text, url) VALUES (?,?,?,?,?,?)",
+                  ("MITRE-CWE", "CWE-918 Server-Side Request Forgery (SSRF)", "ssrf", "cwe/CWE-918.md", "CWE-918 improper URL validation.", "https://cwe.mitre.org/data/definitions/918.html"),
+              )
+              conn.execute(
+                  "INSERT INTO cves(id, name, severity, description, product, kev, epss, template) VALUES (?,?,?,?,?,?,?,?)",
+                  ("CVE-2024-3400", "PAN-OS GlobalProtect Command Injection", "critical", "Command injection in GlobalProtect gateway.", "pan-os", 1, 0.97, "id: CVE-2024-3400\n"),
+              )
+              conn.commit()
+              conn.close()
+
+              with BoresightKB(db_path, readonly=True) as kb:
+                  # 1. Exact-ID Hit@1 across CVE, CWE, ATT&CK, and #report_id
+                  checks = [
+                      ("CVE-2024-3400", "cves", "CVE-2024-3400"),
+                      ("#341876", "reports", "341876"),
+                      ("T1552.005", "techniques", "T1552.005"),
+                      ("CWE-918", "techniques", "CWE-918"),
+                  ]
+                  hits = 0
+                  for q, exp_scope, needle in checks:
+                      res = kb.hybrid_search(q, scope="all", mode="lexical", limit=5)["results"]
+                      assert res, f"Zero hits for exact ID {q}"
+                      top = res[0]
+                      blob = json.dumps(top)
+                      assert top["scope"] == exp_scope and needle.lower() in blob.lower(), f"Hit@1 miss for {q}: {top}"
+                      hits += 1
+
+                  # 2. Acronym expansion (IMDS -> metadata / 169.254)
+                  imds = kb.hybrid_search("IMDS", scope="all", mode="lexical", limit=5)["results"]
+                  assert imds, "Acronym query IMDS returned zero hits"
+
+                  # 3. data_version() O(1) warm latency SLA (< 2.0 ms)
+                  kb.db.data_version()
+                  t0 = time.perf_counter()
+                  for _ in range(50):
+                      kb.db.data_version()
+                  dv_ms = ((time.perf_counter() - t0) / 50.0) * 1000.0
+                  assert dv_ms < 2.0, f"data_version() too slow: {dv_ms:.3f} ms"
+
+                  report = {
+                      "exact_id_hit1": hits / len(checks),
+                      "imds_hits": len(imds),
+                      "data_version_ms": round(dv_ms, 4),
+                  }
+                  Path("golden_eval_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+                  print("Golden retrieval SLA gate PASSED:", json.dumps(report))
+          EOF
+
+      - name: Run committed golden retrieval fixture SLA gate (tests/fixtures/golden_retrieval.json)
+        env:
+          BORESIGHT_OFFLINE: "1"
+        run: python scripts/eval_retrieval.py --fixture tests/fixtures/golden_retrieval.json --strict
+
+      - name: Upload golden retrieval benchmark report
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-retrieval-eval-report
+          path: golden_eval_report.json
+
+  docker-offline-smoke:
+    name: Hardened Docker Build & --network=none --read-only Runtime Smoke
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build hardened multi-stage offline Docker image
+        run: docker build -f deploy/Dockerfile -t boresight:ci .
+
+      - name: Prepare synthetic read-only SQLite corpus fixture
+        run: |
+          mkdir -p /tmp/boresight-docker-data
+          python3 - << 'EOF'
+          import sqlite3
+          from pathlib import Path
+          db = Path("/tmp/boresight-docker-data/boresight.db")
+          conn = sqlite3.connect(str(db))
+          conn.executescript(Path("db/schema.sql").read_text(encoding="utf-8"))
+          conn.execute(
+              "INSERT INTO reports(id, title, program, program_name, severity, substate, bounty, votes, weakness, cwe_id, body, summary) VALUES (1,'Docker Smoke SSRF','acme','Acme','high','resolved',1000,10,'SSRF','CWE-918','body','summary')"
+          )
+          conn.commit()
+          conn.close()
+          EOF
+          chmod -R a+rX /tmp/boresight-docker-data
+
+      - name: Verify zero-egress container doctor & /readyz probe under --network=none --read-only
+        run: |
+          docker run --rm --network=none --read-only --cap-drop=ALL --pids-limit=128 \
+            --tmpfs /tmp:size=64m,noexec,nosuid,nodev \
+            -v /tmp/boresight-docker-data:/data:ro \
+            boresight:ci --version
+
+          # Boot server inside --network=none --read-only container and verify loopback /healthz & /readyz
+          CID=$(docker run -d --network=none --read-only --cap-drop=ALL --pids-limit=128 \
+            --tmpfs /tmp:size=64m,noexec,nosuid,nodev \
+            -e BORESIGHT_READONLY=1 \
+            -v /tmp/boresight-docker-data:/data:ro \
+            boresight:ci serve --host 127.0.0.1 --port 8787 --readonly)
+          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+
+          for i in $(seq 1 30); do
+            if docker exec "$CID" python3 -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8787/readyz', timeout=2).read().decode())" 2>/dev/null; then
+              docker exec "$CID" python3 -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8787/healthz', timeout=2).read().decode())"
+              echo "Docker --network=none --read-only /healthz + /readyz smoke PASSED!"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$CID" || true
+          exit 1

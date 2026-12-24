@@ -95,6 +95,57 @@
   border: 1px solid var(--line);
 }
 
+.noteForm[data-drag] {
+  border-color: var(--local);
+  background: rgba(var(--local-rgb), 0.08);
+}
+
+.splitWrap {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.livePreview {
+  padding: 8px 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  max-height: 240px;
+  overflow-y: auto;
+  font-size: 0.84rem;
+}
+
+.miniExportBtn,
+.loadMoreBtn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 5px;
+  background: var(--raise);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  font-size: 0.72rem;
+  font-variation-settings: "MONO" 0.55;
+}
+
+.loadMoreBtn {
+  height: 34px;
+  padding: 0 14px;
+}
+
+.miniExportBtn:hover,
+.loadMoreBtn:hover {
+  border-color: var(--signal);
+  color: var(--signal);
+}
+
+.dangerBtn {
+  background: rgba(var(--kev-rgb), 0.14) !important;
+  border-color: var(--kev) !important;
+  color: var(--kev) !important;
+  font-weight: 600;
+}
+
 .noteForm label {
   display: block;
   font-size: 0.7rem;
