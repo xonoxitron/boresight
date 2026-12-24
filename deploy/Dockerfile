@@ -73,7 +73,7 @@ RUN npm run typecheck && npm run build
 # ============================================================================
 # Stage 3: Minimal Non-Root Offline Python 3.12 Production Runtime
 # ============================================================================
-FROM python:3.12-slim-bookworm AS runtime
+FROM python:3.15-slim-bookworm AS runtime
 
 LABEL org.opencontainers.image.title="Boresight" \
       org.opencontainers.image.description="100% local offensive-security intelligence engine and 5-lens optical command deck powered by ASMIE v0.4.0" \
