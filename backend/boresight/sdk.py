@@ -1333,7 +1333,7 @@ def _rotate_key_fallback(db: Database, *, label: Optional[str] = None) -> Receip
 
     key_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_kr = keyring_path.with_name(keyring_path.name + ".tmp")
-    fd_kr = os.open(str(tmp_kr), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd_kr = os.open(str(tmp_kr), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
     try:
         os.write(
             fd_kr,
@@ -1354,7 +1354,7 @@ def _rotate_key_fallback(db: Database, *, label: Optional[str] = None) -> Receip
         pass
 
     tmp_k = key_path.with_name(key_path.name + ".tmp")
-    fd_k = os.open(str(tmp_k), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd_k = os.open(str(tmp_k), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
     try:
         os.write(fd_k, new_key)
     finally:

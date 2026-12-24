@@ -134,10 +134,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         out = build_shared_lib(output_path=args.output, compiler=args.cc, verbose=not args.quiet)
         if not args.quiet:
-            from . import reload_simd_lib, simd_isa
+            try:
+                from . import reload_simd_lib, simd_isa
 
-            reload_simd_lib(out)
-            print(f"[boresight_simd] Loaded ISA: {simd_isa()}")
+                reload_simd_lib(out)
+                print(f"[boresight_simd] Loaded ISA: {simd_isa()}")
+            except ImportError:
+                # Allow compiling libboresight_simd before numpy/boresight are installed
+                import ctypes
+
+                lib = ctypes.CDLL(str(out))
+                lib.boresight_simd_isa.restype = ctypes.c_char_p
+                isa = (lib.boresight_simd_isa() or b"native").decode("utf-8", errors="replace")
+                print(f"[boresight_simd] Loaded ISA: {isa}")
         return 0
     except Exception as exc:
         print(f"[boresight_simd] ERROR: {exc}", file=sys.stderr)

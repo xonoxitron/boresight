@@ -113,10 +113,13 @@ def _legacy_kid(key: bytes) -> str:
     return f"rk_{hashlib.sha256(key).hexdigest()[:12]}"
 
 
-def _stat_sig(key_path: Path, kr_path: Path) -> Tuple[Optional[int], Optional[int]]:
-    k_ns = key_path.stat().st_mtime_ns if key_path.exists() else None
-    kr_ns = kr_path.stat().st_mtime_ns if kr_path.exists() else None
-    return (k_ns, kr_ns)
+def _stat_sig(key_path: Path, kr_path: Path) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int]]]:
+    k_st = key_path.stat() if key_path.exists() else None
+    kr_st = kr_path.stat() if kr_path.exists() else None
+    return (
+        (k_st.st_mtime_ns, k_st.st_size) if k_st is not None else None,
+        (kr_st.st_mtime_ns, kr_st.st_size) if kr_st is not None else None,
+    )
 
 
 def _read_raw_key_with_retry(key_path: Path, retries: int = 8) -> Optional[bytes]:
@@ -134,19 +137,22 @@ def _read_raw_key_with_retry(key_path: Path, retries: int = 8) -> Optional[bytes
     return None
 
 
+_O_BINARY = getattr(os, "O_BINARY", 0)
+
+
 def _atomic_create_key_file(key_path: Path) -> bytes:
     """Create a 32-byte key file atomically using `O_CREAT | O_EXCL` with retry-read on race."""
     key_path.parent.mkdir(parents=True, exist_ok=True)
     new_key = secrets.token_bytes(32)
     try:
-        fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY, 0o600)
     except FileExistsError:
         existing = _read_raw_key_with_retry(key_path)
         if existing is not None:
             return existing
         # Rare edge case: stale 0-byte file; replace atomically via tmp file
         tmp_path = key_path.with_name(f".{key_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
-        tfd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        tfd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY, 0o600)
         try:
             os.write(tfd, new_key)
             os.fsync(tfd)
@@ -170,7 +176,7 @@ def _atomic_write_json_0600(path: Path, payload: Dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY, 0o600)
     try:
         os.write(fd, data)
         os.fsync(fd)
@@ -186,7 +192,7 @@ def _atomic_write_json_0600(path: Path, payload: Dict[str, Any]) -> None:
 def _atomic_write_raw_0600(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY, 0o600)
     try:
         os.write(fd, data)
         os.fsync(fd)

@@ -616,7 +616,7 @@ def _restore_state_fallback(
             if src_k.is_file():
                 dst_key.parent.mkdir(parents=True, exist_ok=True)
                 tmp_k = dst_key.with_name(dst_key.name + ".restore.tmp")
-                fd = os.open(str(tmp_k), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                fd = os.open(str(tmp_k), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
                 try:
                     os.write(fd, src_k.read_bytes())
                 finally:

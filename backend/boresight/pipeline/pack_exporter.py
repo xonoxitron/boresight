@@ -1817,7 +1817,7 @@ def _atomic_write_secret_file(src_file: Path, dst_file: Path, mode: int = 0o600)
     dst_file.parent.mkdir(parents=True, exist_ok=True)
     raw = src_file.read_bytes()
     tmp_dst = dst_file.parent / f".{dst_file.name}.restore.{os.getpid()}.tmp"
-    fd = os.open(str(tmp_dst), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    fd = os.open(str(tmp_dst), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), mode)
     try:
         os.write(fd, raw)
     finally:

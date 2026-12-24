@@ -112,8 +112,8 @@ asmie:
 
 native:
 	@if [ -f backend/boresight/native/build_native.py ]; then \
-		echo "[boresight] Building native C99 SIMD Int8 kernel via boresight.native.build_native..."; \
-		if [ -x "$(VENV_PY)" ]; then PYTHONPATH=backend "$(VENV_PY)" -m boresight.native.build_native; else PYTHONPATH=backend "$(PYTHON)" -m boresight.native.build_native; fi; \
+		echo "[boresight] Building native C99 SIMD Int8 kernel via build_native.py..."; \
+		if [ -x "$(VENV_PY)" ]; then "$(VENV_PY)" backend/boresight/native/build_native.py; else "$(PYTHON)" backend/boresight/native/build_native.py; fi; \
 	elif [ -f backend/boresight/native/boresight_simd.c ]; then \
 		echo "[boresight] Building native C99 SIMD Int8 kernel (backend/boresight/native/boresight_simd.c)..."; \
 		UNAME_S="$$(uname -s 2>/dev/null || echo Linux)"; \

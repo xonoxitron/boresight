@@ -123,7 +123,7 @@ jobs:
             os: ubuntu-24.04-arm
             ext: tar.gz
           - target: darwin-arm64
-            os: macos-14
+            os: macos-15
             ext: tar.gz
           - target: windows-x86_64
             os: windows-latest
@@ -154,7 +154,7 @@ jobs:
             -DASMIE_BUILD_EXAMPLES=OFF
           cmake --build asmie/build --config Release --parallel
           ctest --test-dir asmie/build -C Release --output-on-failure
-          PYTHONPATH=backend python -m boresight.native.build_native
+          python backend/boresight/native/build_native.py
 
           STAGE="release-native/boresight-native-${{ needs.verify-release-gate.outputs.tag }}-${{ matrix.target }}"
           mkdir -p "$STAGE/lib" "$STAGE/bin"

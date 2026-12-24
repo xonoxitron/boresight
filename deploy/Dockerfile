@@ -34,6 +34,7 @@ COPY asmie/src ./src
 
 RUN cmake -S . -B build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_FLAGS="-Wno-error=stringop-overflow" \
         -DASMIE_BUILD_SHARED=ON \
         -DASMIE_BUILD_EXAMPLES=OFF \
         -DASMIE_BUILD_TESTS=OFF \

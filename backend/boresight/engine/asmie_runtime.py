@@ -1644,13 +1644,78 @@ class AsmieRuntime:
                 ) from exc
             raise ValueError(f"Failed to load LoRA adapter {path.name}: {exc}") from exc
 
+    @staticmethod
+    def _verify_lora_pure_python(path: Path, expected_sha256: Optional[str] = None) -> Dict[str, Any]:
+        """Pure-Python ASML v1 header & cryptographic SHA-256 verification fallback when libasmie is absent."""
+        import struct
+
+        if not path.is_file():
+            raise FileNotFoundError(f"Configured LoRA adapter not found: {path}")
+        clean_sha: Optional[str] = None
+        if expected_sha256 is not None and str(expected_sha256).strip():
+            clean_sha = str(expected_sha256).strip().lower()
+            if len(clean_sha) != 64 or any(c not in "0123456789abcdef" for c in clean_sha):
+                raise ValueError(
+                    f"Invalid LoRA SHA-256 digest {expected_sha256!r}: expected 64 lowercase hex characters."
+                )
+
+        raw = path.read_bytes()
+        if len(raw) < 48:
+            raise ValueError(f"Failed to load LoRA adapter {path.name}: file too small ({len(raw)} bytes)")
+        (
+            magic,
+            version,
+            _reserved,
+            flags,
+            n_layers,
+            rank,
+            _alpha,
+            _hidden,
+            _kv_dim,
+            _ffn_dim,
+            _target_mask,
+            payload_bytes,
+        ) = struct.unpack("<IHHIIIfIIIIQ", raw[:48])
+        if magic != 0x4C4D5341 or version != 1:
+            raise ValueError(f"Failed to load LoRA adapter {path.name}: invalid ASML magic/version")
+        has_sha256 = bool(flags & 1)
+        expected_size = 48 + int(payload_bytes) + (32 if has_sha256 else 0)
+        if len(raw) != expected_size or n_layers == 0 or rank == 0:
+            raise ValueError(
+                f"Failed to load LoRA adapter {path.name}: size/geometry mismatch ({len(raw)} != {expected_size})"
+            )
+
+        body = raw[: 48 + int(payload_bytes)]
+        computed_sha = hashlib.sha256(body).hexdigest()
+        if has_sha256:
+            embedded_sha = raw[48 + int(payload_bytes) : expected_size].hex()
+            if not secrets.compare_digest(computed_sha, embedded_sha):
+                raise ValueError(
+                    f"LoRA adapter SHA-256 verification failed for {path.name}: embedded trailer mismatch"
+                )
+        if clean_sha and not secrets.compare_digest(computed_sha, clean_sha):
+            raise ValueError(
+                f"LoRA adapter SHA-256 verification failed for {path.name} "
+                f"(expected sha256={clean_sha[:16]}..., got {computed_sha[:16]}...)"
+            )
+        return {
+            "path": str(path),
+            "rank": int(rank),
+            "n_layers": int(n_layers),
+            "sha256": computed_sha,
+            "verified": True,
+        }
+
     def verify_lora(self, lora_path: str | Path, expected_sha256: Optional[str] = None) -> Dict[str, Any]:
         """Load, verify SHA-256 integrity, and immediately close an `.asml` LoRA adapter."""
+        path = Path(lora_path).expanduser().resolve()
+        if not self.settings.asmie_lib_path.is_file():
+            return self._verify_lora_pure_python(path, expected_sha256=expected_sha256)
         asmie = self._import_asmie()
-        lora = self._load_lora_handle(asmie, Path(lora_path), expected_sha256=expected_sha256)
+        lora = self._load_lora_handle(asmie, path, expected_sha256=expected_sha256)
         try:
             return {
-                "path": str(Path(lora_path).expanduser().resolve()),
+                "path": str(path),
                 "rank": int(lora.rank),
                 "n_layers": int(lora.n_layers),
                 "sha256": str(lora.sha256_hex),
@@ -1819,7 +1884,7 @@ class AsmieRuntime:
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
-                fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
                 try:
                     os.write(fd, blob)
                 finally:

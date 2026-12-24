@@ -75,7 +75,7 @@ jobs:
             python: "3.12"
             toolchain: unix
           - label: macos-arm64-clang
-            os: macos-14
+            os: macos-15
             python: "3.12"
             toolchain: unix
           - label: windows-x64-msvc
@@ -126,9 +126,10 @@ jobs:
 
       - name: Build native C99 Int8 SIMD kernel (boresight_simd)
         if: matrix.toolchain == 'unix'
-        run: PYTHONPATH=backend python -m boresight.native.build_native
+        run: python backend/boresight/native/build_native.py
 
       - name: Verify Python ctypes loads ASMIE v0.4.0 across OS/arch
+        shell: bash
         run: |
           python - << 'EOF'
           import sys
@@ -161,7 +162,7 @@ jobs:
             python: "3.12"
           - os: ubuntu-24.04
             python: "3.13"
-          - os: macos-14
+          - os: macos-15
             python: "3.12"
           - os: windows-latest
             python: "3.12"
@@ -182,7 +183,7 @@ jobs:
 
       - name: Build native C99 SIMD kernel (Unix)
         if: runner.os != 'Windows'
-        run: PYTHONPATH=backend python -m boresight.native.build_native
+        run: python backend/boresight/native/build_native.py
 
       - name: Install Boresight editable package + dev dependencies
         run: |
@@ -209,6 +210,7 @@ jobs:
       - name: Run cross-platform offline synthetic-fixture verification (SQLite, 6x FTS5, SDK, MCP, REST, Probes, Pack)
         env:
           BORESIGHT_OFFLINE: "1"
+        shell: bash
         run: |
           python - << 'EOF'
           import json
@@ -582,11 +584,11 @@ jobs:
               )
               conn.execute(
                   "INSERT INTO techniques(source, topic, class_id, path, text, url) VALUES (?,?,?,?,?,?)",
-                  ("MITRE-ATTACK", "T1552.005 Cloud Instance Metadata API", "ssrf", "attack/T1552.005.md", "T1552.005 adversaries query IMDS for temporary credentials.", "https://attack.mitre.org/techniques/T1552/005/"),
+                  ("MITRE-ATTACK", "ATT&CK / Credential Access", "SSRF", "T1552.005: Cloud Instance Metadata API", "T1552.005 adversaries query IMDS for temporary credentials.", "https://attack.mitre.org/techniques/T1552/005/"),
               )
               conn.execute(
                   "INSERT INTO techniques(source, topic, class_id, path, text, url) VALUES (?,?,?,?,?,?)",
-                  ("MITRE-CWE", "CWE-918 Server-Side Request Forgery (SSRF)", "ssrf", "cwe/CWE-918.md", "CWE-918 improper URL validation.", "https://cwe.mitre.org/data/definitions/918.html"),
+                  ("MITRE-CWE", "CWE / Server-Side Request Forgery", "SSRF", "CWE-918: Server-Side Request Forgery (SSRF)", "CWE-918 improper URL validation.", "https://cwe.mitre.org/data/definitions/918.html"),
               )
               conn.execute(
                   "INSERT INTO cves(id, name, severity, description, product, kev, epss, template) VALUES (?,?,?,?,?,?,?,?)",
