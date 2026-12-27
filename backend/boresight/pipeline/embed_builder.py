@@ -26,7 +26,7 @@ from pathlib import Path
 import queue
 import sqlite3
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import onnxruntime as ort
@@ -446,8 +446,6 @@ def _fetch_pending_items(
 
     Each pending item is `(pk, extra_report_id_or_None, canonical_text, content_hash)`.
     """
-    lim_clause = f" LIMIT {int(limit)}" if limit and limit > 0 else ""
-
     if scope == "reports":
         existing = {
             r[0]: r[1]

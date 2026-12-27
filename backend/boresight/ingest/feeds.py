@@ -360,26 +360,34 @@ def ingest_payloads(
                     fence = False
                     anchor = ""
 
-                    def flush() -> None:
+                    def flush(
+                        cur_trail: list[str],
+                        cur_anchor: str,
+                        _rel: str = rel,
+                        _md_stem: str = md_file.stem,
+                        _page_url: str = page_url,
+                        _topic: str = topic,
+                        _topic_class_id: str | None = topic_class_id,
+                    ) -> None:
                         nonlocal buf
                         text = "\n".join(buf).strip()
                         buf = []
-                        leaf = trail[-1] if trail else ""
+                        leaf = cur_trail[-1] if cur_trail else ""
                         if len(text) < 40 or _SKIP_LEAF_RE.match(leaf):
                             return
-                        non_empty = [t for t in trail[1:] if t]
+                        non_empty = [t for t in cur_trail[1:] if t]
                         path_str = " > ".join(non_empty) or (
-                            "Overview" if rel.endswith("README.md") else md_file.stem
+                            "Overview" if _rel.endswith("README.md") else _md_stem
                         )
-                        url_full = f"{page_url}#{anchor}" if anchor else page_url
-                        eff_cls = topic_class_id or classify_technique(
-                            topic, path_str, text[:400], source="PayloadsAllTheThings"
+                        url_full = f"{_page_url}#{cur_anchor}" if cur_anchor else _page_url
+                        eff_cls = _topic_class_id or classify_technique(
+                            _topic, path_str, text[:400], source="PayloadsAllTheThings"
                         )
                         for i in range(0, len(text), 6000):
                             rows.append(
-                                ("PayloadsAllTheThings", topic, eff_cls, path_str, text[i : i + 6000], url_full)
+                                ("PayloadsAllTheThings", _topic, eff_cls, path_str, text[i : i + 6000], url_full)
                             )
-                        topics.add(topic)
+                        topics.add(_topic)
 
                     raw_text = md_file.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
                     for line in raw_text.split("\n"):
@@ -389,7 +397,7 @@ def ingest_payloads(
                         if not hm:
                             buf.append(line)
                             continue
-                        flush()
+                        flush(trail, anchor)
                         lvl = len(hm.group(1))
                         hdr_clean = re.sub(r"[`*]", "", hm.group(2)).strip()
                         while len(trail) < lvl:
@@ -397,7 +405,7 @@ def ingest_payloads(
                         trail = trail[:lvl]
                         trail[lvl - 1] = hdr_clean
                         anchor = re.sub(r"\s+", "-", re.sub(r"[^\w\s-]", "", hm.group(2).lower()).strip())
-                    flush()
+                    flush(trail, anchor)
 
             sync_stats = sync_techniques_source(conn, "PayloadsAllTheThings", rows, run, batch_size=250)
 

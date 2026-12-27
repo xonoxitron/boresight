@@ -1,6 +1,6 @@
 # Security Policy
 
-**Boresight** (`v0.5.0`) ingests untrusted publicly disclosed vulnerability reports, exploit
+**Boresight** (`v0.6.0`) ingests untrusted publicly disclosed vulnerability reports, exploit
 write-ups, Nuclei YAML checks, scanner/SBOM inputs, and community security feeds, executes
 local LLM inference through native assembly (**ASMIE v0.4.0**), and exposes local HTTP/REST,
 OpenAI (`/v1/*`), Ollama (`/api/*`), Anthropic (`/v1/messages`), and dual Stdio/HTTP MCP
@@ -15,11 +15,12 @@ trust-boundary diagram, `.receipt_key` rotation guide, and reverse-proxy TLS che
 
 | Version | Supported | Notes |
 | :--- | :---: | :--- |
-| `0.5.x` / `main` | Yes | Active flagship release (`0.5.0`); full multi-OS CI, Bandit SARIF, 30-vector red-team, mandatory `axe-core` WCAG AA & Security Gate |
-| `0.4.x` | Security fixes | Previous release; upgrade to `0.5.x` |
-| `0.3.x` | No | End of life; upgrade to `0.5.x` |
-| `0.2.x` | No | End of life; upgrade to `0.5.x` |
-| `0.1.x` | No | End of life; upgrade to `0.5.x` |
+| `0.6.x` / `main` | Yes | Active flagship release (`0.6.0`); 5-repo sovereign cyberdefense suite harmonization, full multi-OS CI, Bandit SARIF, 30-vector red-team, mandatory `axe-core` WCAG AA & Security Gate |
+| `0.5.x` | Security fixes | Previous release; upgrade to `0.6.x` |
+| `0.4.x` | No | End of life; upgrade to `0.6.x` |
+| `0.3.x` | No | End of life; upgrade to `0.6.x` |
+| `0.2.x` | No | End of life; upgrade to `0.6.x` |
+| `0.1.x` | No | End of life; upgrade to `0.6.x` |
 
 ---
 

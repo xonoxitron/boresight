@@ -7,6 +7,38 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [0.6.0] - 2026-12-27 - Sovereign 5-Repo Cyberdefense Suite Harmonization, P0 Runtime & 4-Surface Schema Packaging Fixes, Vite 8 / TS 7 & CI Modernization
+
+### Added
+
+#### Sovereign 5-Repo Suite Exporters & Enrichers (`core/ecosystem.py`, `core/workflows.py`, `docs/schemas/`, `cli.py`, `sdk.py`, `api/v1.py`, `core/tools.py`, `api/mcp.py`, `action.yml`)
+- **Three New Schema-Validated Suite Export Targets (`docs/schemas/*.v1.json`)**:
+  - `bulkhead-kev-catalog` (`docs/schemas/bulkhead.kev-catalog.v1.json`, schema `xonoxitron.bulkhead.kev-catalog.v1`): Exports offline CISA KEV and CVE reachability catalogs matching `xonoxitron/bulkhead` `RamKevProfiler::KevCatalog` (`advisories` + `trusted_elf_build_ids`), directly usable via `bulkhead ram-kev --all --catalog <file.json>`.
+  - `ironforge-cti-pack` (`docs/schemas/ironforge.cti-pack.v1.json`, schema `xonoxitron.ironforge.cti-pack.v1`): Exports unsigned offline CTI property packs (`pack_id`, `corpus_kind`, `source_uri`, `cve_ids`, `cwe_ids`, `bypass_vectors`, `owasp_wstg_checks`, `requires_human_signature: true`) ready for human review and offline Ed25519 signing into `xonoxitron/ironforge` Gate 3 (`SignedCtiPack`, preserving `NO_AI_AUTHORED_SPECS`).
+  - `caisson-pov-seed` (`docs/schemas/caisson.pov-seed.v1.json`, schema `xonoxitron.caisson.pov-seed.v1`): Exports offline CVE metadata, Nuclei request templates, ATT&CK IDs, and H1 bypass mutation seeds (`untrusted_pov_input_only: true`) directly consumable by `xonoxitron/caisson` PoV harnesses (`caisson forge-bee --pov-seed <file.json>`).
+  - Exposed uniformly across `boresight export --target ...`, `BoresightKB.export_ecosystem()`, `AsyncBoresightKB.export_ecosystem()`, and `POST /api/v1/export/{target}` (including short aliases `bulkhead`, `ironforge`, `caisson`).
+- **Additive `boresight enrich` Auto-Ingest for `BULKHEAD` & `CAPLOCK`**:
+  - Added `bulkhead` auto-detection and parser supporting `RamKevReport` JSON (`advisory_findings` / `untrusted_elf_findings` / `findings`), `ObservedEdgeV1` JSON/NDJSON/`ObservedEdgesStatement`, and `OcsfSecurityFinding` (`ocsf.bulkhead.security_finding/v1`).
+  - Added `caplock` auto-detection and parser supporting `caplock audit-mcp --json` (`McpAuditReport`) and `ActionReceipt/v1` / `SignedActionReceipt` JSON/NDJSON (`caplock.action_receipt/v1`).
+  - Wired across `core/workflows.py`, `cli.py`, `core/tools.py`, `api/mcp.py`, and `action.yml`.
+- **Unified 5-Tool Sovereign Suite Documentation (`README.md`, `llms.txt`, `docs/BRAND_AND_SEO.md`)**: Aligned documentation, canonical Mermaid architecture diagram, and root `llms.txt` Ecosystem block across all five `xonoxitron` repositories (`BORESIGHT`, `IRONFORGE`, `CAISSON`, `CAPLOCK`, `BULKHEAD`).
+
+### Fixed
+
+- **P0 Runtime Crash (`backend/boresight/cli.py`)**: Added missing `import re` fixing `NameError: name 're' is not defined` in `_cmd_init()` fail-fast `--pull-pack` SHA-256 validation, with synthetic regression tests covering missing and malformed SHA rejection.
+- **P0 4-Surface Schema Packaging (`_sync_build.py`, `pyproject.toml`, `deploy/Dockerfile`, `packaging/homebrew/boresight.rb`, `flake.nix`)**: Shipped `docs/schemas/*.json` across PEP 517 wheels (`boresight/_data/docs/schemas/`), hardened Docker runtime images (`/app/docs/schemas`), Homebrew (`pkgshare/"docs/schemas"`), and Nix (`$out/share/boresight/docs/schemas`), verified in out-of-tree CI and release wheel smoke tests.
+- **P1 CI, Release, Docker & Action Deprecation Modernization**:
+  - Upgraded GitHub Actions pins preserving 100% immutable 40-char commit SHAs: `actions/checkout` v7.0.1, `actions/setup-node` v7.2.0, `actions/setup-python` v7.1.0, and `github/codeql-action/upload-sarif` v4 (`536ab0cf61cdc964bbc218ac93b5274e7c297b2c`), eliminating Node 20 and CodeQL v3 deprecation warnings.
+  - Switched `release.yml` `darwin-arm64` native build job from capacity-starved `macos-26` to reliable `macos-15` (with `timeout-minutes: 45`).
+  - Added `-pthread` to `libboresight_simd.so` compilation in `deploy/Dockerfile`.
+  - Upgraded `deploy/Dockerfile` frontend builder to `node:26-bookworm-slim` and aligned CI/release/security workflows to `node-version: "26"`.
+  - Replaced hardcoded `"0.5.0"` version checks in `ci.yml`, `release.yml`, `tests/test_v02_deep_qa.py`, and `tests/test_v03_eval_and_qa.py` with dynamic version lookups, and extended `scripts/check_repo.py` to also validate Homebrew formula `tag:` and `test do` parity.
+  - Hardened `.github/dependabot.yml` with a `vite-ecosystem` update group (preventing split `vite` / `@vitejs/plugin-react` `ERESOLVE` deadlocks) and an `ignore` rule for Docker `python >= 3.14` (until `onnxruntime` ships Python 3.14/3.15 wheels).
+- **Frontend Toolchain Consolidation (`frontend/`)**: Atomically upgraded `vite` `^8.4.5` (Rolldown), `@vitejs/plugin-react` `^6.3.1`, and `typescript` `^7.1.2`, removed deprecated `baseUrl` in `frontend/tsconfig.json` (`"@/*": ["./src/*"]`), switched `vite.config.ts` / `vitest.config.ts` to `import.meta.dirname`, cutting initial `/` `index` chunk size from `170.35 kB` to **`149.76 kB`** (`46.11 kB` gz) with `38/38` Vitest passing and `0` npm vulnerabilities.
+- **P2 Code Hygiene & Metric Reconciliation**: Fixed `clippy::needless_range_loop` in `examples/10_broad_compatibility/03_rust_arag_reader/src/main.rs`; cleaned all `ruff` `F401`/`F541`/`F821`/`F841`/`B023` findings across `backend/`, `scripts/`, and `tests/`; reconciled stale corpus metrics (`61,572` trainset records, `14,911` CWEs, `28,378` `entity_links`, `4` MCP prompts, `Retrieval v4`, and `5-lens optical command deck` description).
+
+---
+
 ## [0.5.0] - 2026-12-24 - Zero-Defect Hardening, AVX-512 VNNI SIMD, 100% RFC 8259 JSON FSM, Receipt Ledger v3, Mandatory `axe-core` WCAG AA & Self-Contained PEP 561 Wheels
 
 ### Added

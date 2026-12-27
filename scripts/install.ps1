@@ -1,5 +1,5 @@
 # ==============================================================================
-# Boresight v0.5.0 - Native Windows PowerShell Installer
+# Boresight v0.6.0 - Native Windows PowerShell Installer
 # ==============================================================================
 # Usage:
 #   .\scripts\install.ps1

@@ -3,12 +3,12 @@ class Boresight < Formula
 
   desc "100% local offensive-security intelligence engine powered by ASMIE v0.4.0"
   homepage "https://github.com/xonoxitron/boresight"
-  # Tracks the annotated v0.5.0 release tag. When publishing to xonoxitron/homebrew-tap,
-  # add `revision: "<git rev-parse v0.5.0^{commit}>"` and generate pinned `resource`
+  # Tracks the annotated v0.6.0 release tag. When publishing to xonoxitron/homebrew-tap,
+  # add `revision: "<git rev-parse v0.6.0^{commit}>"` and generate pinned `resource`
   # stanzas (`poet boresight`) for air-gapped bottle builds (`virtualenv_install_with_resources`).
   url "https://github.com/xonoxitron/boresight.git",
-      tag: "v0.5.0"
-  version "0.5.0"
+      tag: "v0.6.0"
+  version "0.6.0"
   license "MIT"
   head "https://github.com/xonoxitron/boresight.git", branch: "main"
 
@@ -42,8 +42,11 @@ class Boresight < Formula
       lib.install simd_out
     end
 
-    # 3. Install canonical SQLite schema, ASMIE Python bindings & prebuilt offline SPA into pkgshare
+    # 3. Install canonical SQLite schema, ecosystem JSON schemas, ASMIE Python bindings & prebuilt offline SPA into pkgshare
     (pkgshare/"db").install "db/schema.sql"
+    if (buildpath/"docs/schemas").directory?
+      (pkgshare/"docs/schemas").install Dir["docs/schemas/*.json"]
+    end
     if (buildpath/"asmie/bindings/python/asmie.py").exist?
       (pkgshare/"asmie/bindings/python").install "asmie/bindings/python/asmie.py"
     end
@@ -85,7 +88,7 @@ class Boresight < Formula
   end
 
   test do
-    assert_match "0.5.0", shell_output("#{bin}/boresight --version")
+    assert_match "0.6.0", shell_output("#{bin}/boresight --version")
     output = shell_output("BORESIGHT_OFFLINE=1 #{bin}/boresight models list --json")
     assert_match "all-MiniLM-L6-v2", output
   end

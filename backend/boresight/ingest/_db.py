@@ -24,7 +24,7 @@ import httpx
 try:
     from .. import __version__ as _BORESIGHT_VERSION
 except Exception:
-    _BORESIGHT_VERSION = "0.5.0"
+    _BORESIGHT_VERSION = "0.6.0"
 
 USER_AGENT = f"boresight-ingest/{_BORESIGHT_VERSION}"
 

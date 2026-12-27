@@ -5,8 +5,8 @@ backend-path = ["backend/boresight/_data"]
 
 [project]
 name = "boresight"
-version = "0.5.0"
-description = "100% local offensive-security intelligence engine and radial vulnerability atlas powered natively by ASMIE v0.4.0"
+version = "0.6.0"
+description = "100% local offensive-security intelligence engine and 5-lens optical command deck powered natively by ASMIE v0.4.0"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -105,6 +105,7 @@ boresight = [
     "py.typed",
     "_data/_sync_build.py",
     "_data/db/schema.sql",
+    "_data/docs/schemas/*.json",
     "_data/asmie/bindings/python/asmie.py",
     "_data/frontend/dist/*",
     "_data/frontend/dist/assets/*",

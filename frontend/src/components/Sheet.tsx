@@ -66,7 +66,7 @@ export default function Sheet({
 
   const isa = health?.asmie?.isa?.replace(/^x86_64-/, "").toUpperCase() || "AVX2-FMA";
   const asmieVer = health?.asmie?.version || "v0.4.0";
-  const version = health?.version || "0.5.0";
+  const version = health?.version || "0.6.0";
   const embedderOnly = Boolean(health && health.asmie && !health.asmie.available);
 
   const openFind = useCallback(() => {

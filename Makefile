@@ -1,9 +1,9 @@
 # ============================================================================
-# Boresight v0.5.0: Root Build, Verification & Operations Makefile
+# Boresight v0.6.0: Root Build, Verification & Operations Makefile
 # Powered natively by ASMIE v0.4.0 (https://github.com/xonoxitron/asmie)
 # ============================================================================
 
-BORESIGHT_VERSION := 0.5.0
+BORESIGHT_VERSION := 0.6.0
 PYTHON            ?= $(shell if [ -x /usr/bin/python3.12 ]; then echo /usr/bin/python3.12; elif command -v python3.12 >/dev/null 2>&1; then command -v python3.12; else command -v python3; fi)
 VENV              ?= .venv
 ifeq ($(OS),Windows_NT)

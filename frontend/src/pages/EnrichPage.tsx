@@ -111,7 +111,7 @@ function buildFallbackSarif(
         tool: {
           driver: {
             name: "Boresight Scanner Enricher",
-            version: "0.5.0",
+            version: "0.6.0",
             rules: list.map((f, idx) => ({
               id: f.cve_id || f.cwe_id || `BORESIGHT-${idx + 1}`,
               name: f.title,

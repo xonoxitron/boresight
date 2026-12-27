@@ -20,7 +20,6 @@ import secrets
 import sqlite3
 import tempfile
 import threading
-import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,13 +36,12 @@ from .core.custom_docs import (
 )
 from .core.cves import compute_cvss_base_score
 from .core.db import Database
+from .core.ecosystem import VALID_ECOSYSTEM_TARGETS, normalize_target
 from .core.subdomains import SubdomainStore
-from .core.taxonomy import class_of, guess_weakness
-from .core.tools import ToolError, ToolRuntime
+from .core.tools import ToolRuntime
 from .engine.embeddings import HybridSearchEngine
 
 VALID_TRIAGE_TEMPLATES: Tuple[str, ...] = ("h1", "bugcrowd", "intigriti", "jira", "ghsa")
-VALID_ECOSYSTEM_TARGETS: Tuple[str, ...] = ("metamorph", "bounty-report-studio", "ebpf-sentinel")
 _ATTACK_TID_RE = re.compile(r"\bT\d{4}(?:\.\d{3})?\b")
 _CWE_ID_RE = re.compile(r"\bCWE-\d+\b", re.I)
 _SEV_RANK: Dict[str, int] = {
@@ -2723,13 +2721,8 @@ class BoresightKB:
         limit: int = 5,
         validate_schema: bool = True,
     ) -> Dict[str, Any]:
-        """Export schema-validated offline bundles for `metamorph`, `bounty-report-studio`, or `ebpf-sentinel`."""
-        tgt = (target or "").strip().lower()
-        if tgt not in VALID_ECOSYSTEM_TARGETS:
-            raise ValueError(
-                f"Unsupported ecosystem export target {target!r}. "
-                f"Expected one of: {', '.join(VALID_ECOSYSTEM_TARGETS)}."
-            )
+        """Export schema-validated offline bundles for all six `xonoxitron` ecosystem targets."""
+        tgt = normalize_target(target)
 
         # Delegate strictly to canonical `boresight.core.ecosystem.export_ecosystem` when available
         eff_program = (program or "Shopify").strip() or "Shopify"

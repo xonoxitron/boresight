@@ -1,4 +1,4 @@
-# Boresight Threat Model & Production Hardening (`v0.5.0`)
+# Boresight Threat Model & Production Hardening (`v0.6.0`)
 
 This document defines the trust boundaries, STRIDE threat analysis, concrete security controls, cryptographic key lifecycle, and reverse-proxy deployment guidance for running **Boresight** in single-operator, shared-team, and air-gapped environments.
 

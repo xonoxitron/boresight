@@ -1,19 +1,19 @@
-# Boresight v0.5.0: Multi-Stage Hardened Offline Container Image
+# Boresight v0.6.0: Multi-Stage Hardened Offline Container Image
 # 100% Local Offensive-Security Intelligence Engine powered by ASMIE v0.4.0
 #
 # Build:
-#   docker build -f deploy/Dockerfile -t boresight:0.5.0 .
+#   docker build -f deploy/Dockerfile -t boresight:0.6.0 .
 #
 # Run strictly offline & read-only (recommended for host bind mounts):
 #   docker run --rm --network=none --read-only --cap-drop=ALL --pids-limit=128 \
 #     --tmpfs /tmp:size=512m,noexec,nosuid,nodev \
-#     -e BORESIGHT_READONLY=1 -v "$(pwd)/data:/data:ro" boresight:0.5.0 doctor --fast --embedder-only
+#     -e BORESIGHT_READONLY=1 -v "$(pwd)/data:/data:ro" boresight:0.6.0 doctor --fast --embedder-only
 #
 # Serve on loopback with immutable corpus (:ro) and optional writable state DB overlay:
 #   docker run --rm --read-only --cap-drop=ALL --pids-limit=128 \
 #     --tmpfs /tmp:size=512m,noexec,nosuid,nodev \
 #     -p 127.0.0.1:8787:8787 -e BORESIGHT_READONLY=1 \
-#     -v "$(pwd)/data:/data:ro" boresight:0.5.0
+#     -v "$(pwd)/data:/data:ro" boresight:0.6.0
 
 # ============================================================================
 # Stage 1: Native ASMIE v0.4.0 & Boresight C99 SIMD Kernel Builder
@@ -49,7 +49,7 @@ RUN ASM_FLAGS="" \
 # and tiny static C loopback healthcheck probe (<2 ms, zero Python startup overhead)
 WORKDIR /src/native
 COPY backend/boresight/native/boresight_simd.c deploy/bs_healthcheck.c ./
-RUN gcc -O3 -std=c99 -Wall -Wextra -fno-math-errno -shared -fPIC \
+RUN gcc -O3 -std=c99 -Wall -Wextra -fno-math-errno -shared -fPIC -pthread \
         -o libboresight_simd.so boresight_simd.c -lm \
     && strip --strip-unneeded libboresight_simd.so \
     && (gcc -O2 -std=c99 -static -s -Wall -Wextra -o bs-healthcheck bs_healthcheck.c \
@@ -58,7 +58,7 @@ RUN gcc -O3 -std=c99 -Wall -Wextra -fno-math-errno -shared -fPIC \
 # ============================================================================
 # Stage 2: Offline Vite + React + TypeScript 5-Lens Command Deck Builder
 # ============================================================================
-FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS frontend-builder
+FROM --platform=$BUILDPLATFORM node:26-bookworm-slim AS frontend-builder
 
 WORKDIR /src/frontend
 COPY frontend/package.json frontend/package-lock.json ./
@@ -78,7 +78,7 @@ FROM python:3.12-slim-bookworm AS runtime
 LABEL org.opencontainers.image.title="Boresight" \
       org.opencontainers.image.description="100% local offensive-security intelligence engine and 5-lens optical command deck powered by ASMIE v0.4.0" \
       org.opencontainers.image.source="https://github.com/xonoxitron/boresight" \
-      org.opencontainers.image.version="0.5.0" \
+      org.opencontainers.image.version="0.6.0" \
       org.opencontainers.image.licenses="MIT"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -98,7 +98,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 RUN groupadd --gid 65532 boresight \
     && useradd --uid 65532 --gid 65532 --home-dir /nonexistent --shell /usr/sbin/nologin boresight \
-    && mkdir -p /app/asmie/bindings/python /app/frontend/dist /app/scripts /data \
+    && mkdir -p /app/asmie/bindings/python /app/docs/schemas /app/frontend/dist /app/scripts /data \
     && chown 65532:65532 /data
 
 WORKDIR /app
@@ -106,6 +106,7 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY backend ./backend
 COPY db ./db
+COPY docs/schemas ./docs/schemas
 # Strictly exclude online ingestion scripts (scripts/sync_corpus.sh, scripts/boresight_ingest.py)
 # from the offline runtime container image; include offline audit & retrieval evaluation tools only.
 COPY scripts/check_repo.py scripts/eval_retrieval.py scripts/eval_suite.py /app/scripts/

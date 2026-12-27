@@ -11,7 +11,6 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List
 
-import pytest
 from fastapi.testclient import TestClient
 
 from conftest import REPO_ROOT, VENV_CLI

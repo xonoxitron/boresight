@@ -12,7 +12,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from .. import APP_NAME
 from ..engine.receipts import record_receipt
@@ -2436,11 +2436,11 @@ TOOLS: List[ToolDef] = [
             "properties": {
                 "content": {
                     "type": "string",
-                    "description": "Raw scanner output, SBOM, eBPF-Sentinel YAML/JSON, or Metamorph JSON payload.",
+                    "description": "Raw scanner output, SBOM, eBPF-Sentinel YAML/JSON, Metamorph JSON, Bulkhead RAM-KEV/OCSF, or Caplock audit-mcp/ActionReceipt payload.",
                 },
                 "format": {
                     "type": "string",
-                    "enum": ["auto", "nuclei", "burp", "sarif", "nmap", "sbom", "ebpf-sentinel", "metamorph"],
+                    "enum": ["auto", "nuclei", "burp", "sarif", "nmap", "sbom", "ebpf-sentinel", "metamorph", "bulkhead", "caplock"],
                     "default": "auto",
                 },
                 "fail_on": {"type": "string", "enum": ["none", "kev", "critical", "high", "medium", "low"], "default": "none"},
@@ -2525,10 +2525,10 @@ PROMPTS: List[Dict[str, Any]] = [
             {"name": "program", "description": "Optional: the program you would report it to.", "required": False},
         ],
         "render": lambda arg: (
-            f"I found this"
+            "I found this"
             + (f" on {arg('program')}" if arg("program") else "")
             + f": {arg('finding')}\nUsing {APP_NAME}, assess whether it is worth reporting.\n"
-            + f"1. Call boresight_semantic_search (mode='hybrid') and boresight_search_reports"
+            + "1. Call boresight_semantic_search (mode='hybrid') and boresight_search_reports"
             + (" with this program" if arg("program") else "")
             + ', plus status="duplicate", "informative", and "na" to inspect rejected precedents.\n'
             + (

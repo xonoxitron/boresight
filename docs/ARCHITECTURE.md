@@ -1,4 +1,4 @@
-# Boresight: System Architecture Blueprint (`v0.5.0`)
+# Boresight: System Architecture Blueprint (`v0.6.0`)
 
 > **Product**: **Boresight** (formerly `cyber-asmie`): *"Every disclosed bug, zeroed to bare metal."*
 > **North Star**: A strictly stronger, faster, 100% local, 360° portable & embeddable offensive-security intelligence engine and 5-lens optical command deck, powered natively by **ASMIE v0.4.0** (ISO C99 + `x86_64-avx2-fma` / `aarch64-neon` / `rvv` assembly). Zero cloud LLMs, zero OAuth, zero runtime external network calls once corpora and models are synced.
@@ -7,12 +7,12 @@
 
 ## 1. How Boresight Elevates Beyond Static Lookup Copilots
 
-| Dimension | Static Lookup / Cloud Copilots | **Boresight (`v0.5.0`, 100% Local Engine)** |
+| Dimension | Static Lookup / Cloud Copilots | **Boresight (`v0.6.0`, 100% Local Engine)** |
 |---|---|---|
 | **Onboarding & Provisioning** | Complex manual weight downloads or cloud SaaS lock-in | **1-command `boresight init --embedder-only`** (~22 MiB MiniLM INT8 instant start) or `boresight init` (full verified SHA-256 ASMIE Q4_0 stack), Homebrew/Nix/POSIX/PowerShell installers, reusable GitHub Action (`action.yml`), hardened `pack import` (`PRAGMA trusted_schema = OFF`, zip-bomb/trigger/symlink rejection), and split `:ro` corpus + `BORESIGHT_STATE_DB` |
 | **Reasoning & Agency** | None: static SQL/FTS5 lookup only; relies on cloud Claude/ChatGPT via MCP | Native 100% local **ASMIE v0.4.0** ReAct analyst (`Qwen2.5-Coder-3B-Instruct Q4_0`, `33.44 tok/s` prefill / `11.61 tok/s` decode, **`439.5x` faster precomputed-bitset JSON FSM `0.115 ms/tok`**, multi-turn **`_RadixPrefixCache`** + disk `.aspx`, FIFO `_ContextPool` with `50.1 ms` cancel, `1.32 us` hot-swap `.asml` LoRA slot, Linux `seccomp-bpf` + Landlock sandbox, nonce prompt-injection fencing (`30/30` red-team defended), and rotatable `HMAC-SHA256` receipt keyring) |
-| **Retrieval v3, C99 SIMD & Graph** | Keyword-only SQLite FTS5 or 144 MB FP32 caches | **Retrieval v3 + Native C99 AVX2/NEON Int8 SIMD Kernel (`29.04 MB` 4-scope RAM, `5.0x` cut, `3.81 ms` dense score) + `28,367` `entity_links` Graph**: **`100%` Exact-ID Hit@1 (`9/9`, `16.0 ms`)**, **`0.9675` `scope='all'` MRR@10** (`96.0%` Hit@1, `41.35 ms` p50, **`3.3x` faster** vs `v0.3.0`), **`100%` NL Hit@5 (`0.9833` MRR)**, **`1.00` Acronym P@10**, zero operational cache thrashing (`data_version()` `0.014 ms`) |
-| **First-Class Workflows** | Fragmented scripts & manual triage | **`boresight hunt`**, **`boresight enrich --baseline --fail-on-new`** (Nuclei, Burp, SARIF, Nmap, SBOM, `ebpf-sentinel`, `metamorph` -> exit `2` CI gate), **`boresight diff`**, **`boresight triage --template h1\|bugcrowd\|intigriti\|jira\|ghsa`** (deterministic without LLM), `engagement`, `doc`, `receipts`, `session`, and `backup`/`restore` |
+| **Retrieval v4, C99 SIMD & Graph** | Keyword-only SQLite FTS5 or 144 MB FP32 caches | **Retrieval v4 + Native C99 AVX2/AVX-512 VNNI/NEON Int8 SIMD Kernel (`29.04 MB` 4-scope RAM, `5.0x` cut, `3.81 ms` dense score) + `28,378` `entity_links` Graph**: **`100%` Exact-ID Hit@1 (`9/9`, `16.0 ms`)**, **`0.9675` `scope='all'` MRR@10** (`96.0%` Hit@1, `41.35 ms` p50, **`3.3x` faster** vs `v0.3.0`), **`100%` NL Hit@5 (`0.9833` MRR)**, **`1.00` Acronym P@10**, zero operational cache thrashing (`data_version()` `0.014 ms`) |
+| **First-Class Workflows** | Fragmented scripts & manual triage | **`boresight hunt`**, **`boresight enrich --baseline --fail-on-new`** (Nuclei, Burp, SARIF, Nmap, SBOM, `ebpf-sentinel`, `metamorph`, `bulkhead`, `caplock` -> exit `2` CI gate), **`boresight diff`**, **`boresight triage --template h1\|bugcrowd\|intigriti\|jira\|ghsa`** (deterministic without LLM), **`boresight export`** (6 suite targets), `engagement`, `doc`, `receipts`, `session`, and `backup`/`restore` |
 | **360° Portability & Protocols** | Tied to cloud web stacks, Google OAuth, Google Fonts, and remote fetches | **Single self-contained portable `.db` file** usable via **5 surfaces**: in-process Python SDK (`BoresightKB` + `AsyncBoresightKB`), **MCP `2025-06-18` (16 Tools + `outputSchema` + 5 Resources + SSE progress + sessions)**, **OpenAI `/v1/*` + Ollama `/api/*` + Anthropic `/v1/messages` with incremental streaming tool calling**, **CLI**, and **`392 MiB` (`532/532` SHA-256) Portable Pack** (`ARAG v1` readable from Rust `2.04 ms`, C99 `3.43 ms`, Go `7.98 ms`, Node `14.47 ms`) |
 | **Interactive Command Deck & UX** | Static single-view lookup dial | **WCAG 2.1 AA 5-Lens Precision Optical Command Deck** (O(1) `SpatialGrid`, `Shift+Drag` lasso, `-50.9%` main bundle split, accessible Table Views, zero mobile/tablet overflow) + bidirectional URL deep-linking + `/enrich` Policy Gate & Baseline Diff + `/workspace` Engagements + `/triage` FIRST CVSS 3.1 calculator + Dark Obsidian & Light Archival Vellum themes |
 
@@ -25,7 +25,7 @@ flowchart TD
     subgraph OfflineSync["Offline Corpus, Embedding & Trainset Pipelines (CLI Only)"]
         H1["reddelexc/hackerone-reports CSV (15,316)\n+ polite resumable hackerone.com/reports/<id>.json"]
         FEEDS["11 Lateral Infosec Feeds (10,088 entries)\nCISA KEV (1,863) + FIRST EPSS (6,351)\nSparse Nuclei CVEs (7 dirs = 13 MiB)\nChaos Subdomains (2.0M) + Local Logos"]
-        PIPE["corpus-pipeline:\nINT8 ONNX Embedder (all-MiniLM-L6-v2, 384d)\n5-Track Trainsets (61,632 recs, data/trainset/)\nPortable Pack + ARAG v1 Binary (data/portable/)"]
+        PIPE["corpus-pipeline:\nINT8 ONNX Embedder (all-MiniLM-L6-v2, 384d)\n5-Track Trainsets (61,572 recs, data/trainset/)\nPortable Pack + ARAG v1 Binary (data/portable/)"]
     end
 
     subgraph PortableCore["360° Portable Single-File Core"]
@@ -106,9 +106,9 @@ All specs below are empirically verified on the target machine (Ubuntu 24.04.5 L
   - Given L2-normalized FP32 vector `v` (`dim=384`), compute `scale = max(|v|) / 127.0` (fallback `1.0` if zero), quantize `q = np.clip(np.round(v / scale), -127, 127).astype('<i1')` (384 bytes), store `(vector=q.tobytes(), scale=float(scale), norm=float(np.linalg.norm(q)))`.
   - Fast in-RAM search in Python/NumPy: load row-major `int8[N, 384]` + `float32[N]` scales (`~29 MiB` for all `74,840` vectors); score unit FP32 query `u` via `(Q.astype(np.float32) @ u) * scales` in milliseconds on AVX2.
   - Exact zero-copy cross-language parity: Rust (`2.04 ms`), C99 (`3.43 ms`), Go (`7.98 ms`), and Node 25 (`14.47 ms`) achieve `0.000000` (`< 1e-6`) cosine delta over `vectors/asmie_rag_v1.bin`.
-- **Retrieval v3, Native C99 Int8 SIMD & Graph Scoring (`engine/embeddings.py`, `native/boresight_simd.c`)**:
+- **Retrieval v4, Native C99 Int8 SIMD & Graph Scoring (`engine/embeddings.py`, `native/boresight_simd.c`)**:
   - **Exact Security-ID Fast-Path**: Standalone and embedded security identifiers (`CVE-*`, `CWE-*`, `T\d{4}(.\d{3})?`, `CAPEC-*`, `WSTG-*` with v4.2-to-v5 mapping, `EDB-*`, `#report_id`) resolve deterministically (`100.0%` Hit@1 across `9/9` IDs in hybrid, lexical, and quick search, `16.0 ms` p50).
-  - **20 Security Acronym Expansions, Native C99 AVX2/NEON SIMD & `entity_links` Graph Boost**: Expands terse offensive acronyms (`IMDS`, `SSRF`, `IDOR`, `JWT`, `BOLA`, `SSTI`, `XXE`, `CORS`, `CSRF`, `RCE`, `LFI`, `SQLI`, etc.; `1.0000` MRR / P@10), scores the `74,840 × 384d` Int8 matrix directly in native C99 SIMD (`29.04 MB` RAM, `5.0x` cut, `3.81 ms` dense scoring), applies 1-hop boosts across `28,367` `entity_links` edges, and fuses calibrated cross-scope RRF (`scope='all'` held-out N=100 hybrid MRR@10 **`0.9675`**, `96.0%` Hit@1, `41.35 ms` p50).
+  - **20 Security Acronym Expansions, Native C99 AVX2/AVX-512 VNNI/NEON SIMD & `entity_links` Graph Boost**: Expands terse offensive acronyms (`IMDS`, `SSRF`, `IDOR`, `JWT`, `BOLA`, `SSTI`, `XXE`, `CORS`, `CSRF`, `RCE`, `LFI`, `SQLI`, etc.; `1.0000` MRR / P@10), scores the `74,840 × 384d` Int8 matrix directly in native C99 SIMD (`29.04 MB` RAM, `5.0x` cut, `3.81 ms` dense scoring), applies 1-hop boosts across `28,378` `entity_links` edges, and fuses calibrated cross-scope RRF (`scope='all'` held-out N=100 hybrid MRR@10 **`0.9675`**, `96.0%` Hit@1, `41.35 ms` p50).
   - **SQL & Cache Speedups (`core/db.py`, `db/schema.sql`)**: 52 canonical SQLite performance indexes + rewritten `get_graph()` `surfaces` join (`13.6x` faster cold `1.51 s`, `1,278x` faster warm `0.018 ms`) + monotonic `meta` cache stamps (`data_version()` **`0.014 ms`**, `1,506x` faster; `semantic_map()` **`0.049 ms`** warm, zero operational cache thrashing).
 - **2D Command Deck Semantic Projection (`GET /api/semantic-map`)**:
   - Exact deterministic (`seed=42`) 2D PCA over all `15,316` report vectors, centered by median and normalized via robust IQR-scaled smooth `np.tanh(z / 2.2)` so points float organically strictly inside `(-1, 1)` with `0%` artificial boundary-wall stacking.
@@ -123,7 +123,7 @@ All specs below are empirically verified on the target machine (Ubuntu 24.04.5 L
 | `data/models/` (`Qwen2.5-Coder-3B Q4_0` + tokenizer + MiniLM & BGE-small INT8 ONNX) | `2.0 GiB` | Provisioned & SHA-256 verified |
 | `data/boresight.db` (`15,316` H1 + `11` lateral feeds + `6,354` CVEs + 6x FTS5 + `74,840` Int8 vectors) | `295 MiB` | Sparse 7-dir `nuclei-templates` (`13.0 MiB` vs 814.5 MiB) |
 | `data/subdomains/` + `data/logos/` + `frontend/dist/` | `14 MiB` | `169` Chaos `.txt.gz`, `340` logos, self-hosted SPA + WOFF2 |
-| `data/trainset/` (`61,632` records, 5 tracks x 3 splits + card + manifest) | `114 MiB` | Zero-drift, zero-leakage JSONL ready for SFT/LoRA/DPO/embedding training |
+| `data/trainset/` (`61,572` records, 5 tracks x 3 splits + card + manifest) | `114 MiB` | Zero-drift, zero-leakage JSONL ready for SFT/LoRA/DPO/embedding training |
 | `data/portable/latest/` (`532/532` SHA-256 verified pack + `ARAG v1`) | `392 MiB` | Clean `VACUUM`'d `DELETE`-mode `.db` (`52` indexes) + JSONL.gz + subdomains + logos + `asmie_rag_v1.bin` |
 | **Total Steady-State Footprint** | **`~2.8 GiB`** | **0 external cloud dependencies** |
 
@@ -142,10 +142,10 @@ boresight/
 │   ├── BRANDING.md                     # Brand identity, collision audit, visual tokens
 │   ├── BRAND_AND_SEO.md                # Asset inventory, dark/light palettes, GitHub SEO kit
 │   └── VERIFICATION.md                 # Independent end-to-end & deep QA verification report
-├── pyproject.toml                      # Python 3.12 packaging & `boresight` CLI entry point (`v0.5.0`)
+├── pyproject.toml                      # Python 3.12 packaging & `boresight` CLI entry point (`v0.6.0`)
 ├── backend/
 │   └── boresight/
-│       ├── __init__.py                 # Package metadata & version (`0.5.0`)
+│       ├── __init__.py                 # Package metadata & version (`0.6.0`)
 │       ├── config.py                   # BORESIGHT_* env vars (incl. BORESIGHT_READONLY), cross-platform ASMIE lib resolution
 │       ├── models.py                   # Verified HF model registry (`full`, `embedder-only`, `bge`, `all`), resumable SHA-256 pull
 │       ├── main.py                     # FastAPI app factory, pure ASGI CSP + Bearer/x-api-key middleware, lifespan, SPA mount
@@ -162,7 +162,7 @@ boresight/
 │       │   └── tools.py                # All 16 read-only canonical tools + aliases
 │       ├── engine/                     # Native 100% local ASMIE intelligence layer
 │       │   ├── asmie_runtime.py        # ctypes libasmie wrapper, HF Rust tokenizer, bounded ctx pool, cancel_event, ASPX, FSM, .asml
-│       │   ├── embeddings.py           # ONNX INT8 embedder + Retrieval v3 (exact-ID, acronyms, C99 SIMD, entity_links, RRF) + 2D PCA map
+│       │   ├── embeddings.py           # ONNX INT8 embedder + Retrieval v4 (exact-ID, acronyms, C99 SIMD, entity_links, RRF) + 2D PCA map
 │       │   ├── receipts.py             # Hash-chained HMAC-SHA256 receipt ledger, keyring rotation & chain verifier
 │       │   └── agent.py                # /ask, /agent/run (SSE ReAct), /triage (+ finding_draft_md), nonce untrusted_data fencing
 │       ├── api/                        # HTTP/MCP/OpenAI/Ollama/Anthropic/Command Deck routers
@@ -176,7 +176,7 @@ boresight/
 │       └── pipeline/                   # Embeddings, 5-track 61.6K trainsets, ARAG v1 portable pack + safe .tar.gz/.zip importer & LoRA guide
 ├── scripts/
 │   ├── check_repo.py                   # Zero-dep repo hygiene, 24-point version parity, .dockerignore, 40-char SHA pins, zero-em-dash U+2014 & offline audit
-│   ├── eval_retrieval.py               # Reproducible read-only Retrieval v3 & SQL latency benchmark harness (--strict / --quick / --fixture)
+│   ├── eval_retrieval.py               # Reproducible read-only Retrieval v4 & SQL latency benchmark harness (--strict / --quick / --fixture)
 │   ├── eval_suite.py                   # 5-suite offline eval & 30-vector adversarial red-team gate (--strict / --suite redteam)
 │   ├── boresight_ingest.py             # Standalone CLI entry for `boresight.ingest.runner`
 │   ├── sync_corpus.sh                  # Resumable full-corpus & lateral sync script (auto-resolves Python 3.12)
@@ -213,7 +213,7 @@ with BoresightKB("data/boresight.db", readonly=True) as kb:
 
 ### 5.2 Surface 2: Dual MCP Servers (Stdio + Streamable HTTP)
 
-Both transports share the exact same JSON-RPC 2.0 dispatcher (`backend/boresight/api/mcp.py`), protocol versions `["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]`, prompts (`hunt_program`, `check_finding`), and cryptographic `tool_receipts`:
+Both transports share the exact same JSON-RPC 2.0 dispatcher (`backend/boresight/api/mcp.py`), protocol versions `["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]`, 4 prompts (`hunt_program`, `check_finding`, `triage_scanner_output`, `analyze_cve`), and cryptographic `tool_receipts`:
 
 - **Stdio MCP**: `boresight mcp-stdio [--db data/boresight.db] [--readonly]` for Claude Code, Cursor, Antigravity, Windsurf, Zed, and local CLI agents (zero open TCP ports).
 - **Streamable HTTP MCP**: `POST /api/mcp` stateless JSON-RPC 2.0 with `Origin` guard (`403`), `64 KiB` body cap (`413`), `<= 10` batch cap (`400`), and `POST`-only dispatch (`405`).
@@ -229,7 +229,7 @@ Both transports share the exact same JSON-RPC 2.0 dispatcher (`backend/boresight
   9. `boresight_find_cves`: technology/version CVE lookup with 100-char ReDoS-safe `parse_tech()`, `same_product()` aliases, `looks_affected()`, KEV/EPSS, Nuclei CLI hints
   10. `boresight_get_attack_surface`: Chaos subdomains with explicit `in_scope_guaranteed: false` warning
   11. `boresight_get_cve`: full CVE + KEV/EPSS + Nuclei YAML check
-  12. `boresight_semantic_search`: Retrieval v3 hybrid Dense Int8 (C99 AVX2/NEON SIMD) + BM25 RRF + `entity_links` graph boost + exact-ID search across reports, passages, 11 lateral feeds, CVEs, and custom docs (tunable `mode`, `rrf_k`, `alpha`)
+  12. `boresight_semantic_search`: Retrieval v4 hybrid Dense Int8 (C99 AVX2/AVX-512 VNNI/NEON SIMD) + BM25 RRF + `entity_links` graph boost + exact-ID search across reports, passages, 11 lateral feeds, CVEs, and custom docs (tunable `mode`, `rrf_k`, `alpha`)
   13. `boresight_similar_reports`: cosine nearest-neighbor lookup by `report_id` + duplicate-graph (`original_report_id`) + bypass-chain (`report_refs`) neighborhood
   14. `boresight_search_custom_docs`: hybrid search over user-ingested private pentest notes & internal write-ups
   15. `boresight_hunt_target`: 1-command offline Target Attack Dossier synthesizing program history, payout quartiles, Chaos surface, stack CVEs/KEV, playbooks, bypasses, and ATT&CK/OWASP/SigmaHQ frameworks
@@ -266,7 +266,7 @@ Both transports share the exact same JSON-RPC 2.0 dispatcher (`backend/boresight
 - `boresight serve [--host 127.0.0.1] [--port 8787] [--uds PATH] [--ssl-certfile F --ssl-keyfile F] [--state-db PATH] [--readonly] [--sandbox] [--lora path.asml]`
 - `boresight mcp-stdio [--db data/boresight.db] [--readonly]`
 - `boresight hunt <target> [--focus F] [--tech T]... [--with-llm] [--format md|json] [--out FILE]`
-- `boresight enrich <file|-> [--format auto|nuclei|burp|sarif|nmap|sbom|ebpf-sentinel|metamorph] [--fail-on kev|critical|high|...] [--baseline FILE] [--fail-on-new] [--watch DIR] [--sarif-out FILE]` (exits `2` on policy breach)
+- `boresight enrich <file|-> [--format auto|nuclei|burp|sarif|nmap|sbom|ebpf-sentinel|metamorph|bulkhead|caplock] [--fail-on kev|critical|high|...] [--baseline FILE] [--fail-on-new] [--watch DIR] [--sarif-out FILE]` (exits `2` on policy breach)
 - `boresight diff <baseline> <current> [--fail-on ...] [--fail-on-new] [--format md|json]`
 - `boresight ask "<question>" [--program X] [--readonly] [--format md|json]`
 - `boresight search "<query>" [--mode hybrid|semantic|lexical] [--source SRC] [--format table|json|jsonl|md]`
@@ -274,7 +274,7 @@ Both transports share the exact same JSON-RPC 2.0 dispatcher (`backend/boresight
 - `boresight add-doc <file.md> [--program X] [--class SSRF] [--tags a,b]` / `boresight doc list|show|delete|import-dir`
 - `boresight session list|show|export|delete` / `boresight receipts list|verify|rotate|checkpoint`
 - `boresight engagement create|list|show|pin|export|delete [--format md|json|bundle]`
-- `boresight export --target metamorph|bounty-report-studio|ebpf-sentinel`
+- `boresight export --target metamorph|bounty-report-studio|ebpf-sentinel|bulkhead-kev-catalog|ironforge-cti-pack|caisson-pov-seed`
 - `boresight pack export|verify|import|pull <dir|.tar.gz|.zip>`
 - `boresight backup --out FILE` / `boresight restore FILE` / `boresight completion bash|zsh|fish`
 - `boresight doctor [--fast] [--embedder-only] [--json]`
@@ -306,7 +306,7 @@ data/portable/boresight-pack-<stamp>/
 
 ## 6. Comprehensive Trainset Pipeline (`data/trainset/`)
 
-Owned by `backend/boresight/pipeline/trainset_builder.py`, turning all fetched HackerOne reports + passages + 11 lateral feeds + bypasses + CVEs into `61,632` training-ready ML records with **strict leakage prevention**:
+Owned by `backend/boresight/pipeline/trainset_builder.py`, turning all fetched HackerOne reports + passages + 11 lateral feeds + bypasses + CVEs into `61,572` training-ready ML records with **strict leakage prevention**:
 
 ### 6.1 Deduplication, Quality Filtering & Leakage-Free Stratified Splitting
 
@@ -314,7 +314,7 @@ Owned by `backend/boresight/pipeline/trainset_builder.py`, turning all fetched H
 2. **Stratified Split**: Deterministic (`seed=42`, default `85% train / 7.5% val / 7.5% test`) stratified across the 18 vulnerability classes (`class_of(weakness)`) so rare classes (`MEM`, `CRYPTO`, `SQLI`) maintain proportional representation in `val` and `test`.
 3. **Quality Gates**: Strip HTML/tracking-pixel noise, normalize CRLF, enforce minimum character thresholds (`>= 200` chars for SFT/CPT write-ups), flag `summaries[]`-only reports cleanly, and exclude malformed empty stubs.
 
-### 6.2 Five Output Tracks (`61,632` Total Records · `114 MiB`)
+### 6.2 Five Output Tracks (`61,572` Total Records · `114 MiB`)
 
 | Track | Files (`data/trainset/<track>_{train,val,test}.jsonl`) | Exact Schema & Purpose |
 |---|---|---|

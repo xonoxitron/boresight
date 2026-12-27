@@ -26,7 +26,7 @@ from typing import AbstractSet, Any, AsyncIterator, Callable, Dict, List, Option
 from ..core import cves as cve_mod
 from ..core.db import PROGRAM_SQL, WEAK_SQL, Database, escape_like
 from ..core import taxonomy as taxonomy_mod
-from ..core.taxonomy import CLASS_BY_ID, CLASSES, class_of, guess_weakness
+from ..core.taxonomy import CLASS_BY_ID, class_of, guess_weakness
 from ..core.tools import ToolError, ToolRuntime
 from ..models import _INVISIBLE_UNICODE_RE
 from .asmie_runtime import (

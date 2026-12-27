@@ -58,7 +58,7 @@ import tarfile
 import tempfile
 import time
 import zipfile
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 try:
     import fcntl as _fcntl

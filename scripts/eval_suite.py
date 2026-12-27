@@ -45,7 +45,6 @@ import statistics
 import sys
 import tempfile
 import time
-from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -77,7 +76,6 @@ from boresight.engine.asmie_runtime import (  # noqa: E402
     AsmieRuntime,
     GenerationResult,
     format_chatml,
-    neutralize_chatml_tokens,
     validate_json_schema,
 )
 from boresight.models import format_messages_for_template, neutralize_template_tokens  # noqa: E402

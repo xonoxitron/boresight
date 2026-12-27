@@ -20,7 +20,7 @@ import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
+from typing import Any, AsyncIterator, Callable, Dict, FrozenSet, List, Optional, Tuple
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -29,7 +29,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from .. import APP_NAME, __version__
 from ..core.custom_docs import delete_custom_doc, get_custom_doc, list_custom_docs, upsert_custom_doc
 from ..core.db import Database
-from ..core.ecosystem import export_ecosystem
+from ..core.ecosystem import (
+    VALID_ECOSYSTEM_TARGETS as _VALID_ECOSYSTEM_TARGETS,
+    export_ecosystem,
+    normalize_target as _normalize_ecosystem_target,
+)
 from ..core.tools import INSTRUCTIONS, TOOLS, ToolError, ToolRuntime
 from ..core.workflows import MAX_ENRICH_BYTES, enrich_findings, hunt_target
 from ..engine import receipts as receipts_mod
@@ -49,7 +53,6 @@ from ..engine.receipts import list_receipts, record_receipt, verify_session_chai
 _VALID_TRIAGE_TEMPLATES = ("h1", "bugcrowd", "intigriti", "jira", "ghsa")
 _VALID_ENGAGEMENT_STATUSES = ("active", "paused", "completed", "archived")
 _VALID_ARTIFACT_KINDS = ("hunt", "enrich", "triage", "report", "cve", "note", "session", "custom")
-_VALID_ECOSYSTEM_TARGETS = ("metamorph", "bounty-report-studio", "ebpf-sentinel")
 _SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _PRIORITY_RANK = {"P0-KEV": 4, "P0": 4, "P1-HIGH": 3, "P1": 3, "P2-MED": 2, "P2": 2, "P3-INFO": 1, "P3": 1}
 _SEV_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0, "none": 0}
@@ -1135,7 +1138,7 @@ def _run_ecosystem_export_sync(
 ) -> Dict[str, Any]:
     """Export schema-validated xonoxitron ecosystem payload via `boresight.core.ecosystem`."""
     t0 = time.perf_counter()
-    clean_target = (target_tool or "").strip().lower()
+    clean_target = _normalize_ecosystem_target(target_tool)
     if clean_target not in _VALID_ECOSYSTEM_TARGETS:
         raise ValueError(
             f"Unsupported export target '{target_tool}'. Expected one of: {', '.join(_VALID_ECOSYSTEM_TARGETS)}."

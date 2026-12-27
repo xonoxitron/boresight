@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/xonoxitron/boresight/blob/main/docs/schemas/caisson.pov-seed.v1.json",
+  "title": "xonoxitron.caisson.pov-seed.v1",
+  "description": "Offline CVE verification metadata, Nuclei request templates, and H1 bypass mutation seeds exported by Boresight for xonoxitron/caisson structural PoV harnesses (strictly untrusted test input; never an AI-authored spec).",
+  "type": "object",
+  "required": [
+    "schema",
+    "source_engine",
+    "offline",
+    "generated_at",
+    "untrusted_pov_input_only",
+    "cve_id",
+    "disclosure_date",
+    "kev_catalog_entry",
+    "target_purl",
+    "vuln_class",
+    "cwe_ids",
+    "attack_ids",
+    "nuclei_request_templates",
+    "h1_bypass_mutations",
+    "suggested_max_input_bytes"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": "xonoxitron.caisson.pov-seed.v1"
+    },
+    "source_engine": {
+      "type": "string",
+      "pattern": "^boresight/[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "offline": {
+      "const": true
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "untrusted_pov_input_only": {
+      "const": true
+    },
+    "cve_id": {
+      "type": ["string", "null"]
+    },
+    "disclosure_date": {
+      "type": ["string", "null"]
+    },
+    "kev_catalog_entry": {
+      "type": "boolean"
+    },
+    "target_purl": {
+      "type": "string",
+      "minLength": 4,
+      "pattern": "^pkg:"
+    },
+    "vuln_class": {
+      "type": "string",
+      "minLength": 1
+    },
+    "cwe_ids": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^CWE-[0-9]{1,5}$"
+      }
+    },
+    "attack_ids": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^T[0-9]{4}(?:\\.[0-9]{3})?$"
+      }
+    },
+    "nuclei_request_templates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["cve_id", "template"],
+        "additionalProperties": false,
+        "properties": {
+          "cve_id": {
+            "type": "string",
+            "pattern": "^CVE-[0-9]{4}-[0-9]{4,7}$"
+          },
+          "name": { "type": ["string", "null"] },
+          "severity": { "type": ["string", "null"] },
+          "template": { "type": "string" }
+        }
+      }
+    },
+    "h1_bypass_mutations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["report_id", "title"],
+        "additionalProperties": false,
+        "properties": {
+          "report_id": { "type": "integer" },
+          "program": { "type": ["string", "null"] },
+          "got_past": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "title": { "type": "string" },
+          "excerpt": { "type": "string" }
+        }
+      }
+    },
+    "suggested_max_input_bytes": {
+      "type": "integer",
+      "minimum": 256,
+      "maximum": 1048576
+    }
+  }
+}

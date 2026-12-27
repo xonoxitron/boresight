@@ -2497,7 +2497,6 @@ class _IncrementalToolCallLexer:
                 elif c["started"]:
                     raw_s = "".join(c["args_raw"])
                     if raw_s:
-                        emitted_prefix = raw_s[: c["emitted_pos"]]
                         unemitted = raw_s[c["emitted_pos"] :]
                         suffix, repaired_d = _repair_truncated_json_object(raw_s)
                         delta = unemitted + suffix

@@ -1,12 +1,15 @@
 """First-class offline `xonoxitron` ecosystem schema builders and JSON Schema validators.
 
-Promotes the three versioned interoperability contracts under `docs/schemas/*.v1.json`
+Promotes the six versioned interoperability contracts under `docs/schemas/*.v1.json`
 into canonical, 100% offline library functions consumed by CLI (`boresight export`),
 REST (`POST /api/v1/export/{target}`), and SDK (`BoresightKB.export_ecosystem`):
 
   1. `metamorph`            -> `docs/schemas/metamorph.prior-art.v1.json`
   2. `bounty-report-studio` -> `docs/schemas/bounty-report-studio.draft.v1.json`
   3. `ebpf-sentinel`        -> `docs/schemas/ebpf-sentinel.detection-bundle.v1.json`
+  4. `bulkhead-kev-catalog` -> `docs/schemas/bulkhead.kev-catalog.v1.json`
+  5. `ironforge-cti-pack`   -> `docs/schemas/ironforge.cti-pack.v1.json`
+  6. `caisson-pov-seed`     -> `docs/schemas/caisson.pov-seed.v1.json`
 """
 
 from __future__ import annotations
@@ -15,7 +18,7 @@ import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import yaml
 
@@ -29,17 +32,37 @@ VALID_ECOSYSTEM_TARGETS: Tuple[str, ...] = (
     "metamorph",
     "bounty-report-studio",
     "ebpf-sentinel",
+    "bulkhead-kev-catalog",
+    "ironforge-cti-pack",
+    "caisson-pov-seed",
 )
 
 SCHEMA_FILENAMES: Dict[str, str] = {
     "metamorph": "metamorph.prior-art.v1.json",
     "bounty-report-studio": "bounty-report-studio.draft.v1.json",
     "ebpf-sentinel": "ebpf-sentinel.detection-bundle.v1.json",
+    "bulkhead-kev-catalog": "bulkhead.kev-catalog.v1.json",
+    "ironforge-cti-pack": "ironforge.cti-pack.v1.json",
+    "caisson-pov-seed": "caisson.pov-seed.v1.json",
 }
 
 _ATTACK_TID_RE = re.compile(r"\bT\d{4}(?:\.\d{3})?\b")
 _CWE_ID_RE = re.compile(r"\bCWE-\d+\b", re.IGNORECASE)
+_CVE_ID_RE = re.compile(r"\bCVE-[0-9]{4}-[0-9]{4,7}\b", re.IGNORECASE)
 _SEMVER_PREFIX_RE = re.compile(r"^([0-9]+\.[0-9]+\.[0-9]+)")
+_KNOWN_PRODUCT_LIBS: Dict[str, Tuple[List[str], List[str]]] = {
+    "glibc": (["libc.so"], ["iconv_open", "iconv"]),
+    "openssl": (["libssl.so", "libcrypto.so"], ["SSL_CTX_new", "EVP_DecryptUpdate"]),
+    "zlib": (["libz.so"], ["inflate", "inflateInit2_"]),
+    "curl": (["libcurl.so"], ["curl_easy_perform"]),
+    "libcurl": (["libcurl.so"], ["curl_easy_perform"]),
+    "sqlite": (["libsqlite3.so"], ["sqlite3_open_v2", "sqlite3_exec"]),
+    "expat": (["libexpat.so"], ["XML_Parse"]),
+    "libxml2": (["libxml2.so"], ["xmlReadMemory", "xmlParseDocument"]),
+    "nginx": (["nginx"], []),
+    "openssh": (["sshd", "ssh"], []),
+    "xz": (["liblzma.so"], ["lzma_stream_decoder"]),
+}
 
 _CLASS_DEFAULT_CWE: Dict[str, str] = {
     "XSS": "CWE-79",
@@ -166,6 +189,12 @@ def normalize_target(target: str) -> str:
         key = "bounty-report-studio"
     elif key in ("sentinel", "ebpf"):
         key = "ebpf-sentinel"
+    elif key in ("bulkhead", "bulkhead-kev", "kev-catalog"):
+        key = "bulkhead-kev-catalog"
+    elif key in ("ironforge", "ironforge-cti", "cti-pack"):
+        key = "ironforge-cti-pack"
+    elif key in ("caisson", "caisson-pov", "pov-seed"):
+        key = "caisson-pov-seed"
     if key not in VALID_ECOSYSTEM_TARGETS:
         raise ValueError(
             f"Unsupported ecosystem target {target!r}. Expected one of: {', '.join(VALID_ECOSYSTEM_TARGETS)}."
@@ -181,7 +210,7 @@ def resolve_schema_path(target: str) -> Path:
 
 
 def load_ecosystem_schema(target: str) -> Dict[str, Any]:
-    """Load the canonical versioned JSON Schema for `metamorph`, `bounty-report-studio`, or `ebpf-sentinel`."""
+    """Load the canonical versioned JSON Schema for any supported `xonoxitron` ecosystem target."""
     schema_path = resolve_schema_path(target)
     if not schema_path.is_file():
         raise FileNotFoundError(f"Ecosystem schema file not found: {schema_path}")
@@ -742,6 +771,451 @@ def build_ebpf_sentinel_bundle(
     return bundle, yaml_text
 
 
+def _slug_token(raw: str, fallback: str = "generic") -> str:
+    cleaned = re.sub(r"[^a-z0-9._-]+", "-", (raw or "").strip().lower()).strip("-.")
+    return cleaned[:80] or fallback
+
+
+def _product_to_purl_and_libs(
+    product: Optional[str],
+    vendor: Optional[str] = None,
+    version: Optional[str] = None,
+) -> Tuple[str, List[str], List[str]]:
+    prod_slug = _slug_token(product or vendor or "unknown", "unknown")
+    vend_slug = _slug_token(vendor or "", "")
+    if prod_slug in _KNOWN_PRODUCT_LIBS:
+        libs, syms = _KNOWN_PRODUCT_LIBS[prod_slug]
+        eco = "deb/debian" if prod_slug in ("glibc", "openssl", "zlib", "expat", "libxml2", "sqlite", "xz") else "generic"
+        purl = f"pkg:{eco}/{prod_slug}" + (f"@{version}" if version else "")
+        return purl, list(libs), list(syms)
+    ns = f"{vend_slug}/" if vend_slug and vend_slug != prod_slug else ""
+    purl = f"pkg:generic/{ns}{prod_slug}" + (f"@{version}" if version else "")
+    lib_patterns = [f"lib{prod_slug}.so", prod_slug] if prod_slug != "unknown" else ["unknown"]
+    return purl, lib_patterns, []
+
+
+def _collect_cves_for_suite(
+    rt: ToolRuntime,
+    *,
+    scenario: str,
+    technologies: Sequence[str],
+    limit: int,
+    prefer_kev: bool = False,
+) -> List[Dict[str, Any]]:
+    """Collect matching CVE rows from `boresight.db` strictly offline."""
+    seen: Dict[str, Dict[str, Any]] = {}
+
+    # 1) Explicit CVE IDs mentioned in scenario or technologies
+    for raw_cid in _CVE_ID_RE.findall(f"{scenario} {' '.join(technologies)}"):
+        cid = raw_cid.upper()
+        if cid in seen:
+            continue
+        row = rt.db.fetchone(
+            "SELECT id, name, severity, description, vendor, product, cvss, cwe, kev, kev_added, epss, template "
+            "FROM cves WHERE upper(id) = ? LIMIT 1",
+            (cid,),
+        )
+        if row:
+            seen[str(row["id"]).upper()] = dict(row)
+
+    # 2) Technology-matched CVEs via boresight_find_cves
+    if technologies and len(seen) < limit:
+        try:
+            audit = rt.execute(
+                "boresight_find_cves",
+                {"technologies": list(technologies), "limit": limit},
+                caller="ecosystem",
+                record_audit=False,
+            )["data"]
+            for grp in audit.get("results") or []:
+                for c in grp.get("cves") or []:
+                    cid = str(c.get("id") or "").upper()
+                    if not re.match(r"^CVE-[0-9]{4}-[0-9]{4,7}$", cid) or cid in seen:
+                        continue
+                    row = rt.db.fetchone(
+                        "SELECT id, name, severity, description, vendor, product, cvss, cwe, kev, kev_added, epss, template "
+                        "FROM cves WHERE upper(id) = ? LIMIT 1",
+                        (cid,),
+                    )
+                    if row:
+                        seen[cid] = dict(row)
+                    if len(seen) >= limit:
+                        break
+        except ToolError:
+            pass
+
+    # 3) Hybrid search across cves scope
+    if scenario and len(seen) < limit:
+        try:
+            c_hits = rt.search_engine.hybrid_search(
+                scenario, scope="cves", mode="hybrid", limit=limit
+            ).get("results", [])
+            for h in c_hits:
+                cid = str(h.get("id") or "").upper()
+                if not re.match(r"^CVE-[0-9]{4}-[0-9]{4,7}$", cid) or cid in seen:
+                    continue
+                row = rt.db.fetchone(
+                    "SELECT id, name, severity, description, vendor, product, cvss, cwe, kev, kev_added, epss, template "
+                    "FROM cves WHERE upper(id) = ? LIMIT 1",
+                    (cid,),
+                )
+                if row:
+                    seen[cid] = dict(row)
+                if len(seen) >= limit:
+                    break
+        except Exception:
+            pass
+
+    # 4) Fallback to highest-priority KEV / EPSS CVEs in local DB when still under limit
+    if len(seen) < limit:
+        order_sql = (
+            "ORDER BY kev DESC, COALESCE(epss, 0.0) DESC, COALESCE(cvss, 0.0) DESC, id DESC"
+            if prefer_kev
+            else "ORDER BY kev DESC, COALESCE(cvss, 0.0) DESC, COALESCE(epss, 0.0) DESC, id DESC"
+        )
+        try:
+            rows = rt.db.fetchall(
+                "SELECT id, name, severity, description, vendor, product, cvss, cwe, kev, kev_added, epss, template "
+                f"FROM cves {order_sql} LIMIT ?",
+                (limit * 2,),
+            )
+            for row in rows:
+                cid = str(row["id"]).upper()
+                if not re.match(r"^CVE-[0-9]{4}-[0-9]{4,7}$", cid) or cid in seen:
+                    continue
+                seen[cid] = dict(row)
+                if len(seen) >= limit:
+                    break
+        except Exception:
+            pass
+
+    items = list(seen.values())
+    if prefer_kev:
+        items.sort(
+            key=lambda r: (
+                0 if r.get("kev") else 1,
+                -float(r.get("epss") or 0.0),
+                -float(r.get("cvss") or 0.0),
+                str(r.get("id") or ""),
+            )
+        )
+    return items[:limit]
+
+
+def build_bulkhead_kev_catalog(
+    rt_or_kb: Any,
+    *,
+    target: str = "host",
+    scenario: str = "",
+    technologies: Optional[Sequence[str]] = None,
+    limit: int = 20,
+    validate: bool = True,
+) -> Dict[str, Any]:
+    """Build a schema-validated `xonoxitron.bulkhead.kev-catalog.v1` JSON catalog directly consumable by `BULKHEAD`."""
+    rt = _resolve_runtime(rt_or_kb)
+    tech_list = [str(t).strip()[:120] for t in (technologies or []) if str(t).strip()][:15]
+    lim = min(max(int(limit or 20), 1), 500)
+    query_str = " ".join(p for p in (scenario or "", target if target and target != "Shopify" else "") if p).strip()
+
+    cve_rows = _collect_cves_for_suite(
+        rt,
+        scenario=query_str,
+        technologies=tech_list,
+        limit=lim,
+        prefer_kev=True,
+    )
+
+    advisories: List[Dict[str, Any]] = []
+    for row in cve_rows:
+        cid = str(row["id"]).upper()
+        purl, lib_patterns, vuln_syms = _product_to_purl_and_libs(
+            row.get("product") or row.get("name"),
+            row.get("vendor"),
+        )
+        advisories.append(
+            {
+                "cve_id": cid,
+                "kev_catalog_entry": bool(row.get("kev")),
+                "purl": purl,
+                "library_patterns": lib_patterns,
+                "vulnerable_symbols": vuln_syms,
+                "affected_build_ids": [],
+            }
+        )
+
+    payload: Dict[str, Any] = {
+        "schema": "xonoxitron.bulkhead.kev-catalog.v1",
+        "source_engine": f"boresight/{_clean_engine_version()}",
+        "offline": True,
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "advisories": advisories,
+        "trusted_elf_build_ids": [],
+    }
+
+    if validate:
+        ok, errs = validate_ecosystem_payload("bulkhead-kev-catalog", payload)
+        if not ok:
+            raise ValueError(f"bulkhead-kev-catalog payload failed schema validation: {'; '.join(errs[:5])}")
+    return payload
+
+
+def build_ironforge_cti_pack(
+    rt_or_kb: Any,
+    *,
+    target: str = "Shopify",
+    scenario: str = "SSRF in webhook preview renderer reaching internal cloud metadata endpoint",
+    vuln_class: str = "SSRF",
+    protection: str = "ssrf",
+    technologies: Optional[Sequence[str]] = None,
+    limit: int = 5,
+    validate: bool = True,
+) -> Dict[str, Any]:
+    """Build an unsigned schema-validated `xonoxitron.ironforge.cti-pack.v1` CTI property pack for human signing."""
+    rt = _resolve_runtime(rt_or_kb)
+    clean_target = (target or "target").strip()[:200] or "target"
+    clean_class = (vuln_class or "SSRF").strip()[:80] or "SSRF"
+    clean_scenario = (scenario or f"{clean_class} exposure on {clean_target}").strip()[:500]
+    tech_list = [str(t).strip()[:120] for t in (technologies or []) if str(t).strip()][:15]
+    lim = min(max(int(limit or 5), 1), 25)
+
+    cve_rows = _collect_cves_for_suite(
+        rt,
+        scenario=f"{clean_class} {clean_scenario}",
+        technologies=tech_list,
+        limit=lim,
+        prefer_kev=True,
+    )
+    cve_ids = [str(r["id"]).upper() for r in cve_rows]
+    has_kev = any(bool(r.get("kev")) for r in cve_rows)
+
+    cwe_ids: List[str] = []
+    for r in cve_rows:
+        for cw in _CWE_ID_RE.findall(str(r.get("cwe") or "")):
+            u = cw.upper()
+            if u not in cwe_ids:
+                cwe_ids.append(u)
+    for cw in _CWE_ID_RE.findall(f"{clean_class} {clean_scenario}"):
+        u = cw.upper()
+        if u not in cwe_ids:
+            cwe_ids.append(u)
+    if not cwe_ids:
+        cdef = taxonomy_mod.class_of(clean_class)
+        cwe_ids.append(_CLASS_DEFAULT_CWE.get(cdef.id, "CWE-200"))
+
+    bypasses_res: Dict[str, Any] = {"results": []}
+    try:
+        bp_args: Dict[str, Any] = {"blocked_by": clean_scenario[:200], "limit": lim, "excerpt_chars": 240}
+        if protection and protection.strip():
+            bp_args["protection"] = protection.strip()
+        bypasses_res = rt.execute("boresight_find_bypasses", bp_args, caller="ecosystem", record_audit=False)["data"]
+    except ToolError:
+        try:
+            bypasses_res = rt.execute(
+                "boresight_find_bypasses",
+                {"blocked_by": clean_scenario[:200], "limit": lim, "excerpt_chars": 240},
+                caller="ecosystem",
+                record_audit=False,
+            )["data"]
+        except ToolError:
+            bypasses_res = {"results": []}
+
+    wstg_hits = rt.search_engine.hybrid_search(
+        f"{clean_class} {clean_scenario}",
+        scope="techniques",
+        source="OWASP-WSTG",
+        limit=lim,
+    ).get("results", [])
+    if not wstg_hits:
+        wstg_hits = rt.search_engine.hybrid_search(
+            f"{clean_class} {clean_scenario}",
+            scope="techniques",
+            source="OWASP-CheatSheets",
+            limit=lim,
+        ).get("results", [])
+
+    pack_slug = _slug_token(f"{clean_class}-{clean_target}", "cti-pack")
+    source_uri = (
+        f"boresight://cve/{cve_ids[0]}"
+        if cve_ids
+        else f"boresight://cti-pack/{pack_slug}"
+    )
+
+    payload: Dict[str, Any] = {
+        "schema": "xonoxitron.ironforge.cti-pack.v1",
+        "source_engine": f"boresight/{_clean_engine_version()}",
+        "offline": True,
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "pack_id": f"boresight-cti-{pack_slug}",
+        "corpus_kind": "CISA_KEV" if has_kev else "SIGNED_CTI_PROPERTY_PACK",
+        "source_uri": source_uri,
+        "requires_human_signature": True,
+        "cve_ids": cve_ids,
+        "cwe_ids": cwe_ids,
+        "property_class_hint": clean_class,
+        "bypass_vectors": [
+            {
+                "report_id": int(b["id"]),
+                "program": b.get("program"),
+                "got_past": [str(x) for x in (b.get("got_past") or [])],
+                "title": str(b.get("title") or f"Report #{b['id']}"),
+            }
+            for b in (bypasses_res.get("results") or [])
+            if isinstance(b.get("id"), int)
+        ],
+        "owasp_wstg_checks": [
+            {
+                "title": str(w.get("title") or "OWASP Verification Check"),
+                "url": w.get("url"),
+                "snippet": _clip(str(w.get("snippet") or ""), 200),
+            }
+            for w in wstg_hits
+        ],
+    }
+
+    if validate:
+        ok, errs = validate_ecosystem_payload("ironforge-cti-pack", payload)
+        if not ok:
+            raise ValueError(f"ironforge-cti-pack payload failed schema validation: {'; '.join(errs[:5])}")
+    return payload
+
+
+def build_caisson_pov_seed(
+    rt_or_kb: Any,
+    *,
+    target: str = "Shopify",
+    scenario: str = "SSRF in webhook preview renderer reaching internal cloud metadata endpoint",
+    vuln_class: str = "SSRF",
+    protection: str = "ssrf",
+    technologies: Optional[Sequence[str]] = None,
+    limit: int = 5,
+    validate: bool = True,
+) -> Dict[str, Any]:
+    """Build a schema-validated `xonoxitron.caisson.pov-seed.v1` PoV seed bundle offline."""
+    rt = _resolve_runtime(rt_or_kb)
+    clean_target = (target or "target").strip()[:200] or "target"
+    clean_class = (vuln_class or "SSRF").strip()[:80] or "SSRF"
+    clean_scenario = (scenario or f"{clean_class} exposure on {clean_target}").strip()[:500]
+    tech_list = [str(t).strip()[:120] for t in (technologies or []) if str(t).strip()][:15]
+    lim = min(max(int(limit or 5), 1), 25)
+
+    cve_rows = _collect_cves_for_suite(
+        rt,
+        scenario=f"{clean_class} {clean_scenario}",
+        technologies=tech_list,
+        limit=lim,
+        prefer_kev=True,
+    )
+    primary = cve_rows[0] if cve_rows else None
+    primary_cve = str(primary["id"]).upper() if primary else None
+    kev_entry = bool(primary.get("kev")) if primary else False
+    disclosure_date: Optional[str] = None
+    if primary:
+        if primary.get("kev_added"):
+            disclosure_date = str(primary["kev_added"])[:10]
+        elif primary_cve:
+            m_yr = re.match(r"^CVE-([0-9]{4})-", primary_cve)
+            if m_yr:
+                disclosure_date = f"{m_yr.group(1)}-01-01"
+
+    purl_prod = (
+        (primary.get("product") if primary else None)
+        or (tech_list[0].split()[0] if tech_list else None)
+        or clean_target
+    )
+    purl_vend = primary.get("vendor") if primary else None
+    target_purl, _, _ = _product_to_purl_and_libs(purl_prod, purl_vend)
+
+    cwe_ids: List[str] = []
+    for r in cve_rows:
+        for cw in _CWE_ID_RE.findall(str(r.get("cwe") or "")):
+            u = cw.upper()
+            if u not in cwe_ids:
+                cwe_ids.append(u)
+    if not cwe_ids:
+        cdef = taxonomy_mod.class_of(clean_class)
+        cwe_ids.append(_CLASS_DEFAULT_CWE.get(cdef.id, "CWE-200"))
+
+    attack_hits = rt.search_engine.hybrid_search(
+        f"{clean_class} {clean_scenario}",
+        scope="techniques",
+        source="MITRE-ATTACK",
+        limit=lim,
+    ).get("results", [])
+    attack_ids: List[str] = []
+    for item in attack_hits:
+        for tid in _ATTACK_TID_RE.findall(f"{item.get('title') or ''} {item.get('snippet') or ''}"):
+            if tid not in attack_ids:
+                attack_ids.append(tid)
+
+    nuclei_templates: List[Dict[str, Any]] = []
+    for r in cve_rows:
+        tpl = str(r.get("template") or "").strip()
+        if tpl:
+            nuclei_templates.append(
+                {
+                    "cve_id": str(r["id"]).upper(),
+                    "name": r.get("name"),
+                    "severity": r.get("severity"),
+                    "template": tpl[:4096],
+                }
+            )
+
+    bypasses_res: Dict[str, Any] = {"results": []}
+    try:
+        bp_args: Dict[str, Any] = {"blocked_by": clean_scenario[:200], "limit": lim, "excerpt_chars": 280}
+        if protection and protection.strip():
+            bp_args["protection"] = protection.strip()
+        bypasses_res = rt.execute("boresight_find_bypasses", bp_args, caller="ecosystem", record_audit=False)["data"]
+    except ToolError:
+        try:
+            bypasses_res = rt.execute(
+                "boresight_find_bypasses",
+                {"blocked_by": clean_scenario[:200], "limit": lim, "excerpt_chars": 280},
+                caller="ecosystem",
+                record_audit=False,
+            )["data"]
+        except ToolError:
+            bypasses_res = {"results": []}
+
+    h1_mutations: List[Dict[str, Any]] = []
+    for b in bypasses_res.get("results") or []:
+        if not isinstance(b.get("id"), int):
+            continue
+        h1_mutations.append(
+            {
+                "report_id": int(b["id"]),
+                "program": b.get("program"),
+                "got_past": [str(x) for x in (b.get("got_past") or [])],
+                "title": str(b.get("title") or f"Report #{b['id']}"),
+                "excerpt": _clip(str(b.get("excerpt") or b.get("snippet") or ""), 280),
+            }
+        )
+
+    payload: Dict[str, Any] = {
+        "schema": "xonoxitron.caisson.pov-seed.v1",
+        "source_engine": f"boresight/{_clean_engine_version()}",
+        "offline": True,
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "untrusted_pov_input_only": True,
+        "cve_id": primary_cve,
+        "disclosure_date": disclosure_date,
+        "kev_catalog_entry": kev_entry,
+        "target_purl": target_purl,
+        "vuln_class": clean_class,
+        "cwe_ids": cwe_ids,
+        "attack_ids": attack_ids,
+        "nuclei_request_templates": nuclei_templates,
+        "h1_bypass_mutations": h1_mutations,
+        "suggested_max_input_bytes": 65_536,
+    }
+
+    if validate:
+        ok, errs = validate_ecosystem_payload("caisson-pov-seed", payload)
+        if not ok:
+            raise ValueError(f"caisson-pov-seed payload failed schema validation: {'; '.join(errs[:5])}")
+    return payload
+
+
 def export_ecosystem(
     rt_or_kb: Any,
     target: str,
@@ -754,7 +1228,7 @@ def export_ecosystem(
     limit: int = 3,
     validate: bool = True,
 ) -> Dict[str, Any]:
-    """Unified offline ecosystem exporter for `metamorph`, `bounty-report-studio`, and `ebpf-sentinel`."""
+    """Unified offline ecosystem exporter across all six `xonoxitron` suite targets."""
     key = normalize_target(target)
     if key == "metamorph":
         payload = build_metamorph_payload(
@@ -789,6 +1263,55 @@ def export_ecosystem(
             "validated": bool(validate),
             "payload": payload,
             "markdown": payload["markdown"],
+        }
+    if key == "bulkhead-kev-catalog":
+        payload = build_bulkhead_kev_catalog(
+            rt_or_kb,
+            target=program,
+            scenario=scenario,
+            technologies=technologies,
+            limit=limit,
+            validate=validate,
+        )
+        return {
+            "target": key,
+            "schema": payload["schema"],
+            "validated": bool(validate),
+            "payload": payload,
+        }
+    if key == "ironforge-cti-pack":
+        payload = build_ironforge_cti_pack(
+            rt_or_kb,
+            target=program,
+            scenario=scenario,
+            vuln_class=vuln_class,
+            protection=protection,
+            technologies=technologies,
+            limit=limit,
+            validate=validate,
+        )
+        return {
+            "target": key,
+            "schema": payload["schema"],
+            "validated": bool(validate),
+            "payload": payload,
+        }
+    if key == "caisson-pov-seed":
+        payload = build_caisson_pov_seed(
+            rt_or_kb,
+            target=program,
+            scenario=scenario,
+            vuln_class=vuln_class,
+            protection=protection,
+            technologies=technologies,
+            limit=limit,
+            validate=validate,
+        )
+        return {
+            "target": key,
+            "schema": payload["schema"],
+            "validated": bool(validate),
+            "payload": payload,
         }
     bundle, yaml_text = build_ebpf_sentinel_bundle(
         rt_or_kb,

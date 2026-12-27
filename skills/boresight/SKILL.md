@@ -1,9 +1,9 @@
 ---
 name: boresight
-description: Query and operate Boresight v0.5.0 (100% local, zero-cloud offensive-security intelligence engine powered by ASMIE v0.4.0 & C99 AVX2/AVX-512 VNNI/NEON Int8 SIMD) via 16-tool MCP 2025-06-18 + 5 boresight://* Resources, zero-server Python SDK (BoresightKB & AsyncBoresightKB), streaming OpenAI/Ollama/Anthropic tool calling, 1-command hunt/enrich/diff/triage/engagement/export/init CLI workflows, signed offline evidence bundles, mandatory axe-core WCAG 2.1 AA Command Deck /api/semantic-map, or Rust/C99/Go/Node ARAG v1 for bug bounty recon dossiers, multi-scanner/SBOM enrichment, pre-report triage & drafts, WAF/SSRF/2FA bypasses, CVE/KEV/EPSS/OSV/Nuclei auditing, and MITRE ATT&CK/OWASP/SigmaHQ purple-teaming.
+description: Query and operate Boresight v0.6.0 (100% local, zero-cloud offensive-security intelligence engine powered by ASMIE v0.4.0 & C99 AVX2/AVX-512 VNNI/NEON Int8 SIMD) via 16-tool MCP 2025-06-18 + 5 boresight://* Resources + 4 prompts, zero-server Python SDK (BoresightKB & AsyncBoresightKB), streaming OpenAI/Ollama/Anthropic tool calling, 1-command hunt/enrich/diff/triage/engagement/export/init CLI workflows (incl. BULKHEAD/IRONFORGE/CAISSON exporters & BULKHEAD/CAPLOCK enrichers), signed offline evidence bundles, mandatory axe-core WCAG 2.1 AA Command Deck /api/semantic-map, or Rust/C99/Go/Node ARAG v1 for bug bounty recon dossiers, multi-scanner/SBOM enrichment, pre-report triage & drafts, WAF/SSRF/2FA bypasses, CVE/KEV/EPSS/OSV/Nuclei auditing, and MITRE ATT&CK/OWASP/SigmaHQ purple-teaming.
 ---
 
-# Boresight: Agent Skill Reference (`v0.5.0`)
+# Boresight: Agent Skill Reference (`v0.6.0`)
 
 Use this skill when performing **authorized** bug bounty reconnaissance, pre-submission finding triage, feature test planning, defense-bypass research, software-stack CVE auditing, purple-team threat modeling and SIEM detection design, private pentest note indexing, or air-gapped security intelligence backed by **Boresight** (`15,316` HackerOne reports, `43,082` passages, `10,088` entries across `11` lateral infosec feeds, `6,354` CVEs with CISA KEV/FIRST EPSS/Nuclei YAML, `2,006,593` Chaos subdomains, and `74,840` 384d Int8 vectors).
 

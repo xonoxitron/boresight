@@ -1,6 +1,6 @@
 # Boresight: Brand Identity, Visual System & GitHub SEO/SEM Guide
 
-This guide codifies the visual identity, dark/light color system, `assets/` inventory, GitHub metadata (`gh repo edit`), cross-repo `xonoxitron` positioning, and launch copy for **Boresight** (`v0.5.0`, `https://github.com/xonoxitron/boresight`). For the original brand collision audit and UI token derivations, see [`docs/BRANDING.md`](BRANDING.md).
+This guide codifies the visual identity, dark/light color system, `assets/` inventory, GitHub metadata (`gh repo edit`), cross-repo `xonoxitron` positioning, and launch copy for **Boresight** (`v0.6.0`, `https://github.com/xonoxitron/boresight`). For the original brand collision audit and UI token derivations, see [`docs/BRANDING.md`](BRANDING.md).
 
 ---
 
@@ -8,7 +8,7 @@ This guide codifies the visual identity, dark/light color system, `assets/` inve
 
 - **Product Name**: **Boresight** (`B O R E S I G H T`)
 - **Primary Tagline**: *Every disclosed bug, zeroed to bare metal.*
-- **Category Statement**: A **100% local, zero-cloud offensive-security intelligence engine and 5-lens optical command deck**, powered natively by **ASMIE `v0.4.0`** (ISO C99 + hand-tuned AVX2/NEON/RVV assembly) over `15,316` HackerOne reports, `11` lateral infosec feeds (`10,088` entries), `6,354` CVEs, `74,840` symmetric Int8 vectors (`ARAG v1`), and a `61,632`-record 5-track zero-drift/zero-leak ML trainset.
+- **Category Statement**: A **100% local, zero-cloud offensive-security intelligence engine and 5-lens optical command deck**, powered natively by **ASMIE `v0.4.0`** (ISO C99 + hand-tuned AVX2/NEON/RVV assembly) over `15,316` HackerOne reports, `11` lateral infosec feeds (`10,088` entries), `6,354` CVEs, `74,840` symmetric Int8 vectors (`ARAG v1`), and a `61,572`-record 5-track zero-drift/zero-leak ML trainset.
 - **Sibling Lineage with `asmie`**: Shares Matteo Pisani's (`xonoxitron`) Swiss precision-instrument discipline and warm vermilion register accent (`#FF622E` sibling to `asmie`'s `#FF541F`), while introducing Boresight's own optical reticle (`BoresightMark`), machined mineral obsidian dark ground (`#11110E`), and emerald offline attestation accent (`#5EC98B`).
 - **Editorial Voice**:
   - **Empirical & Senior-Researcher Direct**: Lead with counts, byte alignments, latencies (`ms`), throughput (`tok/s`), and cryptographic verification (`HMAC-SHA256`, `532/532` SHA-256). Zero AI hype or vaporware.
@@ -64,7 +64,7 @@ Every vector SVG is XML-validated (`viewBox`, explicit `width`/`height`, zero re
 
 - **Label Background (`labelColor`)**: `171612`
 - **Neutral Value Background (`color`)**: `201E18` (CI, License, Corpus, Vectors, Trainset)
-- **Focal Accent (`color`)**: `FF622E` (Version `v0.4.0`, Engine `ASMIE v0.4.0`)
+- **Focal Accent (`color`)**: `FF622E` (Version `v0.6.0`, Engine `ASMIE v0.4.0`)
 - **Offline Lock Accent (`color`)**: `5EC98B` (Runtime `100% Offline · 0 Cloud`)
 
 ### 3.3 Self-Hosted Typography
@@ -76,16 +76,16 @@ Every vector SVG is XML-validated (`viewBox`, explicit `width`/`height`, zero re
 
 ## 4. GitHub Repository Metadata & `gh repo edit`
 
-### Primary Description (SERP-Optimal, 157 chars)
+### Primary Description (SERP-Optimal, 205 chars)
 
 ```text
-🎯 100% local offensive-security intelligence engine & radial vulnerability atlas powered by ASMIE bare-metal assembly: 15K+ H1 reports, CVEs, MCP & Int8 RAG.
+🎯 100% local offensive/defensive security intelligence engine & 5-lens command deck powered by ASMIE assembly: 15K+ H1 reports, CVEs/KEV, MCP, Ollama/Anthropic, Int8 RAG & offline SARIF/SBOM/OCSF enricher.
 ```
 
-### Dense SEO Alternative (234 chars, `<= 350` max)
+### Dense SEO Alternative (238 chars, `<= 350` max)
 
 ```text
-🎯 100% local, zero-cloud offensive-security intelligence engine & radial vulnerability atlas powered by ASMIE v0.4.0 assembly. 15,316 HackerOne reports, 11 infosec feeds, 74K Int8 RAG vectors, MCP/OpenAI APIs & 61.6K LoRA trainsets.
+🎯 100% local, zero-cloud offensive-security intelligence engine & 5-lens optical command deck powered by ASMIE v0.4.0 assembly. 15,316 HackerOne reports, 11 infosec feeds, 74K Int8 RAG vectors, MCP/OpenAI APIs & 61.6K LoRA trainsets.
 ```
 
 ### Exact 20 High-Intent GitHub Topics
@@ -96,7 +96,7 @@ Every vector SVG is XML-validated (`viewBox`, explicit `width`/`height`, zero re
 
 ```bash
 gh repo edit xonoxitron/boresight \
-  --description "🎯 100% local offensive-security intelligence engine & radial vulnerability atlas powered by ASMIE bare-metal assembly: 15K+ H1 reports, CVEs, MCP & Int8 RAG." \
+  --description "🎯 100% local offensive/defensive security intelligence engine & 5-lens command deck powered by ASMIE assembly: 15K+ H1 reports, CVEs/KEV, MCP, Ollama/Anthropic, Int8 RAG & offline SARIF/SBOM/OCSF enricher." \
   --enable-discussions \
   --add-topic offensive-security --add-topic bug-bounty --add-topic hackerone \
   --add-topic vulnerability-research --add-topic cybersecurity --add-topic threat-intelligence \
@@ -114,15 +114,17 @@ gh repo edit xonoxitron/boresight \
 
 ---
 
-## 5. Cross-Repo `xonoxitron` Ecosystem Positioning
+## 5. Cross-Repo `xonoxitron` Sovereign Cyberdefense Suite Positioning
 
 | Repository | Layer | Relationship to Boresight |
 | :--- | :--- | :--- |
-| [**`xonoxitron/asmie`**](https://github.com/xonoxitron/asmie) (`v0.4.0`, MIT) | Bare-Metal Inference Engine | Pinned submodule powering Boresight's local LLM decode (`33.44 / 11.61 tok/s`), `89.8x` `ASPX` prefix restore, `1.32 us` `.asml` LoRA, JSON/ENUM FSMs, and `ARAG v1` vector conventions |
-| [**`xonoxitron/boresight`**](https://github.com/xonoxitron/boresight) (`v0.5.0`, MIT) | Local Security Intelligence Hub | Unifies `15,316` HackerOne reports (`14,911` CWEs, `28,378` `entity_links`), `11` lateral feeds (`0.40%` null-class), `6,354` CVEs, `74,840` Int8 vectors (`29.04 MB` C99 AVX2/AVX-512 VNNI/NEON SIMD), Retrieval v4 (`0.9833` NL MRR), 100% RFC 8259 JSON bitset, Receipt Ledger v3, mandatory `axe-core` WCAG 2.1 AA Command Deck + `/enrich` + `/workspace` signed bundles, MCP `2025-06-18` (16 tools + 5 Resources), streaming OpenAI/Ollama/Anthropic tools, Rust/C99/Go/Node `ARAG v1`, and `61.6K` `0.00%`-leak LoRA trainsets |
-| [**`xonoxitron/metamorph`**](https://github.com/xonoxitron/metamorph) (`v2.5.0`, Apache-2.0) | Zero-Day Research Agent Skill | Queries Boresight via Stdio/HTTP MCP for CVE/KEV mapping, prior-art duplicate sweeps, and defense-bypass playbooks |
-| [**`xonoxitron/bounty-report-studio`**](https://github.com/xonoxitron/bounty-report-studio) (MIT) | Offline Disclosure Workbench | Downstream drafting companion after Boresight pre-report triage & duplicate-risk scoring |
-| [**`xonoxitron/ebpf-sentinel`**](https://github.com/xonoxitron/ebpf-sentinel) (MIT) | Rust eBPF Runtime Detection | Defensive telemetry counterpart to Boresight's `MITRE-ATTACK` and `SigmaHQ` corpus |
+| 🎯 [**`xonoxitron/boresight`**](https://github.com/xonoxitron/boresight) (`v0.6.0`, MIT) | Offline Threat Intelligence & Enrichment | Unifies `15,316` HackerOne reports (`14,911` CWEs, `28,378` `entity_links`), `11` lateral feeds (`0.40%` null-class), `6,354` CVEs, `74,840` Int8 vectors (`29.04 MB` C99 SIMD), Retrieval v4 (`0.9833` NL MRR), 100% RFC 8259 JSON bitset, Receipt Ledger v3, mandatory `axe-core` WCAG 2.1 AA Command Deck, MCP `2025-06-18` (16 tools + 5 Resources + 4 prompts), `BULKHEAD`/`IRONFORGE`/`CAISSON` exporters, `BULKHEAD`/`CAPLOCK` enrichers, and `61,572`-record `0.00%`-leak LoRA trainsets |
+| 🔥 [**`xonoxitron/ironforge`**](https://github.com/xonoxitron/ironforge) (`v0.4.0`, Apache-2.0) | Pre-Deploy Build & Merge Control Plane | Consumes `boresight export --target ironforge-cti-pack` (human-signed into Gate 3 `SignedCtiPack`); feeds SARIF 2.1.0 & CycloneDX 1.6 SBOMs into `boresight enrich` |
+| 🧱 [**`xonoxitron/caisson`**](https://github.com/xonoxitron/caisson) (`v0.1.0`, Apache-2.0) | Compiled LangSec Guard & Declassifier Foundry | Consumes `boresight export --target caisson-pov-seed` as untrusted PoV mutation input (`NO_AI_AUTHORED_SPECS`) to test compiled `BULKHEAD` `.bee` shields & `CAPLOCK` C7 WASI declassifiers |
+| 🔐 [**`xonoxitron/caplock`**](https://github.com/xonoxitron/caplock) (`v0.4.0`, Apache-2.0) | Cross-OS L7 Authority & IFC Mesh | Wraps Boresight MCP (`mcp://boresight`) behind Biscuit/FIDES `(C,I)` taint isolation; feeds `audit-mcp` & `ActionReceipt/v1` into `boresight enrich --format caplock` |
+| ⚓ [**`xonoxitron/bulkhead`**](https://github.com/xonoxitron/bulkhead) (`v0.4.0`, Apache-2.0) | Linux eBPF Host Containment Plane | Consumes `boresight export --target bulkhead-kev-catalog` for air-gapped RAM-KEV reachability; feeds `RamKevReport` & OCSF `ObservedEdgeV1` into `boresight enrich --format bulkhead` |
+
+Related bare-metal & security companions: [`asmie`](https://github.com/xonoxitron/asmie) (`v0.4.0`, MIT) · [`metamorph`](https://github.com/xonoxitron/metamorph) (`Apache-2.0`) · [`bounty-report-studio`](https://github.com/xonoxitron/bounty-report-studio) (`MIT`) · [`ebpf-sentinel`](https://github.com/xonoxitron/ebpf-sentinel) (`MIT`)
 
 ---
 
@@ -130,7 +132,7 @@ gh repo edit xonoxitron/boresight \
 
 | Cluster | High-Intent Search Queries | Primary Landing Sections |
 | :--- | :--- | :--- |
-| **Offline Bug Bounty & H1 Intel** | *offline hackerone database*, *local bug bounty intelligence*, *pre-report triage duplicate check*, *radial vulnerability atlas* | Hero, Visual Tour, Corpus & Lateral Feeds |
+| **Offline Bug Bounty & H1 Intel** | *offline hackerone database*, *local bug bounty intelligence*, *pre-report triage duplicate check*, *5-lens optical command deck* | Hero, Visual Tour, Corpus & Lateral Feeds |
 | **Local Security RAG & MCP** | *offline security mcp server*, *mitre attack owasp rag*, *sqlite fts5 int8 vector search*, *air-gapped vulnerability knowledge base* | Architecture, 360° Embeddability, `examples/04_mcp_clients` |
 | **Bare-Metal ASMIE & LoRA** | *asmie local llm*, *cpu q4_0 constrained json decoding*, *peft to asml lora*, *security fine-tuning dataset 60k* | ASMIE Correlation, Benchmarks, `examples/08_` & `09_` |
 | **Purple Team & CVE Triage** | *offline cisa kev epss nuclei lookup*, *sigmahq owasp wstg mapping*, *ci sarif security gate offline* | 11 Lateral Sources, `examples/02_python_sdk` & `03_cli_workflows` |

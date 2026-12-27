@@ -1,5 +1,5 @@
 {
-  description = "Boresight v0.5.0: 100% local offensive-security intelligence engine powered by ASMIE v0.4.0";
+  description = "Boresight v0.6.0: 100% local offensive-security intelligence engine powered by ASMIE v0.4.0";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-24.11";
@@ -11,7 +11,7 @@
 
   outputs = { self, nixpkgs, asmie }:
     let
-      version = "0.5.0";
+      version = "0.6.0";
       systems = [
         "x86_64-linux"
         "aarch64-linux"
@@ -94,8 +94,9 @@
             ];
 
             postInstall = ''
-              mkdir -p $out/share/boresight/db $out/share/boresight/asmie/bindings/python
+              mkdir -p $out/share/boresight/db $out/share/boresight/docs/schemas $out/share/boresight/asmie/bindings/python
               cp db/schema.sql $out/share/boresight/db/schema.sql
+              cp docs/schemas/*.json $out/share/boresight/docs/schemas/
               cp ${boresightAsmie}/share/boresight/asmie/bindings/python/asmie.py \
                  $out/share/boresight/asmie/bindings/python/asmie.py
               cp ${boresightSimd}/lib/libboresight_simd.${sharedExt} \

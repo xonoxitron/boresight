@@ -26,7 +26,7 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+from typing import Any, AsyncIterator, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 from urllib.parse import unquote, urlparse
 
 from fastapi import APIRouter, Request, Response
@@ -693,7 +693,7 @@ def _complete_argument(rt: ToolRuntime, ref: Dict[str, Any], argument: Dict[str,
         values = cands[:limit]
 
     elif arg_name == "format":
-        opts = ["auto", "nuclei", "burp", "sarif", "nmap", "sbom", "ebpf-sentinel", "metamorph"]
+        opts = ["auto", "nuclei", "burp", "sarif", "nmap", "sbom", "ebpf-sentinel", "metamorph", "bulkhead", "caplock"]
         matched = [o for o in opts if not prefix or o.startswith(prefix.lower())]
         total = len(matched)
         values = matched[:limit]

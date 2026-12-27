@@ -382,6 +382,18 @@ class RepoAuditor:
                 self.err(
                     f"SECURITY.md active version series '{sec_mm}.x' does not match canonical version '{canonical}'"
                 )
+            brew_tag = _regex_ver("packaging/homebrew/boresight.rb", r'^\s*tag:\s*"v([0-9]+\.[0-9]+\.[0-9]+)"')
+            brew_test = _regex_ver(
+                "packaging/homebrew/boresight.rb", r'assert_match\s+"([0-9]+\.[0-9]+\.[0-9]+)"'
+            )
+            if brew_tag != canonical:
+                self.err(
+                    f"packaging/homebrew/boresight.rb tag 'v{brew_tag}' does not match canonical version '{canonical}'"
+                )
+            if brew_test != canonical:
+                self.err(
+                    f"packaging/homebrew/boresight.rb test assert_match '{brew_test}' does not match canonical version '{canonical}'"
+                )
         self.stats["version_manifests_checked"] = len(versions) + 1
 
     def check_secrets_and_sizes(self) -> None:

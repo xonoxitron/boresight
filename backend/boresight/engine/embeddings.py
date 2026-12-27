@@ -21,7 +21,7 @@ from .. import native as simd_native
 from ..config import BoresightSettings, EMBEDDER_PRESETS, get_settings
 from ..core.cves import find_cves, get_cve
 from ..core.custom_docs import search_custom_docs_fts
-from ..core.taxonomy import CLASS_BY_ID, CLASS_ORDER, OTHER, SEVERITIES, STATUSES, class_of, guess_weakness, sev_index, status_label
+from ..core.taxonomy import CLASS_BY_ID, CLASS_ORDER, SEVERITIES, STATUSES, class_of, sev_index, status_label
 
 if TYPE_CHECKING:
     from ..core.db import Database

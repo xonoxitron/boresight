@@ -1,4 +1,4 @@
-# Boresight Air-Gapped & Disconnected Operations Runbook (`v0.5.0`)
+# Boresight Air-Gapped & Disconnected Operations Runbook (`v0.6.0`)
 
 This runbook covers transferring, verifying, operating, and refreshing **Boresight** inside strictly disconnected (SCIF, OT, sovereign cloud, or restricted corporate) environments with zero outbound network access.
 
@@ -10,7 +10,7 @@ Boresight cleanly separates **online staging** from **air-gapped runtime**:
 
 | Zone | Network Access | Allowed Commands | Artifacts Produced |
 | :--- | :--- | :--- | :--- |
-| **Zone A: Staging Host** | Controlled egress (GitHub, HF, NVD/CISA/FIRST) | `boresight models pull`, `make sync`, `make pipeline`, `pip wheel`, `docker save` | Wheelhouse (`wheels/`), verified models (`models/`), Portable Pack (`boresight-pack.tar.gz`), OCI tarball (`boresight-0.5.0.tar`), `SHA256SUMS` |
+| **Zone A: Staging Host** | Controlled egress (GitHub, HF, NVD/CISA/FIRST) | `boresight models pull`, `make sync`, `make pipeline`, `pip wheel`, `docker save` | Wheelhouse (`wheels/`), verified models (`models/`), Portable Pack (`boresight-pack.tar.gz`), OCI tarball (`boresight-0.6.0.tar`), `SHA256SUMS` |
 | **Zone B: Air-Gapped Host** | **Zero egress (`BORESIGHT_OFFLINE=1`)** | `boresight pack verify`, `boresight pack import`, `boresight doctor`, `boresight serve --readonly`, `boresight mcp-stdio --readonly`, `hunt`, `enrich` | Local analysis dossiers, SARIF reports, engagement workspaces (`BORESIGHT_STATE_DB`) |
 
 ---
@@ -20,7 +20,7 @@ Boresight cleanly separates **online staging** from **air-gapped runtime**:
 Run the following on the connected staging workstation to assemble a self-contained transfer bundle:
 
 ```bash
-export BUNDLE_DIR="/tmp/boresight-airgap-v0.5.0"
+export BUNDLE_DIR="/tmp/boresight-airgap-v0.6.0"
 mkdir -p "$BUNDLE_DIR"/{wheels,models,pack,image}
 
 # 1. Build offline wheelhouse (Python 3.12 matching target OS/arch)
@@ -39,8 +39,8 @@ tar -C data/portable -czf "$BUNDLE_DIR/pack/boresight-pack-latest.tar.gz" \
     "$(basename "$(python3 -c 'from pathlib import Path; print(Path("data/portable/latest").resolve())')")"
 
 # 4. Optional: build & export multi-stage hardened OCI image (no online ingest scripts)
-docker build -f deploy/Dockerfile -t boresight:0.5.0 .
-docker save boresight:0.5.0 | gzip -c > "$BUNDLE_DIR/image/boresight-0.5.0-oci.tar.gz"
+docker build -f deploy/Dockerfile -t boresight:0.6.0 .
+docker save boresight:0.6.0 | gzip -c > "$BUNDLE_DIR/image/boresight-0.6.0-oci.tar.gz"
 
 # 5. Record top-level transfer manifest
 (cd "$BUNDLE_DIR" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
@@ -82,7 +82,7 @@ BORESIGHT_MODELS_DIR=/var/lib/boresight/data/models \
 ## 4. Hardened Runtime Deployment Patterns (Zone B)
 
 ### Pattern A: Docker / Podman with Immutable Corpus (`:ro`) + State DB Overlay
-Load the offline container tarball (`docker load < boresight-0.5.0-oci.tar.gz`) and launch with `--network=none` or the `internal: true` Compose bridge:
+Load the offline container tarball (`docker load < boresight-0.6.0-oci.tar.gz`) and launch with `--network=none` or the `internal: true` Compose bridge:
 
 ```bash
 # Pure zero-network batch enrichment (zero egress sockets possible)
@@ -90,7 +90,7 @@ docker run --rm --network=none --read-only --cap-drop=ALL --pids-limit=128 \
   --tmpfs /tmp:size=512m,noexec,nosuid,nodev \
   -v /var/lib/boresight/data:/data:ro \
   -v /scans:/scans:ro \
-  boresight:0.5.0 enrich /scans/nuclei.jsonl --fail-on kev
+  boresight:0.6.0 enrich /scans/nuclei.jsonl --fail-on kev
 
 # Loopback Command Deck + API with immutable corpus (:ro) and writable state overlay (:rw)
 mkdir -p /var/lib/boresight/state && chown 65532:65532 /var/lib/boresight/state
@@ -103,7 +103,7 @@ docker run -d --name boresight --read-only --cap-drop=ALL --pids-limit=128 \
   -e BORESIGHT_WORK_DIR=/state/work \
   -v /var/lib/boresight/data:/data:ro \
   -v /var/lib/boresight/state:/state:rw \
-  boresight:0.5.0
+  boresight:0.6.0
 ```
 
 ### Pattern B: Hardened `systemd` Service (`IPAddressDeny=any`)

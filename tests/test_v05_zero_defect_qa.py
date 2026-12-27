@@ -1,4 +1,4 @@
-"""Exhaustive Pass-2 Zero-Defect Backend, Engine, Security, Pack & CLI QA Suite (`v0.4.0`).
+"""Exhaustive Zero-Defect Backend, Engine, Security, Pack, Suite Interop & CLI QA Suite (`v0.6.0`).
 
 Covers every Pass-2 architectural fix and corner case across both `@pytest.mark.synthetic`
 (CI-safe zero-corpus) and `@pytest.mark.full_corpus` (read-only live corpus) tracks:
@@ -51,7 +51,7 @@ import time
 import uuid
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
 import numpy as np
 import pytest
@@ -1786,6 +1786,373 @@ def test_v05_sdk_close_zero_thread_leak_async_lock_bundle_verify_and_cli_exports
     edge_doc = json.loads(p_edge.stdout)
     assert edge_doc.get("profile") == "edge"
     assert edge_doc.get("dry_run") is True
+
+
+@pytest.mark.synthetic
+def test_v06_cli_init_pull_pack_sha_validation_no_nameerror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """P0 regression test: `_cmd_init --pull-pack` validates SHA-256 without NameError."""
+    from boresight.cli import main as cli_main
+
+    monkeypatch.setenv("BORESIGHT_OFFLINE", "1")
+    db_file = tmp_path / "init_sha.db"
+
+    # 1) Custom URL with missing SHA fails closed with exit 1 (no NameError)
+    rc_missing = cli_main([
+        "init",
+        "--pull-pack",
+        "--pack-url",
+        "https://example.invalid/custom-pack.tar.gz",
+        "--db",
+        str(db_file),
+        "--json",
+    ])
+    assert rc_missing == 1
+    out1 = json.loads(capsys.readouterr().out)
+    assert out1["ok"] is False and "64-character lowercase hex" in out1["steps"][0]["error"]
+
+    # 2) Custom URL with malformed (non-64-hex) SHA fails closed with exit 1 (no NameError)
+    rc_bad_sha = cli_main([
+        "init",
+        "--pull-pack",
+        "--pack-url",
+        "https://example.invalid/custom-pack.tar.gz",
+        "--expected-sha256",
+        "deadbeef",
+        "--db",
+        str(db_file),
+        "--json",
+    ])
+    assert rc_bad_sha == 1
+    out2 = json.loads(capsys.readouterr().out)
+    assert out2["ok"] is False and "64-character lowercase hex" in out2["steps"][0]["error"]
+
+    # 3) Official allowlisted release URL with valid 64-hex SHA in --dry-run mode succeeds cleanly offline
+    valid_sha = "a" * 64
+    rc_dry = cli_main([
+        "init",
+        "--embedder-only",
+        "--pull-pack",
+        "--pack-url",
+        "https://github.com/xonoxitron/boresight/releases/download/v0.6.0/boresight-pack-v0.6.0.tar.gz",
+        "--expected-sha256",
+        valid_sha,
+        "--db",
+        str(db_file),
+        "--dry-run",
+        "--json",
+    ])
+    assert rc_dry == 0
+    out3 = json.loads(capsys.readouterr().out)
+    assert out3["ok"] is True and out3["dry_run"] is True
+
+
+@pytest.mark.synthetic
+def test_v06_schema_packaging_and_suite_exporters(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 4-surface schema staging and all 6 suite exporters across SDK, REST, and CLI."""
+    from boresight._data import _sync_build
+    from boresight.config import BoresightSettings
+    from boresight.core.ecosystem import (
+        VALID_ECOSYSTEM_TARGETS,
+        load_ecosystem_schema,
+        normalize_target,
+        resolve_schema_path,
+        validate_ecosystem_payload,
+    )
+    from boresight.main import create_app
+    from boresight.sdk import BoresightKB
+
+    # 1) All 6 schemas resolve cleanly and validate as Draft 2020-12 JSON objects
+    assert set(VALID_ECOSYSTEM_TARGETS) == {
+        "metamorph",
+        "bounty-report-studio",
+        "ebpf-sentinel",
+        "bulkhead-kev-catalog",
+        "ironforge-cti-pack",
+        "caisson-pov-seed",
+    }
+    assert normalize_target("bulkhead") == "bulkhead-kev-catalog"
+    assert normalize_target("ironforge") == "ironforge-cti-pack"
+    assert normalize_target("caisson") == "caisson-pov-seed"
+    for tgt in VALID_ECOSYSTEM_TARGETS:
+        p = resolve_schema_path(tgt)
+        assert p.is_file(), f"Schema path missing for {tgt}: {p}"
+        doc = load_ecosystem_schema(tgt)
+        assert doc.get("type") == "object"
+
+    # 2) PEP 517 _sync_build stages all docs/schemas/*.json into boresight/_data/docs/schemas/
+    with _sync_build._staged_package_data():
+        staged_dir = _sync_build.DATA_DIR / "docs" / "schemas"
+        assert staged_dir.is_dir()
+        for fname in (
+            "metamorph.prior-art.v1.json",
+            "bounty-report-studio.draft.v1.json",
+            "ebpf-sentinel.detection-bundle.v1.json",
+            "bulkhead.kev-catalog.v1.json",
+            "ironforge.cti-pack.v1.json",
+            "caisson.pov-seed.v1.json",
+        ):
+            assert (staged_dir / fname).is_file(), f"Missing staged wheel schema: {fname}"
+    assert not (_sync_build.DATA_DIR / "docs").exists(), "_staged_package_data leaked staged docs/"
+
+    # 3) SDK, CLI, and REST export for all 3 new suite targets
+    db_path = _build_synthetic_db(tmp_path / "suite_export.db")
+    monkeypatch.setenv("BORESIGHT_OFFLINE", "1")
+    monkeypatch.setenv("BORESIGHT_RECEIPT_KEY", str(tmp_path / ".receipt_key"))
+    monkeypatch.delenv("BORESIGHT_API_TOKEN", raising=False)
+    monkeypatch.delenv("BORESIGHT_API_TOKENS", raising=False)
+
+    with BoresightKB(db_path, readonly=True) as kb:
+        bh = kb.export_ecosystem("bulkhead-kev-catalog", technologies=["pan-os 10.2"], limit=5)
+        assert bh["ok"] is True and bh["schema_validated"] is True
+        assert bh["payload"]["schema"] == "xonoxitron.bulkhead.kev-catalog.v1"
+        assert len(bh["payload"]["advisories"]) >= 1
+        adv0 = bh["payload"]["advisories"][0]
+        assert adv0["cve_id"].startswith("CVE-")
+        assert adv0["purl"].startswith("pkg:")
+        assert isinstance(adv0["library_patterns"], list)
+        assert isinstance(bh["payload"]["trusted_elf_build_ids"], list)
+
+        inf = kb.export_ecosystem("ironforge-cti-pack", program="Shopify", vuln_class="SSRF", limit=5)
+        assert inf["ok"] is True and inf["schema_validated"] is True
+        assert inf["payload"]["schema"] == "xonoxitron.ironforge.cti-pack.v1"
+        assert inf["payload"]["requires_human_signature"] is True
+        assert inf["payload"]["source_uri"].startswith("boresight://")
+        assert " " not in inf["payload"]["source_uri"]
+        assert inf["payload"]["corpus_kind"] in ("CISA_KEV", "SIGNED_CTI_PROPERTY_PACK")
+
+        cs = kb.export_ecosystem("caisson-pov-seed", program="Shopify", vuln_class="SSRF", limit=5)
+        assert cs["ok"] is True and cs["schema_validated"] is True
+        assert cs["payload"]["schema"] == "xonoxitron.caisson.pov-seed.v1"
+        assert cs["payload"]["untrusted_pov_input_only"] is True
+        assert cs["payload"]["target_purl"].startswith("pkg:")
+        assert cs["payload"]["suggested_max_input_bytes"] == 65536
+
+    # REST POST /api/v1/export/{target}
+    app = create_app(settings=BoresightSettings.from_env(db_path=db_path))
+    with TestClient(app) as client:
+        for tgt in ("bulkhead-kev-catalog", "ironforge-cti-pack", "caisson-pov-seed"):
+            r = client.post(f"/api/v1/export/{tgt}", json={"program": "Shopify", "vuln_class": "SSRF", "limit": 5})
+            assert r.status_code == 200, f"REST export {tgt} failed: {r.text}"
+            body = r.json()
+            ok, errs = validate_ecosystem_payload(tgt, body["payload"])
+            assert ok, f"REST {tgt} validation failed: {errs}"
+
+    # CLI boresight export --target ...
+    env = {**os.environ, "BORESIGHT_OFFLINE": "1"}
+    for tgt in ("bulkhead-kev-catalog", "ironforge-cti-pack", "caisson-pov-seed"):
+        p_exp = subprocess.run(
+            [str(VENV_CLI), "export", "--target", tgt, "--program", "Shopify", "--db", str(db_path)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert p_exp.returncode == 0, f"CLI export {tgt} failed: {p_exp.stderr}"
+        parsed = json.loads(p_exp.stdout)
+        ok, errs = validate_ecosystem_payload(tgt, parsed)
+        assert ok, f"CLI {tgt} validation failed: {errs}"
+
+
+@pytest.mark.synthetic
+def test_v06_enrich_auto_ingest_bulkhead_and_caplock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify additive `boresight enrich` auto-ingest for BULKHEAD & CAPLOCK outputs."""
+    from boresight.sdk import BoresightKB
+
+    db_path = _build_synthetic_db(tmp_path / "enrich_suite.db")
+    monkeypatch.setenv("BORESIGHT_OFFLINE", "1")
+    monkeypatch.setenv("BORESIGHT_RECEIPT_KEY", str(tmp_path / ".receipt_key"))
+
+    ram_kev_payload = json.dumps({
+        "processes_scanned": 12,
+        "mapped_elf_objects": 48,
+        "total_advisories_evaluated": 2,
+        "reachable_in_ram_count": 1,
+        "loaded_symbol_unused_count": 0,
+        "on_disk_not_mapped_count": 1,
+        "untrusted_elf_count": 1,
+        "noise_reduction_pct": 50.0,
+        "advisory_findings": [
+            {
+                "status": "REACHABLE_IN_RAM",
+                "cve_id": "CVE-2021-41773",
+                "purl": "pkg:generic/apache@2.4.49",
+                "kev_catalog_entry": True,
+                "matched_pids": [412],
+                "matched_elf_paths": ["/usr/sbin/httpd"],
+                "matched_build_ids": ["deadbeef01"],
+                "imported_vulnerable_symbols": ["ap_normalize_path"],
+                "unused_vulnerable_symbols": [],
+                "untrusted_build_id": False,
+                "detail": "Live httpd imports vulnerable symbol ap_normalize_path.",
+            }
+        ],
+        "untrusted_elf_findings": [
+            {
+                "status": "UNTRUSTED_ELF_BUILD_ID",
+                "cve_id": None,
+                "purl": None,
+                "kev_catalog_entry": False,
+                "matched_pids": [999],
+                "matched_elf_paths": ["/tmp/unverified.so"],
+                "matched_build_ids": ["cafebabe99"],
+                "imported_vulnerable_symbols": [],
+                "unused_vulnerable_symbols": [],
+                "untrusted_build_id": True,
+                "detail": "ELF Build-ID absent from BuildTrustBundle/v1.",
+            }
+        ],
+    })
+
+    observed_edge_ndjson = "\n".join([
+        json.dumps({
+            "schema": "ocsf.bulkhead.observed_edge/v1",
+            "ocsf_version": "1.3.0",
+            "class_uid": 4001,
+            "trace_id": "a" * 32,
+            "observed_at_ms": 1735300000000,
+            "node_spiffe_id": "spiffe://prod/node/host-01",
+            "source_proc": "/usr/bin/webhook-worker",
+            "sink_uri": "http://169.254.169.254/latest/meta-data/",
+            "sink_kind": "CLOUD_API",
+            "taint_c": 1,
+            "taint_i": 2,
+            "count": 4,
+            "first_seen_ms": 1735300000000,
+            "last_seen_ms": 1735300005000,
+            "matches_bundle_baseline": False,
+        }),
+        json.dumps({
+            "schema": "ocsf.bulkhead.security_finding/v1",
+            "ocsf_version": "1.3.0",
+            "class_uid": 2001,
+            "category_uid": 2,
+            "activity_id": 1,
+            "severity_id": 5,
+            "status_id": 1,
+            "time_ms": 1735300005000,
+            "finding_uid": "01940000-0000-7000-8000-000000000001",
+            "title": "Airlock Min-Cut Triggered on SSRF Egress",
+            "message": "Contained metadata egress from webhook worker (CWE-918).",
+            "node_spiffe_id": "spiffe://prod/node/host-01",
+            "trace_id": "a" * 32,
+            "taint_c": 1,
+            "taint_i": 2,
+            "trigger_reason": "AIRLOCK_MINCUT",
+            "evidence_digests": {},
+        }),
+    ])
+
+    caplock_audit_payload = json.dumps({
+        "endpoint": "http://127.0.0.1:8787/api/mcp",
+        "auth_enforced": False,
+        "tool_count": 16,
+        "manifest_digest": "blake3:" + ("0" * 64),
+        "risk_score": 85,
+        "passed": False,
+        "findings": [
+            {
+                "kind": "TOOL_POISONING_PROMPT_INJECTION",
+                "severity": "HIGH",
+                "subject": "fetch_url",
+                "detail": "Tool description contains hidden instruction override targeting CWE-918 SSRF metadata.",
+            },
+            {
+                "kind": "ANONYMOUS_MCP_ACCESS",
+                "severity": "CRITICAL",
+                "subject": "tools/list",
+                "detail": "MCP endpoint permits unauthenticated invocation.",
+            },
+        ],
+    })
+
+    caplock_receipt_ndjson = json.dumps({
+        "receipt": {
+            "schema": "caplock.action_receipt/v1",
+            "receipt_id": "01940000-0000-7000-8000-000000000002",
+            "ocsf_version": "1.3.0",
+            "class_uid": 6003,
+            "trace_id": "b" * 32,
+            "timestamp_ms": 1735300010000,
+            "proxy_mode": "enforce",
+            "decision": "DENY",
+            "reason_code": "MANIFEST_DRIFT",
+            "proxy_spiffe_id": "spiffe://prod/caplock/proxy-01",
+            "actor_spiffe_id": "spiffe://prod/agent/planner",
+            "epoch_prefix": "0000000000000001",
+            "route_kind": "mcp",
+            "method": "POST",
+            "target_uri": "mcp://boresight",
+            "tool_name": "boresight_search_reports",
+            "taint_c": 1,
+            "taint_i": 2,
+            "decision_latency_us": 42,
+            "http_status": 403,
+            "sig": "ed25519:base64url:" + ("A" * 86),
+        }
+    })
+
+    with BoresightKB(db_path, readonly=True) as kb:
+        # 1) BULKHEAD RamKevReport auto-detect + KEV fail-on gate
+        r_rk = kb.enrich_findings(ram_kev_payload, fmt="auto", fail_on="kev", limit=2)
+        assert r_rk["format_detected"] == "bulkhead"
+        assert r_rk["summary"]["total_findings"] == 2
+        assert r_rk["summary"]["kev_matches"] >= 1
+        assert r_rk["summary"]["policy_passed"] is False
+
+        # 2) BULKHEAD ObservedEdgeV1 + OcsfSecurityFinding NDJSON auto-detect
+        r_oe = kb.enrich_findings(observed_edge_ndjson, fmt="auto", fail_on="high", limit=2)
+        assert r_oe["format_detected"] == "bulkhead"
+        assert r_oe["summary"]["total_findings"] == 2
+        assert r_oe["summary"]["policy_passed"] is False
+
+        # 3) CAPLOCK audit-mcp JSON auto-detect
+        r_am = kb.enrich_findings(caplock_audit_payload, fmt="auto", fail_on="high", limit=2)
+        assert r_am["format_detected"] == "caplock"
+        assert r_am["summary"]["total_findings"] == 2
+        assert r_am["summary"]["policy_passed"] is False
+
+        # 4) CAPLOCK SignedActionReceipt / ActionReceipt/v1 auto-detect
+        r_ar = kb.enrich_findings(caplock_receipt_ndjson, fmt="auto", fail_on="critical", limit=2)
+        assert r_ar["format_detected"] == "caplock"
+        assert r_ar["summary"]["total_findings"] == 1
+        assert r_ar["findings"][0]["effective_severity"] == "critical"
+        assert r_ar["summary"]["policy_passed"] is False
+
+    # 5) CLI `boresight enrich` with bulkhead & caplock files
+    bh_file = tmp_path / "ram_kev.json"
+    bh_file.write_text(ram_kev_payload, encoding="utf-8")
+    cl_file = tmp_path / "audit_mcp.json"
+    cl_file.write_text(caplock_audit_payload, encoding="utf-8")
+    env = {**os.environ, "BORESIGHT_OFFLINE": "1"}
+    p_bh = subprocess.run(
+        [str(VENV_CLI), "enrich", str(bh_file), "--db", str(db_path), "--fail-on", "kev", "--output-format", "json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert p_bh.returncode == 2  # KEV breach exits 2
+    assert json.loads(p_bh.stdout)["format_detected"] == "bulkhead"
+
+    p_cl = subprocess.run(
+        [str(VENV_CLI), "enrich", str(cl_file), "--db", str(db_path), "--format", "caplock", "--output-format", "json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert p_cl.returncode == 0
+    assert json.loads(p_cl.stdout)["format_detected"] == "caplock"
 
 
 # ---------------------------------------------------------------------------

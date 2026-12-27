@@ -1,4 +1,4 @@
-# Boresight API & SDK Reference (`v0.5.0`)
+# Boresight API & SDK Reference (`v0.6.0`)
 
 Boresight exposes five offline-first programmatic surfaces over a single local SQLite + Int8 vector knowledge base (`BORESIGHT_OFFLINE=1` default, loopback `127.0.0.1:8787`):
 

@@ -186,7 +186,7 @@ describe("api.ts auth token propagation, cache invalidation & response normalize
       mockJsonResponse({
         ok: true,
         profile: "full",
-        version: "0.5.0",
+        version: "0.6.0",
         checks: [
           {
             check: "asmie_v0.4.0",

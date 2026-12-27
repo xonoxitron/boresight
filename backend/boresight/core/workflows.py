@@ -51,6 +51,8 @@ _VALID_ENRICH_FORMATS = (
     "sbom",
     "ebpf-sentinel",
     "metamorph",
+    "bulkhead",
+    "caplock",
 )
 _VALID_FAIL_ON = ("none", "kev", "critical", "high", "medium", "low")
 
@@ -935,8 +937,8 @@ def _parse_burp_xml(root_or_bytes: Any) -> Tuple[List[Dict[str, Any]], int]:
     raw_total = len(issues)
     out: List[Dict[str, Any]] = []
     for idx, el in enumerate(issues[:_MAX_ENRICH_FINDINGS], 1):
-        def _txt(tag: str) -> str:
-            child = el.find(tag)
+        def _txt(tag: str, _el: Any = el) -> str:
+            child = _el.find(tag)
             if child is None or child.text is None:
                 return ""
             val = child.text.strip()
@@ -1346,6 +1348,319 @@ def _parse_metamorph(obj: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int]:
     return out, raw_total
 
 
+def _parse_bulkhead(obj: Any) -> Tuple[List[Dict[str, Any]], int]:
+    """Reverse-ingest `xonoxitron/bulkhead` RamKevReport, ObservedEdgeV1, or OcsfSecurityFinding payloads."""
+    out: List[Dict[str, Any]] = []
+    raw_total = 0
+
+    def _add(
+        rule_id: str,
+        title: str,
+        sev: str,
+        target: str,
+        detail: str,
+        *,
+        technology: Optional[str] = None,
+        purl: Optional[str] = None,
+        kev_hint: bool = False,
+        extra_blob: str = "",
+    ) -> None:
+        nonlocal raw_total
+        raw_total += 1
+        if len(out) >= _MAX_ENRICH_FINDINGS:
+            return
+        cves, cwes = _extract_ids(f"{rule_id} {title} {detail} {extra_blob}")
+        rec: Dict[str, Any] = {
+            "index": raw_total,
+            "source_format": "bulkhead",
+            "rule_id": rule_id,
+            "title": title,
+            "severity": _norm_severity(sev),
+            "target": target,
+            "technology": technology,
+            "cves": cves,
+            "cwes": cwes,
+            "detail": detail[:400],
+        }
+        if purl:
+            rec["purl"] = purl
+        if kev_hint:
+            rec["kev_hint"] = True
+        out.append(rec)
+
+    def _ocsf_sev(severity_id: Any) -> str:
+        try:
+            sid = int(severity_id)
+        except (TypeError, ValueError):
+            return "medium"
+        if sid >= 5:
+            return "critical"
+        if sid == 4:
+            return "high"
+        if sid == 3:
+            return "medium"
+        if sid == 2:
+            return "low"
+        return "info"
+
+    def _handle_ram_kev_item(item: Dict[str, Any], idx: int) -> None:
+        status = str(item.get("status") or "REACHABLE_IN_RAM").upper()
+        cid = str(item.get("cve_id") or "").upper()
+        purl = str(item.get("purl") or "").strip() or None
+        kev_flag = bool(item.get("kev_catalog_entry"))
+        paths = [str(p) for p in (item.get("matched_elf_paths") or []) if str(p).strip()]
+        syms = [str(s) for s in (item.get("imported_vulnerable_symbols") or []) if str(s).strip()]
+        detail = str(item.get("detail") or "").strip()
+        if not detail:
+            detail = f"BULKHEAD RAM-KEV status={status}"
+            if syms:
+                detail += f" imported_symbols={','.join(syms[:6])}"
+        if status == "REACHABLE_IN_RAM":
+            sev = "critical" if kev_flag else "high"
+        elif status == "UNTRUSTED_ELF_BUILD_ID":
+            sev = "high"
+        elif status == "LOADED_SYMBOL_UNUSED":
+            sev = "medium"
+        else:
+            sev = "low"
+        tech: Optional[str] = None
+        if purl:
+            _, pkg, ver = _parse_purl(purl)
+            if pkg:
+                tech = f"{pkg} {ver}".strip() if ver else pkg
+        rule_id = cid or f"bulkhead-ram-kev-{status.lower()}-{idx}"
+        tgt = paths[0] if paths else (purl or cid or "host")
+        title_core = cid or (paths[0] if paths else "ELF Binary")
+        title = f"BULKHEAD [{status}] {title_core}"
+        _add(
+            rule_id,
+            title,
+            sev,
+            tgt,
+            detail,
+            technology=tech,
+            purl=purl,
+            kev_hint=kev_flag,
+            extra_blob=f"{cid} {purl or ''} {' '.join(syms)}",
+        )
+
+    def _handle_observed_edge(ev: Dict[str, Any], idx: int) -> None:
+        sink_kind = str(ev.get("sink_kind") or "NETWORK")
+        src_proc = str(ev.get("source_proc") or "unknown")
+        sink_uri = str(ev.get("sink_uri") or "")
+        matches_base = bool(ev.get("matches_bundle_baseline", True))
+        taint_c = int(ev.get("taint_c") or 0)
+        taint_i = int(ev.get("taint_i") or 0)
+        count = int(ev.get("count") or 1)
+        if not matches_base and (taint_c > 0 or taint_i > 0):
+            sev = "critical"
+        elif not matches_base or sink_kind in ("MEMFD_EXEC", "CLOUD_API", "BPF_LOAD"):
+            sev = "high"
+        elif taint_c > 0 or taint_i > 0:
+            sev = "medium"
+        else:
+            sev = "info"
+        detail = (
+            f"ObservedEdge {src_proc} -> {sink_uri} (sink_kind={sink_kind}, "
+            f"baseline_match={matches_base}, taint_c={taint_c}, taint_i={taint_i}, count={count})"
+        )
+        _add(
+            f"bulkhead-edge-{sink_kind.lower()}",
+            f"BULKHEAD ObservedEdge [{sink_kind}]: {src_proc} -> {sink_uri}",
+            sev,
+            sink_uri or src_proc,
+            detail,
+            extra_blob=f"{ev.get('source_entry_hint') or ''} {ev.get('reproducer_ref') or ''}",
+        )
+
+    def _handle_security_finding(ev: Dict[str, Any], idx: int) -> None:
+        trig = str(ev.get("trigger_reason") or ev.get("finding_uid") or f"bulkhead-finding-{idx}")
+        title = str(ev.get("title") or f"BULKHEAD SecurityFinding [{trig}]")
+        msg = str(ev.get("message") or title)
+        tgt = str(ev.get("node_spiffe_id") or ev.get("remediation") or "host")
+        sev = _ocsf_sev(ev.get("severity_id"))
+        _add(trig, title, sev, tgt, msg, extra_blob=str(ev.get("remediation") or ""))
+
+    def _dispatch_record(rec: Dict[str, Any], idx: int) -> None:
+        schema = str(rec.get("schema") or "").lower()
+        if schema == "ocsf.bulkhead.observed_edge/v1" or ("source_proc" in rec and "sink_uri" in rec):
+            _handle_observed_edge(rec, idx)
+            return
+        if schema == "ocsf.bulkhead.security_finding/v1" or ("finding_uid" in rec and "severity_id" in rec):
+            _handle_security_finding(rec, idx)
+            return
+        if (
+            str(rec.get("predicateType") or "") == "https://bulkhead.dev/ObservedEdges/v1"
+            and isinstance(rec.get("predicate"), dict)
+        ):
+            for j, edge in enumerate(rec["predicate"].get("edges") or [], 1):
+                if isinstance(edge, dict):
+                    _handle_observed_edge(edge, j)
+            return
+        # RamKevReport container
+        ram_items: List[Dict[str, Any]] = []
+        for key in ("advisory_findings", "untrusted_elf_findings", "findings"):
+            val = rec.get(key)
+            if isinstance(val, list):
+                ram_items.extend(x for x in val if isinstance(x, dict))
+        if ram_items:
+            for j, item in enumerate(ram_items, 1):
+                if "schema" in item and str(item.get("schema") or "").startswith("ocsf.bulkhead"):
+                    _dispatch_record(item, j)
+                else:
+                    _handle_ram_kev_item(item, j)
+            return
+        # Single RamKevFinding record
+        if "status" in rec and ("cve_id" in rec or "matched_elf_paths" in rec or "kev_catalog_entry" in rec):
+            _handle_ram_kev_item(rec, idx)
+
+    if isinstance(obj, list):
+        for i, item in enumerate(obj, 1):
+            if isinstance(item, dict):
+                _dispatch_record(item, i)
+        return out, raw_total
+    if isinstance(obj, dict):
+        _dispatch_record(obj, 1)
+    return out, raw_total
+
+
+def _parse_caplock(obj: Any) -> Tuple[List[Dict[str, Any]], int]:
+    """Reverse-ingest `xonoxitron/caplock` `audit-mcp --json` reports and `ActionReceipt/v1` logs."""
+    out: List[Dict[str, Any]] = []
+    raw_total = 0
+
+    def _add(
+        rule_id: str,
+        title: str,
+        sev: str,
+        target: str,
+        detail: str,
+        extra_blob: str = "",
+    ) -> None:
+        nonlocal raw_total
+        raw_total += 1
+        if len(out) >= _MAX_ENRICH_FINDINGS:
+            return
+        cves, cwes = _extract_ids(f"{rule_id} {title} {detail} {extra_blob}")
+        out.append({
+            "index": raw_total,
+            "source_format": "caplock",
+            "rule_id": rule_id,
+            "title": title,
+            "severity": _norm_severity(sev),
+            "target": target,
+            "technology": None,
+            "cves": cves,
+            "cwes": cwes,
+            "detail": detail[:400],
+        })
+
+    def _handle_receipt(raw_rec: Dict[str, Any], idx: int) -> None:
+        rec = raw_rec["receipt"] if isinstance(raw_rec.get("receipt"), dict) else raw_rec
+        decision = str(rec.get("decision") or "ALLOW").upper()
+        reason = str(rec.get("reason_code") or decision)
+        target_uri = str(rec.get("target_uri") or rec.get("proxy_spiffe_id") or "mcp")
+        tool_name = str(rec.get("tool_name") or "").strip()
+        route_kind = str(rec.get("route_kind") or "mcp")
+        method = str(rec.get("method") or "POST")
+        if decision == "DENY":
+            if any(tok in reason.upper() for tok in ("MANIFEST_DRIFT", "EPOCH_REVOKED", "TAINT", "CANARY", "CHEAT", "REPLAY")):
+                sev = "critical"
+            else:
+                sev = "high"
+        elif decision == "SHADOW_FINDING":
+            sev = "medium"
+        else:
+            sev = "info"
+        subject = f"{tool_name} @ {target_uri}" if tool_name else target_uri
+        title = f"CAPLOCK ActionReceipt [{decision}/{reason}]: {subject}"
+        detail = (
+            f"route={route_kind} method={method} http_status={rec.get('http_status', 0)} "
+            f"actor={rec.get('actor_spiffe_id') or 'anonymous'} taint_c={rec.get('taint_c', 0)} "
+            f"taint_i={rec.get('taint_i', 0)} proxy_mode={rec.get('proxy_mode') or 'enforce'}"
+        )
+        _add(f"caplock-{reason.lower()}", title, sev, target_uri, detail, extra_blob=f"{tool_name} {reason}")
+
+    def _handle_audit_report(rep: Dict[str, Any]) -> None:
+        endpoint = str(rep.get("endpoint") or "mcp://unknown")
+        for i, f in enumerate(rep.get("findings") or [], 1):
+            if not isinstance(f, dict):
+                continue
+            kind = str(f.get("kind") or f.get("rule_id") or f"caplock-mcp-{i}")
+            rule_id = str(f.get("rule_id") or kind)
+            sev = str(f.get("severity") or "medium")
+            subject = str(f.get("subject") or "").strip()
+            detail = str(f.get("detail") or f.get("message") or kind)
+            title = f"CAPLOCK MCP Audit [{kind}]: {subject or endpoint}"
+            extra_cves = " ".join(str(c) for c in (f.get("cve_ids") or []))
+            extra_cwe = str(f.get("cwe_id") or "")
+            _add(rule_id, title, sev, subject or endpoint, detail, extra_blob=f"{endpoint} {extra_cves} {extra_cwe}")
+
+    def _dispatch(rec: Dict[str, Any], idx: int) -> None:
+        schema = str(rec.get("schema") or "").lower()
+        inner_schema = str((rec.get("receipt") or {}).get("schema") or "").lower() if isinstance(rec.get("receipt"), dict) else ""
+        if schema == "caplock.action_receipt/v1" or inner_schema == "caplock.action_receipt/v1":
+            _handle_receipt(rec, idx)
+            return
+        if isinstance(rec.get("findings"), list) and ("endpoint" in rec or "auth_enforced" in rec or "risk_score" in rec):
+            _handle_audit_report(rec)
+            return
+        if "decision" in rec and "reason_code" in rec and "target_uri" in rec:
+            _handle_receipt(rec, idx)
+
+    if isinstance(obj, list):
+        for i, item in enumerate(obj, 1):
+            if isinstance(item, dict):
+                _dispatch(item, i)
+        return out, raw_total
+    if isinstance(obj, dict):
+        _dispatch(obj, 1)
+    return out, raw_total
+
+
+def _looks_like_bulkhead_dict(obj: Dict[str, Any]) -> bool:
+    schema = str(obj.get("schema") or "").lower()
+    if schema in ("ocsf.bulkhead.observed_edge/v1", "ocsf.bulkhead.security_finding/v1"):
+        return True
+    if str(obj.get("predicateType") or "") == "https://bulkhead.dev/ObservedEdges/v1":
+        return True
+    if "advisory_findings" in obj or "untrusted_elf_findings" in obj:
+        return True
+    if "processes_scanned" in obj and ("reachable_in_ram_count" in obj or "findings" in obj):
+        return True
+    if "source_proc" in obj and "sink_uri" in obj and "sink_kind" in obj:
+        return True
+    return False
+
+
+def _looks_like_caplock_dict(obj: Dict[str, Any]) -> bool:
+    schema = str(obj.get("schema") or "").lower()
+    if schema == "caplock.action_receipt/v1":
+        return True
+    inner = obj.get("receipt")
+    if isinstance(inner, dict) and str(inner.get("schema") or "").lower() == "caplock.action_receipt/v1":
+        return True
+    if "endpoint" in obj and "auth_enforced" in obj and isinstance(obj.get("findings"), list):
+        return True
+    return False
+
+
+def _parse_ndjson_dicts(text: str) -> Optional[List[Dict[str, Any]]]:
+    objs: List[Dict[str, Any]] = []
+    for line in text.splitlines():
+        ln = line.strip()
+        if not ln:
+            continue
+        try:
+            item = json.loads(ln)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(item, dict):
+            return None
+        objs.append(item)
+    return objs if objs else None
+
+
 def _detect_and_parse(raw_bytes: bytes, fmt: str) -> Tuple[str, List[Dict[str, Any]], int]:
     req_fmt = (fmt or "auto").strip().lower()
     if req_fmt not in _VALID_ENRICH_FORMATS:
@@ -1369,7 +1684,7 @@ def _detect_and_parse(raw_bytes: bytes, fmt: str) -> Tuple[str, List[Dict[str, A
 
     text = raw_bytes.decode("utf-8", errors="replace").strip()
 
-    # Try single JSON document first (SARIF, SBOM, Metamorph, eBPF-Sentinel JSON, or Nuclei JSON)
+    # Try single JSON document first (SARIF, SBOM, Bulkhead, Caplock, Metamorph, eBPF-Sentinel JSON, or Nuclei JSON)
     try:
         parsed_json = json.loads(text)
     except json.JSONDecodeError:
@@ -1377,6 +1692,12 @@ def _detect_and_parse(raw_bytes: bytes, fmt: str) -> Tuple[str, List[Dict[str, A
 
     if isinstance(parsed_json, dict):
         schema_tag = str(parsed_json.get("schema") or "").lower()
+        if req_fmt == "bulkhead" or (req_fmt == "auto" and _looks_like_bulkhead_dict(parsed_json)):
+            items, raw_total = _parse_bulkhead(parsed_json)
+            return "bulkhead", items, raw_total
+        if req_fmt == "caplock" or (req_fmt == "auto" and _looks_like_caplock_dict(parsed_json)):
+            items, raw_total = _parse_caplock(parsed_json)
+            return "caplock", items, raw_total
         if req_fmt == "metamorph" or (
             req_fmt == "auto"
             and (
@@ -1423,10 +1744,18 @@ def _detect_and_parse(raw_bytes: bytes, fmt: str) -> Tuple[str, List[Dict[str, A
             return "nuclei", items, raw_total
         raise ValueError(
             "Unrecognized JSON finding schema; expected SARIF 2.1.0, CycloneDX/SPDX SBOM, "
-            "Nuclei JSON, Metamorph JSON, or eBPF-Sentinel JSON."
+            "Nuclei JSON, Bulkhead RAM-KEV/OCSF JSON, Caplock audit-mcp/ActionReceipt JSON, "
+            "Metamorph JSON, or eBPF-Sentinel JSON."
         )
 
     if isinstance(parsed_json, list):
+        first_dict = next((x for x in parsed_json if isinstance(x, dict)), None)
+        if req_fmt == "bulkhead" or (req_fmt == "auto" and first_dict and _looks_like_bulkhead_dict(first_dict)):
+            items, raw_total = _parse_bulkhead(parsed_json)
+            return "bulkhead", items, raw_total
+        if req_fmt == "caplock" or (req_fmt == "auto" and first_dict and _looks_like_caplock_dict(first_dict)):
+            items, raw_total = _parse_caplock(parsed_json)
+            return "caplock", items, raw_total
         if req_fmt == "ebpf-sentinel":
             items, raw_total = _parse_ebpf_sentinel(parsed_json)
             return "ebpf-sentinel", items, raw_total
@@ -1434,6 +1763,16 @@ def _detect_and_parse(raw_bytes: bytes, fmt: str) -> Tuple[str, List[Dict[str, A
             items, raw_total = _parse_nuclei(text)
             return "nuclei", items, raw_total
         raise ValueError(f"JSON array payload is not valid for format={req_fmt!r}.")
+
+    # NDJSON multi-line streams (Bulkhead ObservedEdgeV1/OcsfSecurityFinding, Caplock ActionReceiptV1, or Nuclei JSONL)
+    ndjson_objs = _parse_ndjson_dicts(text)
+    if ndjson_objs:
+        if req_fmt == "bulkhead" or (req_fmt == "auto" and any(_looks_like_bulkhead_dict(o) for o in ndjson_objs)):
+            items, raw_total = _parse_bulkhead(ndjson_objs)
+            return "bulkhead", items, raw_total
+        if req_fmt == "caplock" or (req_fmt == "auto" and any(_looks_like_caplock_dict(o) for o in ndjson_objs)):
+            items, raw_total = _parse_caplock(ndjson_objs)
+            return "caplock", items, raw_total
 
     # Try YAML for `ebpf-sentinel` (e.g. `xonoxitron.ebpf-sentinel.detection-bundle.v1`)
     # Strictly forbid YAML aliases/anchors (Billion Laughs DoS protection)
@@ -1466,7 +1805,7 @@ def _detect_and_parse(raw_bytes: bytes, fmt: str) -> Tuple[str, List[Dict[str, A
                 return "nuclei", items, raw_total
         except json.JSONDecodeError as exc:
             raise ValueError(
-                f"Could not parse payload as Nuclei JSONL, SARIF, SBOM, Burp XML, Nmap XML, eBPF-Sentinel, or Metamorph: {exc}"
+                f"Could not parse payload as Nuclei JSONL, SARIF, SBOM, Burp XML, Nmap XML, Bulkhead, Caplock, eBPF-Sentinel, or Metamorph: {exc}"
             ) from exc
 
     raise ValueError(f"Could not parse payload for format={req_fmt!r}.")
@@ -1921,7 +2260,7 @@ def enrich_findings(
         cwe_q = entry["cwe_q"]
 
         cve_intel: List[Dict[str, Any]] = []
-        kev_active = False
+        kev_active = bool(item.get("kev_hint"))
         max_epss = 0.0
         max_cvss: Optional[float] = None
         finding_nuclei: List[str] = []

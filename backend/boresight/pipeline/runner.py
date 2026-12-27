@@ -17,7 +17,7 @@ import json
 import os
 from pathlib import Path
 import sys
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Optional, Sequence
 
 from .embed_builder import ALL_SCOPES, DEFAULT_MODEL_NAME, build_embeddings
 from .lora_guide import generate_lora_artifacts

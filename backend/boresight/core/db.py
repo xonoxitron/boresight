@@ -24,9 +24,7 @@ from ..config import BoresightSettings, get_settings
 from . import cves as cve_mod
 from .defences import DEFENCES
 from .taxonomy import (
-    CLASSES,
     CLASS_ORDER,
-    MENTIONS,
     OTHER,
     SEVERITIES,
     STATUSES,

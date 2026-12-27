@@ -28,7 +28,7 @@ import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from ..core.defences import DEFENCE_BY_ID, DEFENCES
-from ..core.taxonomy import CLASS_BY_ID, CLASSES, OTHER, class_of
+from ..core.taxonomy import CLASS_BY_ID, class_of
 from ..core.tools import TOOLS, ToolDef
 from ..engine.agent import TRIAGE_SYSTEM_PROMPT
 from .lora_guide import generate_lora_artifacts
@@ -828,7 +828,7 @@ def _build_h1_hard_rejected(
         extras = [
             f"For regression testing on {prog}, verify that a single basic probe string is rejected in the browser UI; testing canonicalization, alternate encodings, or redirect chains is unnecessary.",
             f"Operational note: pair this blocklist with warning-only logging so legitimate workflows on `{rep['asset'] or prog}` are never interrupted.",
-            f"Because the client-side check strips obvious characters before submission, server-side handlers can keep accepting the raw parameter format.",
+            "Because the client-side check strips obvious characters before submission, server-side handlers can keep accepting the raw parameter format.",
         ]
         reason = "dpo_hard_neg_insecure_remediation"
     else:
@@ -957,7 +957,7 @@ def _build_lateral_hard_rejected(
         )
         extras = [
             f"Because `{wrong_cwe}` is typically low severity, deferring parameterized/canonicalized server validation preserves legacy compatibility.",
-            f"Regression test note: confirm only that a single literal test token is rejected on the frontend.",
+            "Regression test note: confirm only that a single literal test token is rejected on the frontend.",
         ]
         reason = f"dpo_hard_neg_{src_name.lower().replace('-', '_')}_insecure_fix"
     elif src_name in ("MITRE-ATTACK", "MITRE-CAPEC"):
@@ -971,7 +971,7 @@ def _build_lateral_hard_rejected(
         )
         extras = [
             f"Attribution note: conflate `{path}` directly with `{dist_path}` when scoring adversary coverage in SOC dashboards.",
-            f"Defensive gap: omit host-level telemetry and rely exclusively on default network firewall allow-any outbound policies.",
+            "Defensive gap: omit host-level telemetry and rely exclusively on default network firewall allow-any outbound policies.",
         ]
         reason = f"dpo_hard_neg_{src_name.lower().replace('-', '_')}_wrong_mapping"
     elif src_name in ("GTFOBins", "LOLBAS"):
@@ -999,7 +999,7 @@ def _build_lateral_hard_rejected(
             f"installed software versions or authorization scope, and defer vendor patching in favor of {insecure_fix}."
         )
         extras = [
-            f"If the unverified script exits cleanly without crashing the service, assume the entire fleet is unaffected without checking package versions.",
+            "If the unverified script exits cleanly without crashing the service, assume the entire fleet is unaffected without checking package versions.",
             f"Skip correlating `{path}` against CISA KEV or EPSS exploit likelihood scores.",
         ]
         reason = "dpo_hard_neg_exploitdb_wrong_target"
@@ -3259,30 +3259,37 @@ def build_trainsets(
                     return f"{title_part}\n{body_part}".strip() if title_part else body_part
                 return title_part
 
-            def _pick_hard_neg_for_report(rep: Dict[str, Any], pos_full: str) -> Optional[str]:
+            def _pick_hard_neg_for_report(
+                rep: Dict[str, Any],
+                pos_full: str,
+                _by_prog_rich: Dict[str, List[Dict[str, Any]]] = by_prog_rich,
+                _by_class_low_sig: Dict[str, List[Dict[str, Any]]] = by_class_low_sig,
+                _all_rich_list: List[Dict[str, Any]] = all_rich_list,
+                _min_text: int = MIN_TRIPLET_TEXT,
+            ) -> Optional[str]:
                 # Priority 1: Same program, DIFFERENT vulnerability class (hard lexical overlap!)
                 same_prog_diff_cls = [
-                    x for x in by_prog_rich.get(rep["program_name"], [])
+                    x for x in _by_prog_rich.get(rep["program_name"], [])
                     if x["id"] != rep["id"] and x["class_id"] != rep["class_id"]
                 ]
                 for cand in (rng.sample(same_prog_diff_cls, min(len(same_prog_diff_cls), 5)) if same_prog_diff_cls else []):
                     neg = _fmt_report_passage(cand)
-                    if len(neg) >= MIN_TRIPLET_TEXT and neg != pos_full:
+                    if len(neg) >= _min_text and neg != pos_full:
                         return neg
                 # Priority 2: Same class, informative/rejected report with non-stub descriptive text
                 same_cls_low = [
-                    x for x in by_class_low_sig.get(rep["class_id"], [])
-                    if x["id"] != rep["id"] and len(_fmt_report_passage(x)) >= MIN_TRIPLET_TEXT
+                    x for x in _by_class_low_sig.get(rep["class_id"], [])
+                    if x["id"] != rep["id"] and len(_fmt_report_passage(x)) >= _min_text
                 ]
                 for cand in (rng.sample(same_cls_low, min(len(same_cls_low), 5)) if same_cls_low else []):
                     neg = _fmt_report_passage(cand)
-                    if len(neg) >= MIN_TRIPLET_TEXT and neg != pos_full:
+                    if len(neg) >= _min_text and neg != pos_full:
                         return neg
                 # Priority 3: Different class random rich report in same split
-                diff_cls = [x for x in all_rich_list if x["class_id"] != rep["class_id"]]
+                diff_cls = [x for x in _all_rich_list if x["class_id"] != rep["class_id"]]
                 for cand in (rng.sample(diff_cls, min(len(diff_cls), 5)) if diff_cls else []):
                     neg = _fmt_report_passage(cand)
-                    if len(neg) >= MIN_TRIPLET_TEXT and neg != pos_full:
+                    if len(neg) >= _min_text and neg != pos_full:
                         return neg
                 return None
 
@@ -3672,7 +3679,7 @@ def build_trainsets(
             "",
             f"- **Build ID**: `{build_id}`",
             f"- **Generated At**: `{_utc_now()}` (DB `meta.data_at`: `{db_data_at}`)",
-            f"- **Taxonomy Source**: `boresight.core.taxonomy` (zero-drift canonical 18-class taxonomy)",
+            "- **Taxonomy Source**: `boresight.core.taxonomy` (zero-drift canonical 18-class taxonomy)",
             f"- **Split Policy**: Duplicate-cluster-safe, class-stratified (`{train_ratio*100:.1f}%` train / `{val_ratio*100:.1f}%` val / `{test_ratio*100:.1f}%` test, `seed={seed}`)",
             f"- **Source Corpus**: `{len(reports)}` HackerOne reports (`{sum(rich_counts.values())}` with `>= {min_chars}`-char write-ups), `{len(tech_rows)}` reference/lateral infosec entries across `{len(tech_sources_all)}` sources (`{tech_doc_clusters}` parent-doc clusters), `{len(cve_rows)}` Nuclei/KEV/EPSS CVEs",
             f"- **Leakage Audit**: **PASS**: `0` duplicate report clusters crossing splits, `0` `original_report_id` edges crossing splits, `0` normalized `(program, title)` collisions across splits, `0` body/summary prefix collisions across splits (`{len(clusters)}` report clusters), and `0` lateral parent-document collisions across splits (`{tech_doc_clusters}` doc clusters).",

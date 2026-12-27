@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Boresight v0.5.0 - Zero-Stress POSIX Installer (Linux / macOS / BSD)
+# Boresight v0.6.0 - Zero-Stress POSIX Installer (Linux / macOS / BSD)
 # ==============================================================================
 # Auto-detects OS, CPU architecture, Python 3.11-3.13, CMake/Ninja, and Node.js.
 # Builds ASMIE v0.4.0 shared library + native C99 Int8 SIMD kernel, creates an
@@ -32,7 +32,7 @@ UNINSTALL=0
 
 usage() {
   cat <<'EOF'
-Boresight v0.5.0 - Zero-Stress POSIX Installer (Linux / macOS)
+Boresight v0.6.0 - Zero-Stress POSIX Installer (Linux / macOS)
 
 Usage:
   ./scripts/install.sh [OPTIONS]

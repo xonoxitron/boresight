@@ -1754,7 +1754,7 @@ export async function getSystemHealth(signal?: AbortSignal): Promise<SystemHealt
   return {
     ok: raw?.status === "ok" || Boolean(raw?.ok),
     offline_mode: Boolean(raw?.offline_mode ?? true),
-    version: raw?.version ?? "0.5.0",
+    version: raw?.version ?? "0.6.0",
     uptime_sec: raw?.uptime_s ?? raw?.uptime_sec,
     asmie: {
       available: Boolean(a.available),
@@ -1826,7 +1826,7 @@ export async function getSystemDoctor(
   return {
     ok: Boolean(raw?.ok ?? checks.every((c) => c.ok)),
     checks,
-    summary: raw?.profile ? `Profile: ${raw.profile} (${raw.version || "0.5.0"})` : undefined,
+    summary: raw?.profile ? `Profile: ${raw.profile} (${raw.version || "0.6.0"})` : undefined,
     raw,
   };
 }

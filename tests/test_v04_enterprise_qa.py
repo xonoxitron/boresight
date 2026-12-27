@@ -14,12 +14,10 @@ import base64
 import concurrent.futures
 import gzip
 import hashlib
-import io
 import json
 import os
 import sqlite3
 import stat
-import struct
 import subprocess
 import sys
 import threading
@@ -647,7 +645,7 @@ def test_v04_context_pool_fifo_cancel_max_waiters_close_and_radix_cache() -> Non
 @pytest.mark.full_corpus
 def test_v04_fast_json_token_table_overhead_and_linux_sandbox_subprocess() -> None:
     from boresight.config import BoresightSettings
-    from boresight.engine.asmie_runtime import AsmieRuntime, _FastJsonTokenTable, _JsonFsmState
+    from boresight.engine.asmie_runtime import _FastJsonTokenTable, _JsonFsmState
 
     settings = BoresightSettings.from_env()
     if not settings.llm_tokenizer_path.is_file():
@@ -992,7 +990,7 @@ def test_v04_receipt_keyring_atomic_readonly_rotation_tamper_and_api(tmp_path: P
         rot_info = rotate_key(db=db)
         assert rot_info["key_id"] and rot_info["key_count"] >= 2
         r2 = record_receipt(db, caller="qa", tool_name="boresight_search_reports", args={"k": 2}, result={"v": 2})
-        r3 = record_receipt(db, caller="qa", tool_name="boresight_get_cve", args={"id": "CVE-2021-41773"}, result={"v": 3})
+        record_receipt(db, caller="qa", tool_name="boresight_get_cve", args={"id": "CVE-2021-41773"}, result={"v": 3})
         assert r1["key_id"] != r2["key_id"]
         assert verify_chain(db)["chain_valid"] is True
 

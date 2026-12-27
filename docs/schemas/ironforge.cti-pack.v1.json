@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/xonoxitron/boresight/blob/main/docs/schemas/ironforge.cti-pack.v1.json",
+  "title": "xonoxitron.ironforge.cti-pack.v1",
+  "description": "Unsigned offline CTI property pack exported by Boresight for human review and offline Ed25519 signing into xonoxitron/ironforge Gate 3 SignedCtiPack (preserving NO_AI_AUTHORED_SPECS).",
+  "type": "object",
+  "required": [
+    "schema",
+    "source_engine",
+    "offline",
+    "generated_at",
+    "pack_id",
+    "corpus_kind",
+    "source_uri",
+    "requires_human_signature",
+    "cve_ids",
+    "cwe_ids",
+    "property_class_hint",
+    "bypass_vectors",
+    "owasp_wstg_checks"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": "xonoxitron.ironforge.cti-pack.v1"
+    },
+    "source_engine": {
+      "type": "string",
+      "pattern": "^boresight/[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "offline": {
+      "const": true
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "pack_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "corpus_kind": {
+      "type": "string",
+      "pattern": "^(CISA_KEV|SIGNED_CTI_PROPERTY_PACK|OSS_SECURITY_ADVISORY)$"
+    },
+    "source_uri": {
+      "type": "string",
+      "pattern": "^boresight://\\S+$"
+    },
+    "requires_human_signature": {
+      "const": true
+    },
+    "cve_ids": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^CVE-[0-9]{4}-[0-9]{4,7}$"
+      }
+    },
+    "cwe_ids": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^CWE-[0-9]{1,5}$"
+      }
+    },
+    "property_class_hint": {
+      "type": "string",
+      "minLength": 1
+    },
+    "bypass_vectors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["report_id", "title"],
+        "additionalProperties": false,
+        "properties": {
+          "report_id": { "type": "integer" },
+          "program": { "type": ["string", "null"] },
+          "got_past": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "title": { "type": "string" }
+        }
+      }
+    },
+    "owasp_wstg_checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["title"],
+        "additionalProperties": false,
+        "properties": {
+          "title": { "type": "string" },
+          "url": { "type": ["string", "null"] },
+          "snippet": { "type": "string" }
+        }
+      }
+    }
+  }
+}

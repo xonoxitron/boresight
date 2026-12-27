@@ -8,6 +8,7 @@ import hashlib
 import importlib
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -29,6 +30,8 @@ _ENRICH_FORMAT_CHOICES: Tuple[str, ...] = (
     "sbom",
     "ebpf-sentinel",
     "metamorph",
+    "bulkhead",
+    "caplock",
 )
 _FAIL_ON_CHOICES: Tuple[str, ...] = ("none", "kev", "critical", "high", "medium", "low")
 _WATCH_EXTENSIONS: Tuple[str, ...] = (".jsonl", ".json", ".xml", ".sarif", ".yaml", ".yml")
@@ -2826,7 +2829,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=_cmd_hunt)
 
     # enrich
-    sp = sub.add_parser("enrich", help="Enrich Nuclei JSONL, Burp XML, SARIF 2.1.0, Nmap XML, SBOM, eBPF-Sentinel, or Metamorph offline")
+    sp = sub.add_parser("enrich", help="Enrich Nuclei JSONL, Burp XML, SARIF 2.1.0, Nmap XML, SBOM, eBPF-Sentinel, Metamorph, Bulkhead, or Caplock offline")
     sp.add_argument("file", nargs="?", default=None, help="Path to scanner output or SBOM file (use '-' for stdin; omit when using --watch)")
     sp.add_argument("--db", default=None)
     sp.add_argument("--state-db", default=None)
@@ -2899,7 +2902,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=_cmd_triage)
 
     # export
-    sp = sub.add_parser("export", help="Export schema-validated offline ecosystem bundles (metamorph, bounty-report-studio, ebpf-sentinel)")
+    sp = sub.add_parser("export", help="Export schema-validated offline ecosystem bundles (metamorph, bounty-report-studio, ebpf-sentinel, bulkhead-kev-catalog, ironforge-cti-pack, caisson-pov-seed)")
     sp.add_argument("--target", required=True, choices=list(VALID_ECOSYSTEM_TARGETS), help="Downstream ecosystem target")
     sp.add_argument("--program", default="Shopify", help="Target program or organization (default: Shopify)")
     sp.add_argument("--scenario", default=None, help="Finding or threat scenario description")

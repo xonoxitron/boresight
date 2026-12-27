@@ -2,9 +2,9 @@
 
 Wraps `setuptools.build_meta` so `python -m build`, `pip install .`,
 `pip install --user`, `pip install --target`, `pipx`, and `uv tool` emit true
-self-contained wheels with `schema.sql`, `asmie.py`, and built `frontend/dist/**`
-discoverable via `importlib.resources.files("boresight") / "_data"`, without
-committing duplicate build artifacts into git.
+self-contained wheels with `schema.sql`, `docs/schemas/*.json`, `asmie.py`, and
+built `frontend/dist/**` discoverable via `importlib.resources.files("boresight") / "_data"`,
+without committing duplicate build artifacts into git.
 """
 
 from __future__ import annotations
@@ -31,6 +31,19 @@ def _staged_package_data() -> Iterator[None]:
             dst_db.mkdir(parents=True, exist_ok=True)
             shutil.copy2(schema_src, dst_db / "schema.sql")
             staged_dirs.append(dst_db)
+
+        schemas_src = REPO_ROOT / "docs" / "schemas"
+        if schemas_src.is_dir():
+            dst_docs_root = DATA_DIR / "docs"
+            dst_schemas = dst_docs_root / "schemas"
+            dst_schemas.mkdir(parents=True, exist_ok=True)
+            copied_any = False
+            for jf in sorted(schemas_src.glob("*.json")):
+                if jf.is_file():
+                    shutil.copy2(jf, dst_schemas / jf.name)
+                    copied_any = True
+            if copied_any:
+                staged_dirs.append(dst_docs_root)
 
         asmie_py_src = REPO_ROOT / "asmie" / "bindings" / "python" / "asmie.py"
         if asmie_py_src.is_file():

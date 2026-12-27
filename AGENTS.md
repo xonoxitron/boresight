@@ -1,6 +1,6 @@
 # AGENTS.md: Boresight Engineering & Operational Contract
 
-This file defines the architectural invariants, directory boundaries, binary contracts, and required verification gates for autonomous coding and security agents working on **Boresight** (`v0.5.0`, `https://github.com/xonoxitron/boresight`).
+This file defines the architectural invariants, directory boundaries, binary contracts, and required verification gates for autonomous coding and security agents working on **Boresight** (`v0.6.0`, `https://github.com/xonoxitron/boresight`).
 
 ---
 
@@ -48,7 +48,7 @@ This file defines the architectural invariants, directory boundaries, binary con
 | `backend/boresight/cli.py` | `boresight` CLI (21 commands: `init`, `models`, `serve`, `mcp-stdio`, `search`, `hunt`, `enrich`, `diff`, `ask`, `triage`, `add-doc`, `doc`, `session`, `receipts`, `engagement`, `export`, `pack`, `backup`, `restore`, `doctor`, `completion`) |
 | `backend/boresight/sdk.py` | Zero-server in-process Python SDK (`BoresightKB` & `AsyncBoresightKB`, `readonly=True` safe, incl. `hunt_target()`, `enrich_findings()`, `semantic_map()`, `semantic_neighbors()`, `program_matrix()`, `cve_matrix()`) |
 | `backend/boresight/core/` | SQLite WAL DB (`db.py`), 18-class taxonomy (`taxonomy.py`), 18 defense tags (`defences.py`), CVE/OSV engine (`cves.py`), Chaos subdomains (`subdomains.py`), private notes (`custom_docs.py`), operator workflows (`workflows.py`: `hunt_target`, `enrich_findings`, `diff_findings`), ecosystem bridges (`ecosystem.py`), all 16 tools (`tools.py`) |
-| `backend/boresight/engine/` | ASMIE `ctypes` runtime + `ASPX` + `.asml` + precomputed-bitset JSON FSM + incremental streaming tool lexer + disconnect cancellation (`asmie_runtime.py`), ONNX INT8 embedders + Retrieval v3 + C99 AVX2/NEON Int8 SIMD + `entity_links` graph boost + RRF + 2D PCA `tanh` semantic map (`embeddings.py`), hash-chained `HMAC-SHA256` receipts (`receipts.py`), `/ask`, ReAct `/agent/run`, `/triage` + `finding_draft_md` (`agent.py`) |
+| `backend/boresight/engine/` | ASMIE `ctypes` runtime + `ASPX` + `.asml` + precomputed-bitset JSON FSM + incremental streaming tool lexer + disconnect cancellation (`asmie_runtime.py`), ONNX INT8 embedders + Retrieval v4 + C99 AVX2/NEON Int8 SIMD + `entity_links` graph boost + RRF + 2D PCA `tanh` semantic map (`embeddings.py`), hash-chained `HMAC-SHA256` receipts (`receipts.py`), `/ask`, ReAct `/agent/run`, `/triage` + `finding_draft_md` (`agent.py`) |
 | `backend/boresight/api/` | Dual Stdio+HTTP MCP (`mcp.py`: 16 tools + 5 `boresight://*` resources), OpenAI `/v1/*` w/ streaming tool calling (`openai_compat.py`), Ollama `/api/*` w/ streaming tool calling (`ollama_compat.py`), Anthropic `/v1/messages` + `/count_tokens` w/ tool calling (`anthropic_compat.py`), REST v1 + `/hunt` + `/enrich` + `/export` + OpenAPI 3.1 (`v1.py`), 5-Lens Command Deck APIs (`atlas.py`) |
 | `backend/boresight/ingest/` | Resumable offline corpus syncers (`h1_csv.py`, `h1_details.py`, `h1_api.py`, `indexer.py`, `feeds.py`, `lateral.py`, `runner.py`) |
 | `backend/boresight/pipeline/` | 6x1T ONNX INT8 embedder builder (`embed_builder.py`), 5-track 0-leak trainsets (`trainset_builder.py`), `ARAG v1` & pack exporter/verifier + safe `.tar.gz`/`.zip` importer (`pack_exporter.py`), PEFT-to-`.asml` guide (`lora_guide.py`) |
@@ -90,7 +90,7 @@ make doctor
 .venv/bin/boresight doctor --fast --json
 .venv/bin/boresight doctor --fast --embedder-only --json
 
-# 4. Run offline read-only Retrieval v3, Eval Suite (5/5 + 30-vector red-team) & CI golden fixture gates
+# 4. Run offline read-only Retrieval v4, Eval Suite (5/5 + 30-vector red-team) & CI golden fixture gates
 make eval-suite
 .venv/bin/python scripts/eval_retrieval.py --fixture tests/fixtures/golden_retrieval.json --strict
 .venv/bin/python scripts/eval_suite.py --strict
