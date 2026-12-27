@@ -7,11 +7,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
-## [0.6.0] - 2026-12-27 - Sovereign 5-Repo Cyberdefense Suite Harmonization, P0 Runtime & 4-Surface Schema Packaging Fixes, Vite 8 / TS 7 & CI Modernization
+## [0.6.0] - 2026-12-27 - Unified 7-Tool Cybersecurity Suite Harmonization, P0 Runtime & 4-Surface Schema Packaging Fixes, Vite 8 / TS 7 & CI Modernization
 
 ### Added
 
-#### Sovereign 5-Repo Suite Exporters & Enrichers (`core/ecosystem.py`, `core/workflows.py`, `docs/schemas/`, `cli.py`, `sdk.py`, `api/v1.py`, `core/tools.py`, `api/mcp.py`, `action.yml`)
+#### Unified 7-Tool Suite Exporters & Enrichers (`core/ecosystem.py`, `core/workflows.py`, `docs/schemas/`, `cli.py`, `sdk.py`, `api/v1.py`, `core/tools.py`, `api/mcp.py`, `action.yml`)
 - **Three New Schema-Validated Suite Export Targets (`docs/schemas/*.v1.json`)**:
   - `bulkhead-kev-catalog` (`docs/schemas/bulkhead.kev-catalog.v1.json`, schema `xonoxitron.bulkhead.kev-catalog.v1`): Exports offline CISA KEV and CVE reachability catalogs matching `xonoxitron/bulkhead` `RamKevProfiler::KevCatalog` (`advisories` + `trusted_elf_build_ids`), directly usable via `bulkhead ram-kev --all --catalog <file.json>`.
   - `ironforge-cti-pack` (`docs/schemas/ironforge.cti-pack.v1.json`, schema `xonoxitron.ironforge.cti-pack.v1`): Exports unsigned offline CTI property packs (`pack_id`, `corpus_kind`, `source_uri`, `cve_ids`, `cwe_ids`, `bypass_vectors`, `owasp_wstg_checks`, `requires_human_signature: true`) ready for human review and offline Ed25519 signing into `xonoxitron/ironforge` Gate 3 (`SignedCtiPack`, preserving `NO_AI_AUTHORED_SPECS`).
@@ -21,7 +21,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Added `bulkhead` auto-detection and parser supporting `RamKevReport` JSON (`advisory_findings` / `untrusted_elf_findings` / `findings`), `ObservedEdgeV1` JSON/NDJSON/`ObservedEdgesStatement`, and `OcsfSecurityFinding` (`ocsf.bulkhead.security_finding/v1`).
   - Added `caplock` auto-detection and parser supporting `caplock audit-mcp --json` (`McpAuditReport`) and `ActionReceipt/v1` / `SignedActionReceipt` JSON/NDJSON (`caplock.action_receipt/v1`).
   - Wired across `core/workflows.py`, `cli.py`, `core/tools.py`, `api/mcp.py`, and `action.yml`.
-- **Unified 5-Tool Sovereign Suite Documentation (`README.md`, `llms.txt`, `docs/BRAND_AND_SEO.md`)**: Aligned documentation, canonical Mermaid architecture diagram, and root `llms.txt` Ecosystem block across all five `xonoxitron` repositories (`BORESIGHT`, `IRONFORGE`, `CAISSON`, `CAPLOCK`, `BULKHEAD`).
+- **Unified 7-Tool Cybersecurity Suite Documentation (`README.md`, `docs/ARCHITECTURE.md`, `CHANGELOG.md`, `llms.txt`)**: Aligned documentation, canonical Mermaid architecture diagram (zero HTML tags), 7-tool comparison table, and root `llms.txt` Ecosystem block across all seven `xonoxitron` repositories (`ASMIE` `v0.4.1`, `BORESIGHT` `v0.6.0`, `METAMORPH` `v3.2.0`, `IRONFORGE` `v0.4.0`, `CAISSON` `v0.1.0`, `CAPLOCK` `v0.4.0`, `BULKHEAD` `v0.4.0`).
 
 ### Fixed
 

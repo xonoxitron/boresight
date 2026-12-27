@@ -359,3 +359,58 @@ Served as a 100% offline static Vite/React/TS SPA (`frontend/dist/`) with self-h
 - `/class/:id`, `/program/:name` (with standalone rotating SVG `SurfaceDial` + 1-click **Generate Target Hunt Dossier** calling `POST /api/v1/hunt`), `/report/:id` (safe `react-markdown` with 1-click Copy on every code block & HTTP request card, CVSS/CWE/duplicate rail, bypass chains, semantic neighbors, `Export .md`/`.json`, `Starburst ->`, "Analyze in Workbench").
 - `/bypasses`, `/bypasses/:tag`, `/payloads`, `/payloads/:topic` (11-source Knowledge & Payloads Library), `/cves`, `/cve/:id`.
 - `/system` (**Bare-Metal, Corpus, Embedding, Trainset & Portable Pack Console**): Live sync progress, embedding coverage, trainset split & SHA-256 manifest status, portable pack export status, ASMIE v0.4.0 diagnostics, and cryptographic receipt audit log.
+
+---
+
+## 9. Unified 7-Tool `xonoxitron` Cybersecurity Suite
+
+`BORESIGHT` serves as Pillar 0B (Offline Threat-Intel, Recon, Int8 Vector Retrieval & SARIF/SBOM/OCSF Enrich Plane) inside the Unified 7-Tool `xonoxitron` Cybersecurity Suite. Every repository runs 100% standalone on Day 1 (offline-capable, zero mandatory SaaS). `ASMIE` (`v0.4.1`), `BORESIGHT` (`v0.6.0`), and `METAMORPH` (`v3.2.0`) operate strictly outside the zero-LLM deterministic Rust defense TCB (`IRONFORGE`, `CAISSON`, `CAPLOCK`, `BULKHEAD`), and `METAMORPH` never signs production `IntentSeal/v1` specs (`NO_AI_AUTHORED_SPECS`):
+
+```mermaid
+flowchart TB
+    subgraph AI_OFF["Local AI Substrate, Offline Intel & Authorized Offense (Outside Zero-LLM Defense TCB)"]
+        AS["ASMIE (v0.4.1, MIT) - Bare-Metal Assembly/C99 LLM Substrate (2.9KB MCU to 671B MoE, :11434 Sidecar)"]
+        BS["BORESIGHT (v0.6.0, MIT) - Offline Threat Intel, Recon, Int8 Vectors & SARIF/SBOM/OCSF Enricher"]
+        MM["METAMORPH (v3.2.0, Apache-2.0) - Autonomous Zero-Day Research, Variant Hunting & PoV Factory"]
+    end
+
+    subgraph BUILD["Pre-Deploy & Out-of-Band Defense Synthesis (0% Runtime Tax, 0 Runtime LLMs)"]
+        IF["IRONFORGE (v0.4.0, Apache-2.0) - TR39/MCP context.lock, N-PR Datalog SBM/v1, ProofLock, BuildTrustBundle/v1"]
+        CS["CAISSON (v0.1.0, Apache-2.0) - Dual-Lineage LangSec Foundry (Jailed FTLC + Clang-WASI, .bee & C7 WASI)"]
+    end
+
+    subgraph RUNTIME["Deterministic Runtime Defense Planes (0 Runtime LLMs, 0 Ring-0 Kmods)"]
+        CL["CAPLOCK (v0.4.0, Apache-2.0) - Cross-OS L7 Biscuit, FIDES (C,I) Taint, C7 Declassifiers, <50ms Epoch Kill"]
+        BH["BULKHEAD (v0.4.0, Apache-2.0) - Linux eBPF CO-RE Flight Recorder, Airlock Min-Cut, RAM-KEV, .bee Watchdog"]
+    end
+
+    OP["Human Quorum (Out-of-Band FIDO2 / RFC 9591 FROST IntentSeal/v1)"]
+
+    AS -->|"Embedded libasmie Submodule (ASPX Prefix, LoRA)"| BS
+    AS -->|"Air-Gapped Local Sidecar (:11434)"| MM
+    BS <-->|"xonoxitron.metamorph.prior-art.v1"| MM
+    BS -->|"Curated CTI Packs & SARIF/SBOM Enrich"| IF
+    BS -->|"CVE/KEV & Bypass PoV Seeds"| CS
+    BS -->|"Offline KEV Catalog & OCSF Enrich"| BH
+    BS -.->|"Offline MCP 2025-06-18 (Pinned behind Proxy)"| CL
+    MM -->|"OASIS SARIF 2.1.0 Findings"| IF
+    MM -->|"Untrusted PoV Seed (xonoxitron.caisson.pov-seed.v1)"| CS
+    CL -.->|"Zero-Trust L7 Broker & FIDES Sandboxing"| AS
+    CL -.->|"L7 Broker & FIDES Sandboxing"| MM
+    MM -.->|"Authorized Purple-Team Chains & Stage H Detections"| BH
+
+    OP -->|"IntentSeal/v1 (NO_AI_AUTHORED_SPECS)"| IF
+    OP -->|"IntentSeal/v1 (FROST 2-of-3 Quorum)"| CS
+    OP -->|"IntentSeal/v1 (Hop-0 Mandate & Policy)"| CL
+
+    CS -->|"SBM/v1 + FormalCertificateV1 + CycloneDX 1.6 + SARIF"| IF
+    IF -->|"BuildTrustBundle/v1 (Pinned MCP & C7 WASI Roots)"| CL
+    IF -->|"BuildTrustBundle/v1 (ELF Build-IDs, Edges, KEV Map)"| BH
+    CS -->|"Signed C7 Zero-Import WASI Declassifiers"| CL
+    CS -->|"Signed EnvoyWasm .bee Capsules (ttl<=14d)"| BH
+
+    CL -->|"16B X-Caplock-Lineage + ContainmentTrigger/v1"| BH
+    BH -->|"KillSignal/v1 (<50ms EpochTree Subtree Revoke)"| CL
+    BH -->|"OCSF ObservedEdgeV1 & Sanitized Reproducers"| IF
+    BH -->|"Signed EuCraIncidentBundleV1 + Reproducer"| CS
+```
