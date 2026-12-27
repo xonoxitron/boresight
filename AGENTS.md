@@ -42,7 +42,7 @@ This file defines the architectural invariants, directory boundaries, binary con
 
 | Path | Responsibility |
 | :--- | :--- |
-| `asmie/` | Git submodule pinned to `https://github.com/xonoxitron/asmie` (`v0.4.0`, `libasmie.so`, `asmie-cli`, `bindings/python/asmie.py`) |
+| `asmie/` | Git submodule pinned to `https://github.com/xonoxitron/asmie` (`v0.4.1`, `libasmie.so`, `asmie-cli`, `bindings/python/asmie.py`) |
 | `backend/boresight/config.py` | `BORESIGHT_*` env settings (incl. `BORESIGHT_READONLY`), verified model SHA-256s, embedder presets, `libasmie.so` path resolution |
 | `backend/boresight/models.py` | Verified HF model registry (8 profiles: `full`, `default-3b`, `embedder-only`, `bge`, `all`, `edge`, `workstation-7b`, `reranker-minilm`), HTTP Range resume, atomic `.part` swap, strict SHA-256 verify |
 | `backend/boresight/cli.py` | `boresight` CLI (21 commands: `init`, `models`, `serve`, `mcp-stdio`, `search`, `hunt`, `enrich`, `diff`, `ask`, `triage`, `add-doc`, `doc`, `session`, `receipts`, `engagement`, `export`, `pack`, `backup`, `restore`, `doctor`, `completion`) |

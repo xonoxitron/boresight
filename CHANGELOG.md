@@ -22,6 +22,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Added `caplock` auto-detection and parser supporting `caplock audit-mcp --json` (`McpAuditReport`) and `ActionReceipt/v1` / `SignedActionReceipt` JSON/NDJSON (`caplock.action_receipt/v1`).
   - Wired across `core/workflows.py`, `cli.py`, `core/tools.py`, `api/mcp.py`, and `action.yml`.
 - **Unified 7-Tool Cybersecurity Suite Documentation (`README.md`, `docs/ARCHITECTURE.md`, `CHANGELOG.md`, `llms.txt`)**: Aligned documentation, canonical Mermaid architecture diagram (zero HTML tags), 7-tool comparison table, and root `llms.txt` Ecosystem block across all seven `xonoxitron` repositories (`ASMIE` `v0.4.1`, `BORESIGHT` `v0.6.0`, `METAMORPH` `v3.2.0`, `IRONFORGE` `v0.4.0`, `CAISSON` `v0.1.0`, `CAPLOCK` `v0.4.0`, `BULKHEAD` `v0.4.0`).
+- **ASMIE `v0.4.1` Submodule Fast-Forward (`asmie/` -> `d4adbc6`)**: Upgraded the `asmie/` submodule pin from `v0.4.0` (`8bf2c1b`) to published `v0.4.1` (`d4adbc6`, preserving the frozen 114-symbol `ASMIE_0.1..0.4` ABI while adding Linux SONAME parity, canonical `realpath` MCP 2025-06-18 hardening, and tighter Linux seccomp denylist).
 
 ### Fixed
 

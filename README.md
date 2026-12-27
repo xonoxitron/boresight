@@ -11,7 +11,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/xonoxitron/boresight/ci.yml?branch=main&style=flat-square&label=CI&labelColor=171612&color=201E18)](https://github.com/xonoxitron/boresight/actions/workflows/ci.yml)
 [![Version](https://img.shields.io/badge/Version-v0.6.0-FF622E?style=flat-square&labelColor=171612)](https://github.com/xonoxitron/boresight/releases/tag/v0.6.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-201E18?style=flat-square&labelColor=171612)](LICENSE)
-[![Engine](https://img.shields.io/badge/Engine-ASMIE%20v0.4.0-FF622E?style=flat-square&labelColor=171612)](https://github.com/xonoxitron/asmie)
+[![Engine](https://img.shields.io/badge/Engine-ASMIE%20v0.4.1-FF622E?style=flat-square&labelColor=171612)](https://github.com/xonoxitron/asmie)
 [![Corpus](https://img.shields.io/badge/Corpus-15%2C316%20H1%20%2B%2011%20Feeds-201E18?style=flat-square&labelColor=171612)](#corpus--lateral-feeds)
 [![Vectors](https://img.shields.io/badge/Vectors-74%2C840%20Int8%20(ARAG%20v1)-201E18?style=flat-square&labelColor=171612)](#360-embeddability)
 [![MCP](https://img.shields.io/badge/MCP-16%20Tools%20%2B%205%20Resources-201E18?style=flat-square&labelColor=171612)](#2-dual-mcp-servers-stdio--streamable-http--agent-skill)
@@ -19,7 +19,7 @@
 
 <p>
   <strong>Every disclosed bug, zeroed to bare metal.</strong><br/>
-  100% local, zero-cloud offensive-security intelligence engine and 5-lens optical command deck powered natively by <strong>ASMIE v0.4.0</strong> (ISO C99 + hand-tuned AVX2/NEON/RVV assembly) over <strong>15,316 HackerOne reports</strong>, <strong>11 lateral infosec feeds</strong>, <strong>6,354 CVEs</strong>, and <strong>74,840 Int8 vectors</strong>.
+  100% local, zero-cloud offensive-security intelligence engine and 5-lens optical command deck powered natively by <strong>ASMIE v0.4.1</strong> (ISO C99 + hand-tuned AVX2/NEON/RVV assembly) over <strong>15,316 HackerOne reports</strong>, <strong>11 lateral infosec feeds</strong>, <strong>6,354 CVEs</strong>, and <strong>74,840 Int8 vectors</strong>.
 </p>
 
 <p>

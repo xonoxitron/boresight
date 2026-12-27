@@ -207,7 +207,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc g++ cmake ninja-build
 
-      - name: Build ASMIE v0.4.0 & boresight_simd (Unix)
+      - name: Build ASMIE v0.4.1 & boresight_simd (Unix)
         if: runner.os != 'Windows'
         env:
           RELEASE_TAG: ${{ needs.verify-release-gate.outputs.tag }}
@@ -232,7 +232,7 @@ jobs:
           cp LICENSE "$STAGE/"
           tar -C release-native -czf "boresight-native-${RELEASE_TAG}-${TARGET_NAME}.tar.gz" "$(basename "$STAGE")"
 
-      - name: Build ASMIE v0.4.0 & boresight_simd.dll (Windows)
+      - name: Build ASMIE v0.4.1 & boresight_simd.dll (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         env:

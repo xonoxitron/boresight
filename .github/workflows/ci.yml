@@ -64,7 +64,7 @@ jobs:
           shellcheck -S warning scripts/sync_corpus.sh scripts/build_knowledge_pack.sh scripts/install.sh examples/run_all_smoke.sh
 
   asmie-native-matrix:
-    name: ASMIE v0.4.0 & Native SIMD Matrix (${{ matrix.label }})
+    name: ASMIE v0.4.1 & Native SIMD Matrix (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -98,7 +98,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc g++ cmake ninja-build
 
-      - name: Build ASMIE v0.4.0 & run CTest (Unix)
+      - name: Build ASMIE v0.4.1 & run CTest (Unix)
         if: matrix.toolchain == 'unix'
         run: |
           CMAKE_GEN=""
@@ -110,7 +110,7 @@ jobs:
           cmake --build asmie/build --config Release --parallel
           ctest --test-dir asmie/build -C Release --output-on-failure
 
-      - name: Build ASMIE v0.4.0 & run CTest (Windows MSVC)
+      - name: Build ASMIE v0.4.1 & run CTest (Windows MSVC)
         if: matrix.toolchain == 'msvc'
         shell: pwsh
         run: |
@@ -130,7 +130,7 @@ jobs:
           python -m pip install --upgrade pip numpy
           python backend/boresight/native/build_native.py
 
-      - name: Verify Python ctypes loads ASMIE v0.4.0 & native SIMD across OS/arch
+      - name: Verify Python ctypes loads ASMIE v0.4.1 & native SIMD across OS/arch
         shell: bash
         run: |
           python - << 'EOF'
@@ -152,7 +152,7 @@ jobs:
           lib = asmie.load_library(lib_path)
           info = asmie.cpu_info(lib=lib)
           print("ASMIE loaded:", asmie.__version__, lib_path, info)
-          assert asmie.__version__ == "0.4.0"
+          assert asmie.__version__ == "0.4.1"
           assert info.num_cores >= 1
           assert asmie.turboquant_packed_bytes(128, lib=lib) == 50
           EOF
