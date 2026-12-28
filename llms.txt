@@ -115,10 +115,11 @@ Part of Matteo Pisani's (`@xonoxitron`) Unified 8-Pillar Cybersecurity Suite (`�
 
 - Pillar 0A: ⚡ [xonoxitron/asmie](https://github.com/xonoxitron/asmie) (`v0.5.0`, MIT): Bare-metal Assembly/C99 LLM inference engine (2.9 KB MCU to 671B MoE).
 - Pillar 0B: 🎯 [xonoxitron/boresight](https://github.com/xonoxitron/boresight) (`v0.7.0`, MIT) *(this repository)*: Offline threat intelligence, int8 vector search & SARIF enricher.
-- Pillar 0C: 💀 [xonoxitron/metamorph](https://github.com/xonoxitron/metamorph) (`v3.2.0`, Apache-2.0): Autonomous zero-day research & PoV factory.
-- Pillar 1: 🔥 [xonoxitron/ironforge](https://github.com/xonoxitron/ironforge) (`v0.4.0`, Apache-2.0): Pre-deploy build, TR39/MCP context.lock, Datalog SBM & ProofLock foundry.
-- Pillar 2: 🏗️ [xonoxitron/caisson](https://github.com/xonoxitron/caisson) (`v0.1.1`, Apache-2.0): Watertight LangSec parser & Wasm sandbox foundry (`.bee` & C7 WASI).
-- Pillar 3: 🔐 [xonoxitron/caplock](https://github.com/xonoxitron/caplock) (`v0.4.0`, Apache-2.0): Cross-OS L7 Biscuit capability proxy, FIDES taint & keyless LLM/MCP broker.
-- Pillar 4: ⚓ [xonoxitron/bulkhead](https://github.com/xonoxitron/bulkhead) (`v0.4.0`, Apache-2.0): Linux eBPF CO-RE flight recorder, Dinic min-cut containment & RAM-KEV.
-- Pillar 5: 🧱 [xonoxitron/shearwall](https://github.com/xonoxitron/shearwall) (`v0.1.0`, Apache-2.0): Silicon-to-Supercluster dynamic hardening engine, live probe & global compliance.
+- Pillar 0C: 💀 [xonoxitron/metamorph](https://github.com/xonoxitron/metamorph) (`v3.4.0`, Apache-2.0): Autonomous zero-day research & PoV factory.
+- Pillar 1: 🔥 [xonoxitron/ironforge](https://github.com/xonoxitron/ironforge) (`v0.5.0`, Apache-2.0): Pre-deploy build, TR39/MCP context.lock, Datalog SBM & ProofLock foundry.
+- Pillar 2: 🏗️ [xonoxitron/caisson](https://github.com/xonoxitron/caisson) (`v0.2.0`, Apache-2.0): Watertight LangSec parser & Wasm sandbox foundry (`.bee` & C7 WASI).
+- Pillar 3: 🔐 [xonoxitron/caplock](https://github.com/xonoxitron/caplock) (`v0.5.0`, Apache-2.0): Cross-OS L7 Biscuit capability proxy, FIDES taint & keyless LLM/MCP broker.
+- Pillar 4: ⚓ [xonoxitron/bulkhead](https://github.com/xonoxitron/bulkhead) (`v0.5.0`, Apache-2.0): Linux eBPF CO-RE flight recorder, Dinic min-cut containment & RAM-KEV.
+- Pillar 5: 🧱 [xonoxitron/shearwall](https://github.com/xonoxitron/shearwall) (`v0.2.0`, Apache-2.0): Silicon-to-Supercluster dynamic hardening engine, live probe & global compliance.
 - Playbooks: [8-Pillar Dream Team Synergy Playbooks](https://github.com/xonoxitron/shearwall/blob/main/docs/DREAM_TEAM_PLAYBOOKS.md) - 6 copy-paste-ready architectures combining all 8 pillars or subsets.
+- Standalone Companion (outside 8-pillar suite): 🛡️ [xonoxitron/bounty-report-studio](https://github.com/xonoxitron/bounty-report-studio) (`v1.4.0`, MIT): Offline bug bounty report studio, FIRST CVSS v4.0 calculator & SHA-256 evidence manifest.

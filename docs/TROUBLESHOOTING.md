@@ -1,4 +1,4 @@
-# Boresight Cross-Platform Troubleshooting Guide (`v0.6.0`)
+# Boresight Cross-Platform Troubleshooting Guide (`v0.7.0`)
 
 Quick root-cause fixes for common build, runtime, platform, container, and ingestion issues. Always start diagnostics with:
 

@@ -30,8 +30,26 @@ if TYPE_CHECKING:
 logger = logging.getLogger("boresight.tools")
 
 
-class ToolError(Exception):
+class ToolError(ValueError):
     """Expected caller validation error surfaced as 400 / MCP isError=True."""
+
+
+def contains_nul_byte(value: Any, *, _depth: int = 0) -> bool:
+    """Return True if value (or any nested dict key/value or sequence item) contains a NUL byte."""
+    if _depth > 32:
+        return False
+    if isinstance(value, str):
+        return "\x00" in value
+    if isinstance(value, (bytes, bytearray)):
+        return b"\x00" in value
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if contains_nul_byte(k, _depth=_depth + 1) or contains_nul_byte(v, _depth=_depth + 1):
+                return True
+        return False
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(contains_nul_byte(item, _depth=_depth + 1) for item in value)
+    return False
 
 
 _STOP = frozenset(
@@ -67,7 +85,9 @@ _COLS_R = (
 
 def _str(v: Any, max_len: int = 4096) -> Optional[str]:
     if isinstance(v, str):
-        s = v.replace("\x00", "").strip()
+        if "\x00" in v:
+            raise ToolError("Invalid input: NUL byte (\\x00) is not permitted.")
+        s = v.strip()
         if not s:
             return None
         if len(s) > max_len:
@@ -335,7 +355,7 @@ def _prop_limit(hi: int, dflt: int) -> Dict[str, Any]:
 
 
 class ToolRuntime:
-    """Executes all 16 Boresight tools against a bound Database + HybridSearchEngine + SubdomainStore."""
+    """Executes all 20 Boresight tools against a bound Database + HybridSearchEngine + SubdomainStore."""
 
     def __init__(
         self,
@@ -387,6 +407,8 @@ class ToolRuntime:
         args = arguments if isinstance(arguments, dict) else {}
         t0 = time.perf_counter()
         try:
+            if contains_nul_byte(args):
+                raise ToolError("Invalid tool arguments: NUL byte (\\x00) is not permitted.")
             out = tool.handler(self, args)
             if cancel_event is not None and cancel_event.is_set():
                 raise ToolError("Tool execution cancelled.")

@@ -42,6 +42,7 @@ from ..core.tools import (
     VALID_MCP_PROFILES,
     ToolError,
     ToolRuntime,
+    contains_nul_byte,
     tools_for_profile,
 )
 
@@ -824,6 +825,9 @@ def handle_rpc_message(
 
     req_id = msg.get("id")
 
+    if method != "tools/call" and contains_nul_byte(params):
+        return _fail(req_id, -32602, "Invalid params: NUL byte (\\x00) is not permitted.")
+
     if method == "initialize":
         asked = str(params.get("protocolVersion") or "")
         ver = asked if asked in VERSIONS else DEFAULT_PROTOCOL_VERSION
@@ -873,6 +877,8 @@ def handle_rpc_message(
     if method == "tools/call":
         if session_store is not None and session_store.is_cancelled(session_id, req_id):
             return _fail(req_id, -32800, "Request cancelled.")
+        if contains_nul_byte({k: v for k, v in params.items() if k != "arguments"}):
+            return _fail(req_id, -32602, "Invalid params: NUL byte (\\x00) is not permitted.")
         raw_name = str(params.get("name") or "")
         tool = rt.resolve_tool(raw_name)
         if not tool or tool.name not in active_names:
@@ -892,7 +898,10 @@ def handle_rpc_message(
                     f"API token lacks required 'write', 'private', or 'admin' scope for {tool.name}.",
                     data={"required_scope": "private", "http_status": 403},
                 )
-        arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        raw_arguments = params.get("arguments")
+        if raw_arguments is not None and not isinstance(raw_arguments, dict):
+            return _fail(req_id, -32602, "Invalid params: arguments must be a JSON object.")
+        arguments = raw_arguments if isinstance(raw_arguments, dict) else {}
         try:
             out = rt.execute(tool.name, arguments, caller=caller, record_audit=True)
             if session_store is not None:

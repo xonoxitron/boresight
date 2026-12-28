@@ -1,4 +1,4 @@
-# Boresight LoRA Fine-Tuning & ASMIE `.asml` Hot-Swap Cookbook (`v0.6.0`)
+# Boresight LoRA Fine-Tuning & ASMIE `.asml` Hot-Swap Cookbook (`v0.7.0`)
 
 This cookbook walks end-to-end from Boresight's **5-track, 61,572-record, zero-drift / `0.00%`-leakage ML trainset** to a fine-tuned domain LoRA adapter exported into ASMIE `v0.5.0`'s cryptographic **`.asml`** format and hot-swapped live at **`1.32 us/op`** with zero base-model copies.
 

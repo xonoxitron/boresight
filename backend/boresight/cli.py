@@ -3287,7 +3287,18 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args) or 0)
+    try:
+        return int(args.func(args) or 0)
+    except FileNotFoundError as exc:
+        msg = str(exc) or "Required file not found."
+        if "Boresight database not found" in msg:
+            sys.stderr.write(
+                f"Error: {msg}. Run `boresight init` (or `boresight pack import <pack>`), "
+                "pass `--db <path>`, or set `BORESIGHT_DB`.\n"
+            )
+        else:
+            sys.stderr.write(f"Error: {msg}\n")
+        return 1
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# Boresight: System Architecture Blueprint (`v0.6.0`)
+# Boresight: System Architecture Blueprint (`v0.7.0`)
 
 > **Product**: **Boresight** (formerly `cyber-asmie`): *"Every disclosed bug, zeroed to bare metal."*
 > **North Star**: A strictly stronger, faster, 100% local, 360° portable & embeddable offensive-security intelligence engine and 5-lens optical command deck, powered natively by **ASMIE v0.5.0** (ISO C99 + `x86_64-avx2-fma` / `aarch64-neon` / `rvv` assembly). Zero cloud LLMs, zero OAuth, zero runtime external network calls once corpora and models are synced.
@@ -7,13 +7,13 @@
 
 ## 1. How Boresight Elevates Beyond Static Lookup Copilots
 
-| Dimension | Static Lookup / Cloud Copilots | **Boresight (`v0.6.0`, 100% Local Engine)** |
+| Dimension | Static Lookup / Cloud Copilots | **Boresight (`v0.7.0`, 100% Local Engine)** |
 |---|---|---|
 | **Onboarding & Provisioning** | Complex manual weight downloads or cloud SaaS lock-in | **1-command `boresight init --embedder-only`** (~22 MiB MiniLM INT8 instant start) or `boresight init` (full verified SHA-256 ASMIE Q4_0 stack), Homebrew/Nix/POSIX/PowerShell installers, reusable GitHub Action (`action.yml`), hardened `pack import` (`PRAGMA trusted_schema = OFF`, zip-bomb/trigger/symlink rejection), and split `:ro` corpus + `BORESIGHT_STATE_DB` |
 | **Reasoning & Agency** | None: static SQL/FTS5 lookup only; relies on cloud Claude/ChatGPT via MCP | Native 100% local **ASMIE v0.5.0** ReAct analyst (`Qwen2.5-Coder-3B-Instruct Q4_0`, `33.44 tok/s` prefill / `11.61 tok/s` decode, **`439.5x` faster precomputed-bitset JSON FSM `0.115 ms/tok`**, multi-turn **`_RadixPrefixCache`** + disk `.aspx`, FIFO `_ContextPool` with `50.1 ms` cancel, `1.32 us` hot-swap `.asml` LoRA slot, Linux `seccomp-bpf` + Landlock sandbox, nonce prompt-injection fencing (`30/30` red-team defended), and rotatable `HMAC-SHA256` receipt keyring) |
 | **Retrieval v4, C99 SIMD & Graph** | Keyword-only SQLite FTS5 or 144 MB FP32 caches | **Retrieval v4 + Native C99 AVX2/AVX-512 VNNI/NEON Int8 SIMD Kernel (`29.04 MB` 4-scope RAM, `5.0x` cut, `3.81 ms` dense score) + `28,378` `entity_links` Graph**: **`100%` Exact-ID Hit@1 (`9/9`, `16.0 ms`)**, **`0.9675` `scope='all'` MRR@10** (`96.0%` Hit@1, `41.35 ms` p50, **`3.3x` faster** vs `v0.3.0`), **`100%` NL Hit@5 (`0.9833` MRR)**, **`1.00` Acronym P@10**, zero operational cache thrashing (`data_version()` `0.014 ms`) |
 | **First-Class Workflows** | Fragmented scripts & manual triage | **`boresight hunt`**, **`boresight enrich --baseline --fail-on-new`** (Nuclei, Burp, SARIF, Nmap, SBOM, `ebpf-sentinel`, `metamorph`, `bulkhead`, `caplock` -> exit `2` CI gate), **`boresight diff`**, **`boresight triage --template h1\|bugcrowd\|intigriti\|jira\|ghsa`** (deterministic without LLM), **`boresight export`** (6 suite targets), `engagement`, `doc`, `receipts`, `session`, and `backup`/`restore` |
-| **360° Portability & Protocols** | Tied to cloud web stacks, Google OAuth, Google Fonts, and remote fetches | **Single self-contained portable `.db` file** usable via **5 surfaces**: in-process Python SDK (`BoresightKB` + `AsyncBoresightKB`), **MCP `2025-06-18` (16 Tools + `outputSchema` + 5 Resources + SSE progress + sessions)**, **OpenAI `/v1/*` + Ollama `/api/*` + Anthropic `/v1/messages` with incremental streaming tool calling**, **CLI**, and **`392 MiB` (`532/532` SHA-256) Portable Pack** (`ARAG v1` readable from Rust `2.04 ms`, C99 `3.43 ms`, Go `7.98 ms`, Node `14.47 ms`) |
+| **360° Portability & Protocols** | Tied to cloud web stacks, Google OAuth, Google Fonts, and remote fetches | **Single self-contained portable `.db` file** usable via **5 surfaces**: in-process Python SDK (`BoresightKB` + `AsyncBoresightKB`), **MCP `2025-11-25` (20 Tools [`--profile core|full`] + `outputSchema` + 5 Resources + SSE progress + sessions)**, **OpenAI `/v1/*` + Ollama `/api/*` + Anthropic `/v1/messages` with incremental streaming tool calling**, **CLI**, and **`392 MiB` (`532/532` SHA-256) Portable Pack** (`ARAG v1` readable from Rust `2.04 ms`, C99 `3.43 ms`, Go `7.98 ms`, Node `14.47 ms`) |
 | **Interactive Command Deck & UX** | Static single-view lookup dial | **WCAG 2.1 AA 5-Lens Precision Optical Command Deck** (O(1) `SpatialGrid`, `Shift+Drag` lasso, `-50.9%` main bundle split, accessible Table Views, zero mobile/tablet overflow) + bidirectional URL deep-linking + `/enrich` Policy Gate & Baseline Diff + `/workspace` Engagements + `/triage` FIRST CVSS 3.1 calculator + Dark Obsidian & Light Archival Vellum themes |
 
 ---
@@ -83,7 +83,7 @@ All specs below are empirically verified on the target machine (Ubuntu 24.04.5 L
 
 | Parameter | Verified Canonical Value | Rationale |
 |---|---|---|
-| **Shared Library** | `asmie/build/libasmie.so` (`v0.4.0`, 114 exported symbols; cross-platform `.so` / `.dylib` / `.dll` resolution in `config.py`) | Built CMake Release + Ninja, 8/8 CTest suites PASS, `mcp_server`/`agent_tool_calling`/`local_rag` selftests PASS. |
+| **Shared Library** | `asmie/build/libasmie.so` (`v0.5.0`, 161 declared / 157 live exported symbols; cross-platform `.so` / `.dylib` / `.dll` resolution in `config.py`) | Built CMake Release + Ninja, CTest suites PASS, `AsmieTokIndex` / `AsmieGrammarCache` / `AsmieRadixCache` v5 C-ABI active. |
 | **Python Binding** | `asmie/bindings/python/asmie.py` (`BORESIGHT_ASMIE_LIB` / `ASMIE_LIB_PATH`) | Zero-pip `ctypes` binding (`AsmieModel`, `AsmieContext`, `AsmieGrammar`, `AsmieLora`, `sha256_hex`, `hmac_sha256`). |
 | **Host ISA Backend** | `x86_64-avx2-fma` + `x86_64-avx2-frontier` (`isa_mask=0x00000000000000ff`) | Auto-dispatched at runtime via CPUID. |
 | **Provisioned LLM** | `data/models/llm/qwen2.5-coder-3b-instruct-q4_0.gguf` (`1.86 GiB`) | SHA-256: `282085f05511706c7b59b32ccabfc452f214771076298c29183e595c576417e0`. `Q4_0` unlocks ASMIE's AVX2 **tiled prefill GEMM (`gemm_tiled_q4_0_q8_0`)** and **fused Gate+Up SwiGLU** across all 253 quantized weight matrices. |
@@ -142,10 +142,10 @@ boresight/
 │   ├── BRANDING.md                     # Brand identity, collision audit, visual tokens
 │   ├── BRAND_AND_SEO.md                # Asset inventory, dark/light palettes, GitHub SEO kit
 │   └── VERIFICATION.md                 # Independent end-to-end & deep QA verification report
-├── pyproject.toml                      # Python 3.12 packaging & `boresight` CLI entry point (`v0.6.0`)
+├── pyproject.toml                      # Python 3.12 packaging & `boresight` CLI entry point (`v0.7.0`)
 ├── backend/
 │   └── boresight/
-│       ├── __init__.py                 # Package metadata & version (`0.6.0`)
+│       ├── __init__.py                 # Package metadata & version (`0.7.0`)
 │       ├── config.py                   # BORESIGHT_* env vars (incl. BORESIGHT_READONLY), cross-platform ASMIE lib resolution
 │       ├── models.py                   # Verified HF model registry (`full`, `embedder-only`, `bge`, `all`), resumable SHA-256 pull
 │       ├── main.py                     # FastAPI app factory, pure ASGI CSP + Bearer/x-api-key middleware, lifespan, SPA mount
@@ -364,25 +364,25 @@ Served as a 100% offline static Vite/React/TS SPA (`frontend/dist/`) with self-h
 
 ## 9. Unified 8-Pillar `xonoxitron` Cybersecurity Suite
 
-**`🎯 BORESIGHT`** serves as Pillar 0B (Offline Threat-Intel, Recon, Int8 Vector Retrieval & SARIF/SBOM/OCSF Enrich Plane) inside the Unified 8-Pillar `xonoxitron` Cybersecurity Suite. Every repository runs 100% standalone on Day 1 (offline-capable, zero mandatory SaaS). `⚡ ASMIE` (`v0.5.0`), `🎯 BORESIGHT` (`v0.6.0`), and `💀 METAMORPH` (`v3.2.0`) operate strictly outside the zero-LLM deterministic Rust defense TCB (`🔥 IRONFORGE`, `🏗️ CAISSON`, `🔐 CAPLOCK`, `⚓ BULKHEAD`, `🧱 SHEARWALL`), and `METAMORPH` never signs production `IntentSeal/v1` specs (`NO_AI_AUTHORED_SPECS`). See the [8-Pillar Dream Team Synergy Playbooks](https://github.com/xonoxitron/shearwall/blob/main/docs/DREAM_TEAM_PLAYBOOKS.md) for 6 ready-to-run cross-repo architectures:
+**`🎯 BORESIGHT`** serves as Pillar 0B (Offline Threat-Intel, Recon, Int8 Vector Retrieval & SARIF/SBOM/OCSF Enrich Plane) inside the Unified 8-Pillar `xonoxitron` Cybersecurity Suite. Every repository runs 100% standalone on Day 1 (offline-capable, zero mandatory SaaS). `⚡ ASMIE` (`v0.5.0`), `🎯 BORESIGHT` (`v0.7.0`), and `💀 METAMORPH` (`v3.4.0`) operate strictly outside the zero-LLM deterministic Rust defense TCB (`🔥 IRONFORGE`, `🏗️ CAISSON`, `🔐 CAPLOCK`, `⚓ BULKHEAD`, `🧱 SHEARWALL`), and `METAMORPH` never signs production `IntentSeal/v1` specs (`NO_AI_AUTHORED_SPECS`). See the [8-Pillar Dream Team Synergy Playbooks](https://github.com/xonoxitron/shearwall/blob/main/docs/DREAM_TEAM_PLAYBOOKS.md) for 6 ready-to-run cross-repo architectures:
 
 ```mermaid
 flowchart TB
     subgraph AI_OFF["Local AI Substrate, Offline Intel & Authorized Offense (Outside Zero-LLM Defense TCB)"]
         AS["⚡ ASMIE (v0.5.0, MIT) - Bare-Metal Assembly/C99 LLM Inference Engine (2.9 KB MCU to 671B MoE)"]
-        BS["🎯 BORESIGHT (v0.6.0, MIT) - Offline Threat Intel, Int8 Vector Search & SARIF/SBOM/OCSF Enricher"]
-        MM["💀 METAMORPH (v3.2.0, Apache-2.0) - Autonomous Zero-Day Research & PoV Factory"]
+        BS["🎯 BORESIGHT (v0.7.0, MIT) - Offline Threat Intel, Int8 Vector Search & SARIF/SBOM/OCSF Enricher"]
+        MM["💀 METAMORPH (v3.4.0, Apache-2.0) - Autonomous Zero-Day Research & PoV Factory"]
     end
 
     subgraph BUILD["Pre-Deploy & Out-of-Band Defense Synthesis (0% Runtime Tax, 0 Runtime LLMs)"]
-        IF["🔥 IRONFORGE (v0.4.0, Apache-2.0) - TR39/MCP context.lock, Datalog SBM/v1 & ProofLock Foundry"]
-        CS["🏗️ CAISSON (v0.1.1, Apache-2.0) - Watertight LangSec Parser & Wasm Sandbox Foundry (.bee & C7 WASI)"]
+        IF["🔥 IRONFORGE (v0.5.0, Apache-2.0) - TR39/MCP context.lock, Datalog SBM/v1 & ProofLock Foundry"]
+        CS["🏗️ CAISSON (v0.2.0, Apache-2.0) - Watertight LangSec Parser & Wasm Sandbox Foundry (.bee & C7 WASI)"]
     end
 
     subgraph RUNTIME["Deterministic Runtime Defense & Hardening Planes (0 Runtime LLMs, 0 Ring-0 Kmods)"]
-        CL["🔐 CAPLOCK (v0.4.0, Apache-2.0) - Cross-OS L7 Biscuit Proxy, FIDES Taint & Keyless LLM/MCP Broker"]
-        BH["⚓ BULKHEAD (v0.4.0, Apache-2.0) - Linux eBPF CO-RE Flight Recorder, Dinic Min-Cut & RAM-KEV"]
-        SW["🧱 SHEARWALL (v0.1.0, Apache-2.0) - Silicon-to-Supercluster Dynamic Hardening, Probe & 55-Reg Oracle"]
+        CL["🔐 CAPLOCK (v0.5.0, Apache-2.0) - Cross-OS L7 Biscuit Proxy, FIDES Taint & Keyless LLM/MCP Broker"]
+        BH["⚓ BULKHEAD (v0.5.0, Apache-2.0) - Linux eBPF CO-RE Flight Recorder, Dinic Min-Cut & RAM-KEV"]
+        SW["🧱 SHEARWALL (v0.2.0, Apache-2.0) - Silicon-to-Supercluster Dynamic Hardening, Probe & 55-Reg Oracle"]
     end
 
     OP["Out-of-Band Human Quorum (FIDO2 / RFC 9591 FROST 2-of-3 IntentSeal/v1)"]

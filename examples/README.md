@@ -1,6 +1,6 @@
 # Boresight Examples: Interactive Use-Case Matrix (65 Files Across 10 Tracks)
 
-Boresight (`v0.6.0`) ships **65 runnable scripts, IDE MCP configs, polyglot C99/Go/Rust/Node.js consumers, OpenAI/Anthropic/Ollama tool-calling & MCP Resources clients, scanner & `xonoxitron` ecosystem bridges, reusable GitHub Action workflow, ML training recipes, and bare-metal ASMIE `v0.5.0` benchmarks** across 10 directories (`01_` through `10_`), plus a 1-command offline smoke runner ([`run_all_smoke.sh`](run_all_smoke.sh)).
+Boresight (`v0.7.0`) ships **65 runnable scripts, IDE MCP configs, polyglot C99/Go/Rust/Node.js consumers, OpenAI/Anthropic/Ollama tool-calling & MCP Resources clients, scanner & `xonoxitron` ecosystem bridges, reusable GitHub Action workflow, ML training recipes, and bare-metal ASMIE `v0.5.0` benchmarks** across 10 directories (`01_` through `10_`), plus a 1-command offline smoke runner ([`run_all_smoke.sh`](run_all_smoke.sh)).
 
 Every default smoke script runs **100% offline (`BORESIGHT_OFFLINE=1`)** and leaves `data/boresight.db` completely untouched (`readonly=True` or isolated `/tmp` WAL-safe backups).
 
@@ -160,4 +160,4 @@ Or via the root `Makefile`: `make test-examples`.
 - [`10_broad_compatibility/05_xonoxitron_ecosystem_bridge.py`](10_broad_compatibility/05_xonoxitron_ecosystem_bridge.py) : Offline `kb.hunt_target()` bridge generating schema-validated `metamorph` JSON, `bounty-report-studio` JSON+Markdown & `ebpf-sentinel` YAML (`docs/schemas/*.v1.json`)
 - [`10_broad_compatibility/06_docker_and_ci_quickstart.sh`](10_broad_compatibility/06_docker_and_ci_quickstart.sh) : Audits Dockerfile/Compose/Kubernetes/systemd hardening invariants + runs headless offline CLI & SDK smoke checks
 - [`10_broad_compatibility/07_tool_calling_and_mcp_resources.py`](10_broad_compatibility/07_tool_calling_and_mcp_resources.py) : Verifies `v0.3.0` OpenAI/Anthropic/Ollama tool calling, Anthropic `/v1/messages/count_tokens`, MCP `resources/*`, `/api/v1/hunt`, and `/api/v1/enrich` (5 formats + XXE guard)
-- [`10_broad_compatibility/github_action_enrich_sarif.yml`](10_broad_compatibility/github_action_enrich_sarif.yml) : Reusable GitHub Actions consumer workflow wiring `xonoxitron/boresight@v0.6.0` (`action.yml`) to offline SBOM/scanner enrichment & SARIF Code Scanning upload
+- [`10_broad_compatibility/github_action_enrich_sarif.yml`](10_broad_compatibility/github_action_enrich_sarif.yml) : Reusable GitHub Actions consumer workflow wiring `xonoxitron/boresight@v0.7.0` (`action.yml`) to offline SBOM/scanner enrichment & SARIF Code Scanning upload

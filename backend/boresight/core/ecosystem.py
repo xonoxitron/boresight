@@ -509,39 +509,114 @@ def build_bounty_report_studio_draft(
         limit=2,
     ).get("results", [])
 
-    bounties = sorted(int(round(float(r["bounty_usd"]))) for r in h1_hits if r.get("bounty_usd"))
+    def _sorted_quantile(vals: Sequence[int], q: float) -> int:
+        if len(vals) == 1:
+            return int(vals[0])
+        pos = q * (len(vals) - 1)
+        lo = int(pos)
+        hi = min(lo + 1, len(vals) - 1)
+        frac = pos - lo
+        return int(round(vals[lo] + frac * (vals[hi] - vals[lo])))
+
+    def _pos_int(val: Any) -> Optional[int]:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            n = int(round(float(val)))
+        except (TypeError, ValueError):
+            return None
+        return n if n > 0 else None
+
+    bounties = sorted(
+        n for n in (_pos_int(r.get("bounty_usd")) for r in h1_hits) if n is not None
+    )
     hunt_sum = hunt.get("summary") or {}
     quartiles = hunt_sum.get("payout_quartiles_usd") or hunt.get("payout_quartiles") or {}
-    median_bounty = (
-        bounties[len(bounties) // 2]
-        if bounties
-        else (int(quartiles["median"]) if quartiles.get("median") else None)
-    )
-    max_bounty = (
-        bounties[-1]
-        if bounties
-        else (int(quartiles["max"]) if quartiles.get("max") else None)
-    )
-    p25_bounty = (
-        int(quartiles["p25"])
-        if quartiles.get("p25")
-        else (bounties[len(bounties) // 4] if bounties else None)
-    )
-    p75_bounty = (
-        int(quartiles["p75"])
-        if quartiles.get("p75")
-        else (bounties[(3 * len(bounties)) // 4] if bounties else None)
+    q_p25 = _pos_int(quartiles.get("p25"))
+    q_med = _pos_int(quartiles.get("median"))
+    q_p75 = _pos_int(quartiles.get("p75"))
+    q_max = _pos_int(quartiles.get("max"))
+    has_coherent_quartiles = (
+        q_p25 is not None
+        and q_med is not None
+        and q_p75 is not None
+        and q_max is not None
+        and q_p25 <= q_med <= q_p75 <= q_max
     )
 
-    cwe_label = str(cwe_hits[0]["title"]) if cwe_hits else clean_class
-    cwe_codes = _CWE_ID_RE.findall(f"{cwe_label} {clean_scenario}")
-    cdef = taxonomy_mod.class_of(clean_class)
-    if cwe_codes:
-        cwe_code = cwe_codes[0].upper()
+    # Always compute (p25, median, p75, max) from ONE single distribution so p25 <= median <= p75 <= max.
+    if bounties and (len(bounties) >= 4 or not has_coherent_quartiles):
+        p25_bounty: Optional[int] = _sorted_quantile(bounties, 0.25)
+        median_bounty: Optional[int] = _sorted_quantile(bounties, 0.50)
+        p75_bounty: Optional[int] = _sorted_quantile(bounties, 0.75)
+        max_bounty: Optional[int] = bounties[-1]
+    elif has_coherent_quartiles:
+        p25_bounty = q_p25
+        median_bounty = q_med
+        p75_bounty = q_p75
+        max_bounty = q_max
     else:
-        cwe_fn = getattr(taxonomy_mod, "cwe_for_weakness", None)
+        q_vals = sorted(v for v in (q_p25, q_med, q_p75, q_max) if v is not None)
+        if q_vals:
+            p25_bounty = _sorted_quantile(q_vals, 0.25)
+            median_bounty = _sorted_quantile(q_vals, 0.50)
+            p75_bounty = _sorted_quantile(q_vals, 0.75)
+            max_bounty = q_vals[-1]
+        else:
+            p25_bounty = None
+            median_bounty = None
+            p75_bounty = None
+            max_bounty = None
+
+    cdef = taxonomy_mod.class_of(clean_class)
+    cwe_fn = getattr(taxonomy_mod, "cwe_for_weakness", None)
+    class_for_cwe_fn = getattr(taxonomy_mod, "class_for_cwe", None)
+    explicit_class_cwes = _CWE_ID_RE.findall(clean_class)
+
+    cwe_code: Optional[str] = None
+    cwe_label: str = cdef.name if cdef.id != taxonomy_mod.OTHER.id else clean_class
+
+    if explicit_class_cwes:
+        cwe_code = explicit_class_cwes[0].upper()
+        for hit in cwe_hits:
+            htitle = str(hit.get("title") or "")
+            if cwe_code in htitle.upper():
+                cwe_label = htitle
+                break
+    else:
+        # Only accept a MITRE-CWE search hit if it matches the requested vuln_class taxonomy.
+        for hit in cwe_hits:
+            htitle = str(hit.get("title") or "")
+            found = _CWE_ID_RE.findall(htitle)
+            if not found:
+                continue
+            cand = found[0].upper()
+            if cdef.id == taxonomy_mod.OTHER.id:
+                cwe_code = cand
+                cwe_label = htitle
+                break
+            if callable(class_for_cwe_fn) and class_for_cwe_fn(cand) == cdef.id:
+                cwe_code = cand
+                cwe_label = htitle
+                break
+
+    if not cwe_code:
+        for cand_raw in _CWE_ID_RE.findall(clean_scenario):
+            cand = cand_raw.upper()
+            if cdef.id == taxonomy_mod.OTHER.id or (
+                callable(class_for_cwe_fn) and class_for_cwe_fn(cand) == cdef.id
+            ):
+                cwe_code = cand
+                break
+
+    if not cwe_code:
         mapped = str(cwe_fn(clean_class) or "") if callable(cwe_fn) else ""
-        cwe_code = mapped if re.match(r"^CWE-[0-9]+$", mapped) else _CLASS_DEFAULT_CWE.get(cdef.id, "CWE-200")
+        if re.match(r"^CWE-[0-9]+$", mapped):
+            cwe_code = mapped
+        else:
+            cwe_code = _CLASS_DEFAULT_CWE.get(cdef.id, "CWE-200")
+        if cdef.id != taxonomy_mod.OTHER.id:
+            cwe_label = cdef.name
 
     inferred_cve_scores: List[float] = list(cve_scores or [])
     if not inferred_cve_scores:

@@ -166,7 +166,7 @@ with BoresightKB("data/boresight.db", readonly=True) as kb:
 .venv/bin/boresight search "JWT algorithm confusion" --scope all --mode hybrid --format jsonl
 .venv/bin/boresight search "webshell detection" --scope techniques --source SigmaHQ --format md
 
-# Grounded local ASMIE v0.4.0 Q&A (cites #report_id inline)
+# Grounded local ASMIE v0.5.0 Q&A (cites #report_id inline)
 .venv/bin/boresight ask "Summarize top GitLab SSRF bypass techniques." --program GitLab --format json
 
 # Private notes, engagements, sessions, receipts, ecosystem export, backup/restore & shell completion
@@ -185,7 +185,7 @@ with BoresightKB("data/boresight.db", readonly=True) as kb:
 
 ---
 
-## 5. Direct ASMIE v0.4.0 Bare-Metal Rules (When Using `libasmie.so` Directly)
+## 5. Direct ASMIE v0.5.0 Bare-Metal Rules (When Using `libasmie.so` Directly)
 
 If invoking `asmie/bindings/python/asmie.py` directly on `data/models/llm/qwen2.5-coder-3b-instruct-q4_0.gguf`:
 1. **Never** call `ctx.generate(str)` or `model.tokenize(str)` (4.76 s slow C linear scan on 151K vocab). Encode via HF Rust `tokenizers` (`qwen2.5-coder-3b-instruct.tokenizer.json`, `0.64 ms`) and call `ctx.generate_tokens(ids, stop_token_id=151645)`.

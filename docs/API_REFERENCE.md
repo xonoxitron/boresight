@@ -1,9 +1,9 @@
-# Boresight API & SDK Reference (`v0.6.0`)
+# Boresight API & SDK Reference (`v0.7.0`)
 
 Boresight exposes five offline-first programmatic surfaces over a single local SQLite + Int8 vector knowledge base (`BORESIGHT_OFFLINE=1` default, loopback `127.0.0.1:8787`):
 
 1. **REST v1 & Command Deck APIs (`/api/v1/*`, `/api/*`, `/healthz`, `/readyz`, `/metrics`)**
-2. **Dual MCP Server (Stdio `boresight mcp-stdio` & Streamable HTTP `POST /api/mcp`, 16 Tools + 5 `boresight://*` Resources)**
+2. **Dual MCP Server (Stdio `boresight mcp-stdio` & Streamable HTTP `POST /api/mcp`, 20 Tools [`--profile full|core`] + 5 `boresight://*` Resources)**
 3. **OpenAI-Compatible API (`/v1/models`, `/v1/chat/completions`, `/v1/embeddings`)**
 4. **Ollama-Compatible API (`/api/version`, `/api/tags`, `/api/ps`, `/api/show`, `/api/embed`, `/api/embeddings`, `/api/generate`, `/api/chat`)**
 5. **Anthropic Messages API (`/v1/messages`, `/v1/messages/count_tokens`) & In-Process Python SDK (`BoresightKB`)**

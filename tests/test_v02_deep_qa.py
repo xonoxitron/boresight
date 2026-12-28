@@ -758,8 +758,8 @@ def test_adversarial_fts5_sqli_fuzzing_zero_500s(api_client: TestClient, live_kb
             try:
                 fn()
             except (ToolError, ValueError):
-                # Allowed only for validation rejection (empty/whitespace or >4096 overflow)
-                assert not payload.replace("\x00", "").strip() or len(payload) > 4096, (
+                # Allowed for validation rejection (empty/whitespace, prohibited NUL byte, or >4096 overflow)
+                assert not payload.replace("\x00", "").strip() or "\x00" in payload or len(payload) > 4096, (
                     f"Unexpected ToolError/ValueError on valid-length payload {payload[:40]!r}"
                 )
 
