@@ -32,7 +32,8 @@
   <a href="#360-embeddability"><strong>360° Embeddability</strong></a> ·
   <a href="#empirical-benchmarks"><strong>Benchmarks</strong></a> ·
   <a href="#exhaustive-examples-matrix"><strong>Examples</strong></a> ·
-  <a href="#unified-7-tool-xonoxitron-cybersecurity-suite"><strong>Suite</strong></a> ·
+  <a href="#unified-9-pillar-xonoxitron-cybersecurity-suite"><strong>9-Pillar Suite</strong></a> ·
+  <a href="https://github.com/xonoxitron/shearwall/blob/main/docs/DREAM_TEAM_PLAYBOOKS.md"><strong>Dream Team Playbooks</strong></a> ·
   <a href="llms.txt"><strong>llms.txt</strong></a>
 </p>
 
@@ -416,70 +417,77 @@ See the master use-case decision matrix in [`examples/README.md`](examples/READM
 
 ---
 
-## Unified 7-Tool `xonoxitron` Cybersecurity Suite
+## Unified 9-Pillar `xonoxitron` Cybersecurity Suite
 
-All seven repositories run **100% standalone** on Day 1 (offline-capable, zero mandatory SaaS) and compose seamlessly across the full AI inference, threat-intelligence, authorized offense, build, LangSec foundry, L7 capability, and Linux eBPF containment lifecycle over open wire contracts (`xonoxitron.metamorph.prior-art.v1`, `xonoxitron.caisson.pov-seed.v1`, `IntentSeal/v1`, `BuildTrustBundle/v1`, 16B `X-Caplock-Lineage`, `KillSignal/v1`, `ContainmentTrigger/v1`, `BeeShieldManifest`/`.bee`, `CaissonDeclassifierManifest/v1`, OCSF `ObservedEdgeV1`, OASIS SARIF 2.1.0, and CycloneDX 1.6). `ASMIE`, `BORESIGHT`, and `METAMORPH` operate strictly **outside** the deterministic zero-LLM Rust security TCB (`IRONFORGE`, `CAISSON`, `CAPLOCK`, `BULKHEAD`), and `METAMORPH` never signs production `IntentSeal/v1` specs (`NO_AI_AUTHORED_SPECS`):
+**`🎯 BORESIGHT`** is **Pillar 0B** of Matteo Pisani's (`@xonoxitron`) Unified 9-Pillar Cybersecurity Suite. All nine repositories run **100% standalone** on Day 1 (offline-capable, zero mandatory SaaS) and compose seamlessly across the full AI inference, threat-intelligence, authorized offense, disclosure, build, LangSec foundry, L7 capability, Linux eBPF containment, and Silicon-to-Supercluster hardening lifecycle over open wire contracts (`xonoxitron.metamorph.prior-art.v1`, `xonoxitron.caisson.pov-seed.v1`, `IntentSeal/v1`, `BuildTrustBundle/v1`, 16B `X-Caplock-Lineage`, `KillSignal/v1`, `ContainmentTrigger/v1`, `BeeShieldManifest`/`.bee`, `CaissonDeclassifierManifest/v1`, OCSF `ObservedEdgeV1`, OASIS SARIF 2.1.0, `shearwall.snapshot/v1`, and CycloneDX 1.6). `ASMIE`, `BORESIGHT`, `METAMORPH`, and `BOUNTY-REPORT-STUDIO` operate strictly **outside** the deterministic zero-LLM Rust security TCB (`IRONFORGE`, `CAISSON`, `CAPLOCK`, `BULKHEAD`, `SHEARWALL`), and `METAMORPH` never signs production `IntentSeal/v1` specs (`NO_AI_AUTHORED_SPECS`):
 
 ```mermaid
 flowchart TB
-    subgraph AI_OFF["Local AI Substrate, Offline Intel & Authorized Offense (Outside Zero-LLM Defense TCB)"]
-        AS["ASMIE (v0.4.1, MIT) - Bare-Metal Assembly/C99 LLM Substrate (2.9KB MCU to 671B MoE, :11434 Sidecar)"]
-        BS["BORESIGHT (v0.6.0, MIT) - Offline Threat Intel, Recon, Int8 Vectors & SARIF/SBOM/OCSF Enricher"]
-        MM["METAMORPH (v3.2.0, Apache-2.0) - Autonomous Zero-Day Research, Variant Hunting & PoV Factory"]
+    subgraph AI_OFF["Local AI Substrate, Offline Intel, Authorized Offense & Disclosure (Outside Zero-LLM Defense TCB)"]
+        AS["⚡ ASMIE (v0.5.0, MIT) - Bare-Metal Assembly/C99 LLM Inference Engine (2.9 KB MCU to 671B MoE)"]
+        BS["🎯 BORESIGHT (v0.6.0, MIT) - Offline Threat Intel, Int8 Vector Search & SARIF/SBOM/OCSF Enricher"]
+        MM["💀 METAMORPH (v3.2.0, Apache-2.0) - Autonomous Zero-Day Research & PoV Factory"]
+        BRS["🛡️ BOUNTY-REPORT-STUDIO (v1.3.0, MIT) - Zero-Dep Offline Bug Bounty & Disclosure Workbench"]
     end
 
     subgraph BUILD["Pre-Deploy & Out-of-Band Defense Synthesis (0% Runtime Tax, 0 Runtime LLMs)"]
-        IF["IRONFORGE (v0.4.0, Apache-2.0) - TR39/MCP context.lock, N-PR Datalog SBM/v1, ProofLock, BuildTrustBundle/v1"]
-        CS["CAISSON (v0.1.0, Apache-2.0) - Dual-Lineage LangSec Foundry (Jailed FTLC + Clang-WASI, .bee & C7 WASI)"]
+        IF["🔥 IRONFORGE (v0.4.0, Apache-2.0) - TR39/MCP context.lock, Datalog SBM/v1 & ProofLock Foundry"]
+        CS["🏗️ CAISSON (v0.1.1, Apache-2.0) - Watertight LangSec Parser & Wasm Sandbox Foundry (.bee & C7 WASI)"]
     end
 
-    subgraph RUNTIME["Deterministic Runtime Defense Planes (0 Runtime LLMs, 0 Ring-0 Kmods)"]
-        CL["CAPLOCK (v0.4.0, Apache-2.0) - Cross-OS L7 Biscuit, FIDES (C,I) Taint, C7 Declassifiers, <50ms Epoch Kill"]
-        BH["BULKHEAD (v0.4.0, Apache-2.0) - Linux eBPF CO-RE Flight Recorder, Airlock Min-Cut, RAM-KEV, .bee Watchdog"]
+    subgraph RUNTIME["Deterministic Runtime Defense & Hardening Planes (0 Runtime LLMs, 0 Ring-0 Kmods)"]
+        CL["🔐 CAPLOCK (v0.4.0, Apache-2.0) - Cross-OS L7 Biscuit Proxy, FIDES Taint & Keyless LLM/MCP Broker"]
+        BH["⚓ BULKHEAD (v0.4.0, Apache-2.0) - Linux eBPF CO-RE Flight Recorder, Dinic Min-Cut & RAM-KEV"]
+        SW["🧱 SHEARWALL (v0.1.0, Apache-2.0) - Silicon-to-Supercluster Dynamic Hardening, Probe & 55-Reg Oracle"]
     end
 
-    OP["Human Quorum (Out-of-Band FIDO2 / RFC 9591 FROST IntentSeal/v1)"]
+    OP["Out-of-Band Human Quorum (FIDO2 / RFC 9591 FROST 2-of-3 IntentSeal/v1)"]
 
-    AS -->|"Embedded libasmie Submodule (ASPX Prefix, LoRA)"| BS
+    AS -->|"Native Submodule & Air-Gapped Sidecar (:11434)"| BS
     AS -->|"Air-Gapped Local Sidecar (:11434)"| MM
     BS <-->|"xonoxitron.metamorph.prior-art.v1"| MM
+    BS -->|"KEV-Enriched SARIF 2.1.0"| BRS
+    MM -->|"OASIS SARIF 2.1.0 Findings"| IF
+    MM -->|"Untrusted PoV Seed (xonoxitron.caisson.pov-seed.v1)"| CS
     BS -->|"Curated CTI Packs & SARIF/SBOM Enrich"| IF
     BS -->|"CVE/KEV & Bypass PoV Seeds"| CS
     BS -->|"Offline KEV Catalog & OCSF Enrich"| BH
-    BS -.->|"Offline MCP 2025-06-18 (Pinned behind Proxy)"| CL
-    MM -->|"OASIS SARIF 2.1.0 Findings"| IF
-    MM -->|"Untrusted PoV Seed (xonoxitron.caisson.pov-seed.v1)"| CS
-    CL -.->|"Zero-Trust L7 Broker & FIDES Sandboxing"| AS
-    CL -.->|"L7 Broker & FIDES Sandboxing"| MM
-    MM -.->|"Authorized Purple-Team Chains & Stage H Detections"| BH
+    SW -->|"SARIF 2.1.0 Posture Findings"| BS
 
     OP -->|"IntentSeal/v1 (NO_AI_AUTHORED_SPECS)"| IF
     OP -->|"IntentSeal/v1 (FROST 2-of-3 Quorum)"| CS
     OP -->|"IntentSeal/v1 (Hop-0 Mandate & Policy)"| CL
+    OP -->|"IntentSeal/v1 (Silicon eFuse / SL5 Locks)"| SW
 
-    CS -->|"SBM/v1 + FormalCertificateV1 + CycloneDX 1.6 + SARIF"| IF
+    SW -->|"ironforge.toml / caplock.toml / bulkhead-hardening.toml"| IF
+    SW -->|"Starter LangSec .csn Guards"| CS
+    SW -->|"caplock.toml & T4 Landlock Profiles"| CL
+    SW -->|"eBPF-Safe KSPP & CAP_BPF Scoping"| BH
+    CS -->|"SBM/v1 + FormalCertificateV1 + CycloneDX 1.6"| IF
     IF -->|"BuildTrustBundle/v1 (Pinned MCP & C7 WASI Roots)"| CL
     IF -->|"BuildTrustBundle/v1 (ELF Build-IDs, Edges, KEV Map)"| BH
     CS -->|"Signed C7 Zero-Import WASI Declassifiers"| CL
     CS -->|"Signed EnvoyWasm .bee Capsules (ttl<=14d)"| BH
-
-    CL -->|"16B X-Caplock-Lineage + ContainmentTrigger/v1"| BH
-    BH -->|"KillSignal/v1 (<50ms EpochTree Subtree Revoke)"| CL
-    BH -->|"OCSF ObservedEdgeV1 & Sanitized Reproducers"| IF
+    CL <-->|"16B X-Caplock-Lineage / KillSignal/v1 / ContainmentTrigger/v1"| BH
+    BH -->|"OCSF ObservedEdgeV1 & EuCraIncidentBundleV1"| IF
     BH -->|"Signed EuCraIncidentBundleV1 + Reproducer"| CS
 ```
 
-| Pillar | Repository | Version & License | Plane | Core Role |
-| :-: | :--- | :---: | :--- | :--- |
-| **0A** | ⚡ [**`xonoxitron/asmie`**](https://github.com/xonoxitron/asmie) | `v0.4.1` · MIT | Bare-Metal Local AI Inference Substrate | Pure multi-ISA assembly + freestanding ISO C99 LLM engine (`2.9 KB` Nano-MCU to `671B+` MoE, `2.39x` OpenBLAS, TurboQuant KV, MXFP4, DeltaNet, `.asml` LoRA, `ASPX` prefix, OpenAI/Ollama `:11434` sidecar, MCP `2025-06-18`, Linux sandbox, 6 zero-dep SDKs). Strictly outside the zero-LLM defense TCB; powers `BORESIGHT` submodule & air-gapped `METAMORPH`. |
-| **0B** | 🎯 [**`xonoxitron/boresight`**](https://github.com/xonoxitron/boresight) *(this repository)* | `v0.6.0` · MIT | Offline Threat-Intel, Recon & Enrich Plane | 100% local offline threat-intel, recon, Int8 vector retrieval & SARIF/SBOM/OCSF enricher powered natively by `ASMIE` (`15,316` H1 reports, `11` feeds, `6,354` CVEs, `1,863` KEV, `74,840` Int8 `ARAG v1` vectors, MCP `2025-06-18`, KEV/CTI/PoV seed & `xonoxitron.metamorph.prior-art.v1` exporter). |
-| **0C** | 💀 [**`xonoxitron/metamorph`**](https://github.com/xonoxitron/metamorph) | `v3.2.0` · Apache-2.0 | Autonomous Zero-Day Research & PoV Factory | 9-stage differential vulnerability-research, variant-hunting & authorized red/purple-team PoV factory (`M->H`, 16 fail-closed gates, 33 playbooks + `index.json`, PoC quarantine/lint, CVE 5.1 / CVSS 4.0 dossiers, 47-kind agent-trap bypass, multi-agent swarm) consuming air-gapped `ASMIE` (`:11434`) & `BORESIGHT` prior-art. Strictly outside the zero-LLM defense TCB (`NO_AI_AUTHORED_SPECS`). |
-| **1** | 🔥 [**`xonoxitron/ironforge`**](https://github.com/xonoxitron/ironforge) | `v0.4.0` · Apache-2.0 | Pre-Deploy Build, Supply-Chain & Merge Control Plane | Pure Rust (`0` runtime LLMs): hermetic TR39/MCP `context.lock`, cumulative $N$-PR Flat-CSR Datalog `SBM/v1` ledger, Gate 3 `NO_AI_AUTHORED_SPECS` `ProofLock`, RFC 9591 FROST `IntentSeal/v1`, deterministic CycloneDX 1.6 SBOM, and signed EU CRA 2027 `BuildTrustBundle/v1`. |
-| **2** | 🧱 [**`xonoxitron/caisson`**](https://github.com/xonoxitron/caisson) | `v0.1.0` · Apache-2.0 | Out-of-Band LangSec `.bee` & C7 Declassifier Foundry | Out-of-band split-plane dual-lineage foundry (jailed `ftlc-caisson` + `--facts` certifier + 200-mutant PoV + outer Clang ASan/WASI MVP + `wasmparser` + FROST `IntentSeal/v1`) compiling signed `BULKHEAD` `EnvoyWasm` `.bee` shields and `CAPLOCK` C7 zero-import WASI declassifiers. |
-| **3** | 🔐 [**`xonoxitron/caplock`**](https://github.com/xonoxitron/caplock) | `v0.4.0` · Apache-2.0 | Cross-OS L7 Capability, `FIDES` `(C,I)` Taint & Broker | Pure Rust (`0` runtime LLMs, `0` kernel drivers): `0.28 us` offline Biscuit tokens, single/batch `EBDP/v1`, `54 ns` `FIDES` `(C,I)` dynamic taint gate + pinned C7 declassifiers, `32 ns` wait-free epoch revocation + gossip sync, `5.67 GB/s` `CHeaT` tripwires, `140 ns` GCRA velocity breaker, hash-chained OCSF audit ledger, and keyless LLM/MCP broker. |
-| **4** | ⚓ [**`xonoxitron/bulkhead`**](https://github.com/xonoxitron/bulkhead) | `v0.4.0` · Apache-2.0 | Linux eBPF CO-RE Sensing, Min-Cut, RAM-KEV & Forensics | Pure Rust + static eBPF CO-RE (`0` runtime LLMs, `0` Ring-0 kmods): 64B `CausalEdge` flight recorder (`48B` peak stack), `5-283 us` Airlock Dinic min-cut + Split-Isolation, `22 ms` cached ELF RAM-KEV, JIT-LLM malware sniffer, `.bee` admission/shadow-gate/`<10 ms` watchdog, `10.1M/s` SIEM compression, and `<24h` atomic EU CRA forensics. |
+| Pillar | Repository | Emoji | Tag / Release | Role |
+| :---: | :--- | :---: | :---: | :--- |
+| `0A` | [`ASMIE`](https://github.com/xonoxitron/asmie) | `⚡` | `v0.5.0` | Bare-metal Assembly/C99 LLM inference engine (2.9 KB MCU to 671B MoE) |
+| `0B` | [**`BORESIGHT`**](https://github.com/xonoxitron/boresight) *(this repository)* | `🎯` | `v0.6.0` | Offline threat intelligence, int8 vector search & SARIF enricher |
+| `0C` | [`METAMORPH`](https://github.com/xonoxitron/metamorph) | `💀` | `v3.2.0` | Autonomous zero-day research & PoV factory |
+| `0D` | [`BOUNTY-REPORT-STUDIO`](https://github.com/xonoxitron/bounty-report-studio) | `🛡️` | `v1.3.0` | Zero-dep offline Bug Bounty & Vulnerability Disclosure Workbench |
+| `1` | [`IRONFORGE`](https://github.com/xonoxitron/ironforge) | `🔥` | `v0.4.0` | Pre-deploy build, TR39/MCP context.lock, Datalog SBM & ProofLock foundry |
+| `2` | [`CAISSON`](https://github.com/xonoxitron/caisson) | `🏗️` | `v0.1.1` | Watertight LangSec parser & Wasm sandbox foundry (`.bee` & C7 WASI) |
+| `3` | [`CAPLOCK`](https://github.com/xonoxitron/caplock) | `🔐` | `v0.4.0` | Cross-OS L7 Biscuit capability proxy, FIDES taint & keyless LLM/MCP broker |
+| `4` | [`BULKHEAD`](https://github.com/xonoxitron/bulkhead) | `⚓` | `v0.4.0` | Linux eBPF CO-RE flight recorder, Dinic min-cut containment & RAM-KEV |
+| `5` | [`SHEARWALL`](https://github.com/xonoxitron/shearwall) | `🧱` | `v0.1.0` | Silicon-to-Supercluster dynamic hardening engine, live probe & global compliance |
 
-Related companion projects by [`@xonoxitron`](https://github.com/xonoxitron): [`bounty-report-studio`](https://github.com/xonoxitron/bounty-report-studio) · [`ebpf-sentinel`](https://github.com/xonoxitron/ebpf-sentinel)
+> **Ready-to-Run Cross-Repo Configurations:** See the [9-Pillar Dream Team Synergy Playbooks](https://github.com/xonoxitron/shearwall/blob/main/docs/DREAM_TEAM_PLAYBOOKS.md) for 6 copy-paste-ready recipes combining all 9 pillars or high-ROI subsets (AI/MCP workstations, Tier 0 MCU shipping, Red-Team & disclosure pipelines, K8s/Frontier GPU farms, and continuous compliance loops).
+
+Related companion project by [`@xonoxitron`](https://github.com/xonoxitron): [`ebpf-sentinel`](https://github.com/xonoxitron/ebpf-sentinel)
 
 ---
 

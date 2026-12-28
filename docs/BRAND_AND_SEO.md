@@ -114,17 +114,21 @@ gh repo edit xonoxitron/boresight \
 
 ---
 
-## 5. Cross-Repo `xonoxitron` Sovereign Cyberdefense Suite Positioning
+## 5. Cross-Repo `xonoxitron` 9-Pillar Cybersecurity Suite Positioning
 
-| Repository | Layer | Relationship to Boresight |
-| :--- | :--- | :--- |
-| 🎯 [**`xonoxitron/boresight`**](https://github.com/xonoxitron/boresight) (`v0.6.0`, MIT) | Offline Threat Intelligence & Enrichment | Unifies `15,316` HackerOne reports (`14,911` CWEs, `28,378` `entity_links`), `11` lateral feeds (`0.40%` null-class), `6,354` CVEs, `74,840` Int8 vectors (`29.04 MB` C99 SIMD), Retrieval v4 (`0.9833` NL MRR), 100% RFC 8259 JSON bitset, Receipt Ledger v3, mandatory `axe-core` WCAG 2.1 AA Command Deck, MCP `2025-06-18` (16 tools + 5 Resources + 4 prompts), `BULKHEAD`/`IRONFORGE`/`CAISSON` exporters, `BULKHEAD`/`CAPLOCK` enrichers, and `61,572`-record `0.00%`-leak LoRA trainsets |
-| 🔥 [**`xonoxitron/ironforge`**](https://github.com/xonoxitron/ironforge) (`v0.4.0`, Apache-2.0) | Pre-Deploy Build & Merge Control Plane | Consumes `boresight export --target ironforge-cti-pack` (human-signed into Gate 3 `SignedCtiPack`); feeds SARIF 2.1.0 & CycloneDX 1.6 SBOMs into `boresight enrich` |
-| 🧱 [**`xonoxitron/caisson`**](https://github.com/xonoxitron/caisson) (`v0.1.0`, Apache-2.0) | Compiled LangSec Guard & Declassifier Foundry | Consumes `boresight export --target caisson-pov-seed` as untrusted PoV mutation input (`NO_AI_AUTHORED_SPECS`) to test compiled `BULKHEAD` `.bee` shields & `CAPLOCK` C7 WASI declassifiers |
-| 🔐 [**`xonoxitron/caplock`**](https://github.com/xonoxitron/caplock) (`v0.4.0`, Apache-2.0) | Cross-OS L7 Authority & IFC Mesh | Wraps Boresight MCP (`mcp://boresight`) behind Biscuit/FIDES `(C,I)` taint isolation; feeds `audit-mcp` & `ActionReceipt/v1` into `boresight enrich --format caplock` |
-| ⚓ [**`xonoxitron/bulkhead`**](https://github.com/xonoxitron/bulkhead) (`v0.4.0`, Apache-2.0) | Linux eBPF Host Containment Plane | Consumes `boresight export --target bulkhead-kev-catalog` for air-gapped RAM-KEV reachability; feeds `RamKevReport` & OCSF `ObservedEdgeV1` into `boresight enrich --format bulkhead` |
+| Pillar | Repository | Emoji | Tag / Release | Relationship to Boresight |
+| :---: | :--- | :---: | :---: | :--- |
+| `0A` | [`ASMIE`](https://github.com/xonoxitron/asmie) | `⚡` | `v0.5.0` | Bare-metal Assembly/C99 LLM inference engine (2.9 KB MCU to 671B MoE); embedded native inference substrate (`libasmie`, `ASPX`, `.asml` LoRA) |
+| `0B` | [**`BORESIGHT`**](https://github.com/xonoxitron/boresight) *(this repository)* | `🎯` | `v0.6.0` | Offline threat intelligence, int8 vector search & SARIF enricher (`15,316` H1 reports, `11` feeds, `6,354` CVEs, `74,840` Int8 vectors, MCP `2025-06-18`) |
+| `0C` | [`METAMORPH`](https://github.com/xonoxitron/metamorph) | `💀` | `v3.2.0` | Autonomous zero-day research & PoV factory; exchanges `xonoxitron.metamorph.prior-art.v1` bundles bidirectionally with Boresight |
+| `0D` | [`BOUNTY-REPORT-STUDIO`](https://github.com/xonoxitron/bounty-report-studio) | `🛡️` | `v1.3.0` | Zero-dep offline Bug Bounty & Vulnerability Disclosure Workbench; ingests KEV-enriched Boresight SARIF 2.1.0 into redacted disclosure dossiers |
+| `1` | [`IRONFORGE`](https://github.com/xonoxitron/ironforge) | `🔥` | `v0.4.0` | Pre-deploy build, TR39/MCP context.lock, Datalog SBM & ProofLock foundry; consumes `boresight export --target ironforge-cti-pack` & feeds SARIF/SBOMs into `boresight enrich` |
+| `2` | [`CAISSON`](https://github.com/xonoxitron/caisson) | `🏗️` | `v0.1.1` | Watertight LangSec parser & Wasm sandbox foundry (`.bee` & C7 WASI); consumes `boresight export --target caisson-pov-seed` as untrusted PoV input (`NO_AI_AUTHORED_SPECS`) |
+| `3` | [`CAPLOCK`](https://github.com/xonoxitron/caplock) | `🔐` | `v0.4.0` | Cross-OS L7 Biscuit capability proxy, FIDES taint & keyless LLM/MCP broker; wraps Boresight MCP (`mcp://boresight`) & feeds `audit-mcp` into `boresight enrich --format caplock` |
+| `4` | [`BULKHEAD`](https://github.com/xonoxitron/bulkhead) | `⚓` | `v0.4.0` | Linux eBPF CO-RE flight recorder, Dinic min-cut containment & RAM-KEV; consumes `boresight export --target bulkhead-kev-catalog` & feeds `RamKevReport` / OCSF into `boresight enrich` |
+| `5` | [`SHEARWALL`](https://github.com/xonoxitron/shearwall) | `🧱` | `v0.1.0` | Silicon-to-Supercluster dynamic hardening engine, live probe & global compliance; feeds SARIF 2.1.0 posture findings into `boresight enrich` |
 
-Related bare-metal & security companions: [`asmie`](https://github.com/xonoxitron/asmie) (`v0.4.0`, MIT) · [`metamorph`](https://github.com/xonoxitron/metamorph) (`Apache-2.0`) · [`bounty-report-studio`](https://github.com/xonoxitron/bounty-report-studio) (`MIT`) · [`ebpf-sentinel`](https://github.com/xonoxitron/ebpf-sentinel) (`MIT`)
+> See the [9-Pillar Dream Team Synergy Playbooks](https://github.com/xonoxitron/shearwall/blob/main/docs/DREAM_TEAM_PLAYBOOKS.md) for 6 ready-to-run cross-repo architectures. Related companion: [`ebpf-sentinel`](https://github.com/xonoxitron/ebpf-sentinel) (`MIT`).
 
 ---
 

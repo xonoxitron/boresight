@@ -362,55 +362,58 @@ Served as a 100% offline static Vite/React/TS SPA (`frontend/dist/`) with self-h
 
 ---
 
-## 9. Unified 7-Tool `xonoxitron` Cybersecurity Suite
+## 9. Unified 9-Pillar `xonoxitron` Cybersecurity Suite
 
-`BORESIGHT` serves as Pillar 0B (Offline Threat-Intel, Recon, Int8 Vector Retrieval & SARIF/SBOM/OCSF Enrich Plane) inside the Unified 7-Tool `xonoxitron` Cybersecurity Suite. Every repository runs 100% standalone on Day 1 (offline-capable, zero mandatory SaaS). `ASMIE` (`v0.4.1`), `BORESIGHT` (`v0.6.0`), and `METAMORPH` (`v3.2.0`) operate strictly outside the zero-LLM deterministic Rust defense TCB (`IRONFORGE`, `CAISSON`, `CAPLOCK`, `BULKHEAD`), and `METAMORPH` never signs production `IntentSeal/v1` specs (`NO_AI_AUTHORED_SPECS`):
+**`🎯 BORESIGHT`** serves as Pillar 0B (Offline Threat-Intel, Recon, Int8 Vector Retrieval & SARIF/SBOM/OCSF Enrich Plane) inside the Unified 9-Pillar `xonoxitron` Cybersecurity Suite. Every repository runs 100% standalone on Day 1 (offline-capable, zero mandatory SaaS). `⚡ ASMIE` (`v0.5.0`), `🎯 BORESIGHT` (`v0.6.0`), `💀 METAMORPH` (`v3.2.0`), and `🛡️ BOUNTY-REPORT-STUDIO` (`v1.3.0`) operate strictly outside the zero-LLM deterministic Rust defense TCB (`🔥 IRONFORGE`, `🏗️ CAISSON`, `🔐 CAPLOCK`, `⚓ BULKHEAD`, `🧱 SHEARWALL`), and `METAMORPH` never signs production `IntentSeal/v1` specs (`NO_AI_AUTHORED_SPECS`). See the [9-Pillar Dream Team Synergy Playbooks](https://github.com/xonoxitron/shearwall/blob/main/docs/DREAM_TEAM_PLAYBOOKS.md) for 6 ready-to-run cross-repo architectures:
 
 ```mermaid
 flowchart TB
-    subgraph AI_OFF["Local AI Substrate, Offline Intel & Authorized Offense (Outside Zero-LLM Defense TCB)"]
-        AS["ASMIE (v0.4.1, MIT) - Bare-Metal Assembly/C99 LLM Substrate (2.9KB MCU to 671B MoE, :11434 Sidecar)"]
-        BS["BORESIGHT (v0.6.0, MIT) - Offline Threat Intel, Recon, Int8 Vectors & SARIF/SBOM/OCSF Enricher"]
-        MM["METAMORPH (v3.2.0, Apache-2.0) - Autonomous Zero-Day Research, Variant Hunting & PoV Factory"]
+    subgraph AI_OFF["Local AI Substrate, Offline Intel, Authorized Offense & Disclosure (Outside Zero-LLM Defense TCB)"]
+        AS["⚡ ASMIE (v0.5.0, MIT) - Bare-Metal Assembly/C99 LLM Inference Engine (2.9 KB MCU to 671B MoE)"]
+        BS["🎯 BORESIGHT (v0.6.0, MIT) - Offline Threat Intel, Int8 Vector Search & SARIF/SBOM/OCSF Enricher"]
+        MM["💀 METAMORPH (v3.2.0, Apache-2.0) - Autonomous Zero-Day Research & PoV Factory"]
+        BRS["🛡️ BOUNTY-REPORT-STUDIO (v1.3.0, MIT) - Zero-Dep Offline Bug Bounty & Disclosure Workbench"]
     end
 
     subgraph BUILD["Pre-Deploy & Out-of-Band Defense Synthesis (0% Runtime Tax, 0 Runtime LLMs)"]
-        IF["IRONFORGE (v0.4.0, Apache-2.0) - TR39/MCP context.lock, N-PR Datalog SBM/v1, ProofLock, BuildTrustBundle/v1"]
-        CS["CAISSON (v0.1.0, Apache-2.0) - Dual-Lineage LangSec Foundry (Jailed FTLC + Clang-WASI, .bee & C7 WASI)"]
+        IF["🔥 IRONFORGE (v0.4.0, Apache-2.0) - TR39/MCP context.lock, Datalog SBM/v1 & ProofLock Foundry"]
+        CS["🏗️ CAISSON (v0.1.1, Apache-2.0) - Watertight LangSec Parser & Wasm Sandbox Foundry (.bee & C7 WASI)"]
     end
 
-    subgraph RUNTIME["Deterministic Runtime Defense Planes (0 Runtime LLMs, 0 Ring-0 Kmods)"]
-        CL["CAPLOCK (v0.4.0, Apache-2.0) - Cross-OS L7 Biscuit, FIDES (C,I) Taint, C7 Declassifiers, <50ms Epoch Kill"]
-        BH["BULKHEAD (v0.4.0, Apache-2.0) - Linux eBPF CO-RE Flight Recorder, Airlock Min-Cut, RAM-KEV, .bee Watchdog"]
+    subgraph RUNTIME["Deterministic Runtime Defense & Hardening Planes (0 Runtime LLMs, 0 Ring-0 Kmods)"]
+        CL["🔐 CAPLOCK (v0.4.0, Apache-2.0) - Cross-OS L7 Biscuit Proxy, FIDES Taint & Keyless LLM/MCP Broker"]
+        BH["⚓ BULKHEAD (v0.4.0, Apache-2.0) - Linux eBPF CO-RE Flight Recorder, Dinic Min-Cut & RAM-KEV"]
+        SW["🧱 SHEARWALL (v0.1.0, Apache-2.0) - Silicon-to-Supercluster Dynamic Hardening, Probe & 55-Reg Oracle"]
     end
 
-    OP["Human Quorum (Out-of-Band FIDO2 / RFC 9591 FROST IntentSeal/v1)"]
+    OP["Out-of-Band Human Quorum (FIDO2 / RFC 9591 FROST 2-of-3 IntentSeal/v1)"]
 
-    AS -->|"Embedded libasmie Submodule (ASPX Prefix, LoRA)"| BS
+    AS -->|"Native Submodule & Air-Gapped Sidecar (:11434)"| BS
     AS -->|"Air-Gapped Local Sidecar (:11434)"| MM
     BS <-->|"xonoxitron.metamorph.prior-art.v1"| MM
+    BS -->|"KEV-Enriched SARIF 2.1.0"| BRS
+    MM -->|"OASIS SARIF 2.1.0 Findings"| IF
+    MM -->|"Untrusted PoV Seed (xonoxitron.caisson.pov-seed.v1)"| CS
     BS -->|"Curated CTI Packs & SARIF/SBOM Enrich"| IF
     BS -->|"CVE/KEV & Bypass PoV Seeds"| CS
     BS -->|"Offline KEV Catalog & OCSF Enrich"| BH
-    BS -.->|"Offline MCP 2025-06-18 (Pinned behind Proxy)"| CL
-    MM -->|"OASIS SARIF 2.1.0 Findings"| IF
-    MM -->|"Untrusted PoV Seed (xonoxitron.caisson.pov-seed.v1)"| CS
-    CL -.->|"Zero-Trust L7 Broker & FIDES Sandboxing"| AS
-    CL -.->|"L7 Broker & FIDES Sandboxing"| MM
-    MM -.->|"Authorized Purple-Team Chains & Stage H Detections"| BH
+    SW -->|"SARIF 2.1.0 Posture Findings"| BS
 
     OP -->|"IntentSeal/v1 (NO_AI_AUTHORED_SPECS)"| IF
     OP -->|"IntentSeal/v1 (FROST 2-of-3 Quorum)"| CS
     OP -->|"IntentSeal/v1 (Hop-0 Mandate & Policy)"| CL
+    OP -->|"IntentSeal/v1 (Silicon eFuse / SL5 Locks)"| SW
 
-    CS -->|"SBM/v1 + FormalCertificateV1 + CycloneDX 1.6 + SARIF"| IF
+    SW -->|"ironforge.toml / caplock.toml / bulkhead-hardening.toml"| IF
+    SW -->|"Starter LangSec .csn Guards"| CS
+    SW -->|"caplock.toml & T4 Landlock Profiles"| CL
+    SW -->|"eBPF-Safe KSPP & CAP_BPF Scoping"| BH
+    CS -->|"SBM/v1 + FormalCertificateV1 + CycloneDX 1.6"| IF
     IF -->|"BuildTrustBundle/v1 (Pinned MCP & C7 WASI Roots)"| CL
     IF -->|"BuildTrustBundle/v1 (ELF Build-IDs, Edges, KEV Map)"| BH
     CS -->|"Signed C7 Zero-Import WASI Declassifiers"| CL
     CS -->|"Signed EnvoyWasm .bee Capsules (ttl<=14d)"| BH
-
-    CL -->|"16B X-Caplock-Lineage + ContainmentTrigger/v1"| BH
-    BH -->|"KillSignal/v1 (<50ms EpochTree Subtree Revoke)"| CL
-    BH -->|"OCSF ObservedEdgeV1 & Sanitized Reproducers"| IF
+    CL <-->|"16B X-Caplock-Lineage / KillSignal/v1 / ContainmentTrigger/v1"| BH
+    BH -->|"OCSF ObservedEdgeV1 & EuCraIncidentBundleV1"| IF
     BH -->|"Signed EuCraIncidentBundleV1 + Reproducer"| CS
 ```
