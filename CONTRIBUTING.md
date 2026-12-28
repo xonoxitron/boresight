@@ -1,7 +1,7 @@
 # Contributing to Boresight
 
 Thank you for contributing to **Boresight**! Whether you are adding a lateral infosec corpus
-adapter, refining hybrid RRF retrieval or C99 SIMD kernels, tightening ASMIE v0.4.0 inference
+adapter, refining hybrid RRF retrieval or C99 SIMD kernels, tightening ASMIE v0.5.0 inference
 performance, improving the 5-Lens Command Deck UI, or expanding MCP / SDK / `ARAG v1`
 integrations, we welcome high-craft, empirical pull requests.
 
@@ -18,7 +18,7 @@ Every pull request must preserve Boresight's non-negotiable guarantees:
    - All network-touching ingestion and verified model-download code belongs exclusively under
      `backend/boresight/ingest/`, `backend/boresight/models.py`, and explicit sync scripts under
      `scripts/`.
-2. **ASMIE v0.4.0 Bare-Metal & Native SIMD Contract**:
+2. **ASMIE v0.5.0 Bare-Metal & Native SIMD Contract**:
    - Never call `ctx.generate(str)` or `model.tokenize(str)` on large-vocab models like
      Qwen2.5-Coder-3B (linear-scan C BPE is ~4.7 s vs `0.64 ms` HF Rust `tokenizers`).
    - Always encode/decode with HF Rust `tokenizers` and call
@@ -64,7 +64,7 @@ cd boresight
 # 1. Create Python 3.12 virtualenv & install Boresight editable
 make setup
 
-# 2. Build ASMIE v0.4.0 shared library (+ CTest) and native C99 Int8 SIMD kernel
+# 2. Build ASMIE v0.5.0 shared library (+ CTest) and native C99 Int8 SIMD kernel
 make asmie
 make native
 

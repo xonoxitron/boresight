@@ -64,7 +64,7 @@ jobs:
           shellcheck -S warning scripts/sync_corpus.sh scripts/build_knowledge_pack.sh scripts/install.sh examples/run_all_smoke.sh
 
   asmie-native-matrix:
-    name: ASMIE v0.4.1 & Native SIMD Matrix (${{ matrix.label }})
+    name: ASMIE v0.5.0 & Native SIMD Matrix (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -98,7 +98,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc g++ cmake ninja-build
 
-      - name: Build ASMIE v0.4.1 & run CTest (Unix)
+      - name: Build ASMIE v0.5.0 & run CTest (Unix)
         if: matrix.toolchain == 'unix'
         run: |
           CMAKE_GEN=""
@@ -110,7 +110,7 @@ jobs:
           cmake --build asmie/build --config Release --parallel
           ctest --test-dir asmie/build -C Release --output-on-failure
 
-      - name: Build ASMIE v0.4.1 & run CTest (Windows MSVC)
+      - name: Build ASMIE v0.5.0 & run CTest (Windows MSVC)
         if: matrix.toolchain == 'msvc'
         shell: pwsh
         run: |
@@ -130,7 +130,7 @@ jobs:
           python -m pip install --upgrade pip numpy
           python backend/boresight/native/build_native.py
 
-      - name: Verify Python ctypes loads ASMIE v0.4.1 & native SIMD across OS/arch
+      - name: Verify Python ctypes loads ASMIE v0.5.0 & native SIMD across OS/arch
         shell: bash
         run: |
           python - << 'EOF'
@@ -151,10 +151,13 @@ jobs:
           os.environ["ASMIE_LIB_PATH"] = str(lib_path)
           lib = asmie.load_library(lib_path)
           info = asmie.cpu_info(lib=lib)
-          print("ASMIE loaded:", asmie.__version__, lib_path, info)
-          assert asmie.__version__ == "0.4.1"
+          print("ASMIE loaded:", asmie.__version__, lib_path, info, "accel:", asmie.accel_backend_name(lib=lib))
+          assert asmie.__version__ == "0.5.0"
           assert info.num_cores >= 1
           assert asmie.turboquant_packed_bytes(128, lib=lib) == 50
+          assert asmie.CTX_FLAG_REPACK_WEIGHTS != 0 and asmie.CTX_FLAG_FLASH_ATTN_V2 != 0
+          with asmie.AsmieRadixCache(max_bytes=8 * 1024 * 1024, lib_path=lib_path) as rc:
+              assert rc.stats().active_entries == 0
           EOF
 
   backend-offline-matrix:
@@ -194,6 +197,34 @@ jobs:
         run: |
           python -m pip install --upgrade pip setuptools wheel build
           python -m pip install -e ".[dev]"
+
+      - name: Build ASMIE v0.5.0 shared library for native synthetic tests (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          CMAKE_GEN=""
+          if command -v ninja >/dev/null 2>&1; then CMAKE_GEN="-G Ninja"; fi
+          cmake -S asmie -B asmie/build $CMAKE_GEN \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DASMIE_BUILD_SHARED=ON \
+            -DASMIE_BUILD_EXAMPLES=OFF \
+            -DASMIE_BUILD_TESTS=OFF \
+            -DASMIE_BUILD_BENCHES=OFF
+          cmake --build asmie/build --config Release --parallel
+
+      - name: Build ASMIE v0.5.0 shared library for native synthetic tests (Windows MSVC)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cmake -S asmie -B asmie/build `
+            -DASMIE_USE_ASM=OFF `
+            -DASMIE_BUILD_SHARED=ON `
+            -DASMIE_BUILD_EXAMPLES=OFF `
+            -DASMIE_BUILD_TESTS=OFF `
+            -DASMIE_BUILD_BENCHES=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build asmie/build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build & verify native C99 SIMD kernel on Linux, macOS & Windows
         run: |
@@ -483,7 +514,7 @@ jobs:
                       headers={"Origin": "http://127.0.0.1:8787"},
                       json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
                   )
-                  assert mcp_tools.status_code == 200 and len(mcp_tools.json()["result"]["tools"]) == 16
+                  assert mcp_tools.status_code == 200 and len(mcp_tools.json()["result"]["tools"]) == 20
 
                   evil = client.post(
                       "/api/mcp",
@@ -500,7 +531,7 @@ jobs:
                   check=True,
                   timeout=20,
               )
-              assert len(json.loads(proc.stdout.strip().splitlines()[0])["result"]["tools"]) == 16
+              assert len(json.loads(proc.stdout.strip().splitlines()[0])["result"]["tools"]) == 20
 
               pack_root = tmp / "portable"
               export_res = export_pack(db_path=db_path, out_dir=pack_root, exclude_private=True)

@@ -1,8 +1,8 @@
 # Security Policy
 
-**Boresight** (`v0.6.0`) ingests untrusted publicly disclosed vulnerability reports, exploit
+**Boresight** (`v0.7.0`) ingests untrusted publicly disclosed vulnerability reports, exploit
 write-ups, Nuclei YAML checks, scanner/SBOM inputs, and community security feeds, executes
-local LLM inference through native assembly (**ASMIE v0.4.0**), and exposes local HTTP/REST,
+local LLM inference through native assembly (**ASMIE v0.5.0**), and exposes local HTTP/REST,
 OpenAI (`/v1/*`), Ollama (`/api/*`), Anthropic (`/v1/messages`), and dual Stdio/HTTP MCP
 interfaces. We treat strict offline isolation, prompt-injection containment, XSS/XXE
 prevention, archive extraction safety, cryptographic receipt integrity, and secret hygiene
@@ -15,12 +15,13 @@ trust-boundary diagram, `.receipt_key` rotation guide, and reverse-proxy TLS che
 
 | Version | Supported | Notes |
 | :--- | :---: | :--- |
-| `0.6.x` / `main` | Yes | Active flagship release (`0.6.0`); 5-repo sovereign cyberdefense suite harmonization, full multi-OS CI, Bandit SARIF, 30-vector red-team, mandatory `axe-core` WCAG AA & Security Gate |
-| `0.5.x` | Security fixes | Previous release; upgrade to `0.6.x` |
-| `0.4.x` | No | End of life; upgrade to `0.6.x` |
-| `0.3.x` | No | End of life; upgrade to `0.6.x` |
-| `0.2.x` | No | End of life; upgrade to `0.6.x` |
-| `0.1.x` | No | End of life; upgrade to `0.6.x` |
+| `0.7.x` / `main` | Yes | Active flagship release (`0.7.0`); native ASMIE v0.5.0 acceleration, P0 real-SARIF CI gate fidelity, 20-tool MCP (`--profile core\|full`), opt-in delta overlay sync, Bandit SARIF, 30-vector red-team & mandatory `axe-core` WCAG AA |
+| `0.6.x` | Security fixes | Previous release; upgrade to `0.7.x` |
+| `0.5.x` | No | End of life; upgrade to `0.7.x` |
+| `0.4.x` | No | End of life; upgrade to `0.7.x` |
+| `0.3.x` | No | End of life; upgrade to `0.7.x` |
+| `0.2.x` | No | End of life; upgrade to `0.7.x` |
+| `0.1.x` | No | End of life; upgrade to `0.7.x` |
 
 ---
 

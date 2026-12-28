@@ -209,7 +209,7 @@ export default function SystemPage() {
         <div>
           <h1 style={{ marginBottom: 6 }}>Bare-Metal &amp; Corpus Console</h1>
           <p className={p.lede} style={{ margin: 0 }}>
-            Real-time telemetry for ASMIE v0.4.0 native inference, HackerOne 15,316-report sync,
+            Real-time telemetry for ASMIE v0.5.0 native inference, HackerOne 15,316-report sync,
             ONNX Int8 embeddings, 5-track trainsets, 360° portable packs, and HMAC-SHA256 receipts.
           </p>
         </div>
@@ -265,11 +265,11 @@ export default function SystemPage() {
             </div>
           )}
 
-          {/* 1. ASMIE v0.4.0 Hardware & Engine Telemetry */}
-          <h2 data-local="">ASMIE v0.4.0 Bare-Metal Runtime &amp; Storage</h2>
+          {/* 1. ASMIE v0.5.0 Hardware & Engine Telemetry */}
+          <h2 data-local="">ASMIE v0.5.0 Bare-Metal Runtime &amp; Storage</h2>
           <div className={s.grid2}>
             <div className={s.panelCard}>
-              <h3>Native LLM &amp; SIMD Kernel</h3>
+              <h3>Native LLM &amp; ASMIE v0.5.0 Acceleration Matrix</h3>
               <dl className={s.kv}>
                 <dt>Runtime Boundary</dt>
                 <dd style={{ color: "var(--local)" }}>
@@ -277,20 +277,57 @@ export default function SystemPage() {
                 </dd>
                 <dt>ASMIE Engine</dt>
                 <dd>
-                  {health?.asmie?.version || "v0.4.0"}{" "}
-                  {health?.asmie?.available ? "(libasmie active)" : "(standby)"}
+                  {health?.asmie?.version || "v0.5.0"}{" "}
+                  {health?.asmie?.available
+                    ? health?.asmie?.v5_accel_ready
+                      ? "(libasmie v0.5 active)"
+                      : "(libasmie active)"
+                    : "(standby)"}
                 </dd>
                 <dt>Host ISA Backend</dt>
-                <dd>{health?.asmie?.isa || "x86_64-avx2-fma"}</dd>
+                <dd>{health?.asmie?.accel_backend || health?.asmie?.isa || "x86_64-avx2-fma"}</dd>
                 <dt>Active Model</dt>
                 <dd>{health?.asmie?.model_id || "qwen2.5-coder-3b-instruct-q4_0.gguf"}</dd>
                 <dt>Threads / KV Cache</dt>
                 <dd>
                   {health?.asmie?.threads ?? 6} physical cores · kv_dtype={health?.asmie?.kv_dtype || "i8"}
+                  {health?.asmie?.adaptive_kv ? " · AdaptiveKV" : ""}
                 </dd>
-                <dt>ASPX Prefix Cache</dt>
-                <dd style={{ color: health?.asmie?.aspx_prefix_cached ? "var(--local)" : "var(--dim)" }}>
-                  {health?.asmie?.aspx_prefix_cached ? "Primed (74.6× TTFT)" : "Lazy on first run"}
+                <dt>Kernel Accel Flags</dt>
+                <dd>
+                  {[
+                    health?.asmie?.repack_weights ? "RepackWeights" : null,
+                    health?.asmie?.flash_attn_v2 ? "FlashAttn-v2" : null,
+                    health?.asmie?.sampler_ext?.supported ? "SamplerExt (DRY/Top-NSigma/DoLa)" : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ") || "Standard SIMD path"}
+                </dd>
+                <dt>Tokenizer / Grammar</dt>
+                <dd>
+                  {health?.asmie?.tokenizer_backend || "asmie-tok-index"} ·{" "}
+                  {health?.asmie?.grammar_backend || "asmie-grammar-cache"}
+                </dd>
+                <dt>Native Radix Cache</dt>
+                <dd
+                  style={{
+                    color:
+                      health?.asmie?.radix_cache?.enabled || health?.asmie?.aspx_prefix_cached
+                        ? "var(--local)"
+                        : "var(--dim)",
+                  }}
+                >
+                  {health?.asmie?.radix_cache?.enabled
+                    ? `${health.asmie.radix_cache.entries} entries · ${(health.asmie.radix_cache.bytes_used / (1024 * 1024)).toFixed(1)} MiB · ${(health.asmie.radix_cache.hit_rate * 100).toFixed(0)}% hit`
+                    : health?.asmie?.aspx_prefix_cached
+                      ? "ASPX Primed (74.6× TTFT)"
+                      : "Lazy on first run"}
+                </dd>
+                <dt>Speculative Tree</dt>
+                <dd>
+                  {health?.asmie?.spec_tree?.enabled
+                    ? `Enabled (L=${health.asmie.spec_tree.draft_len ?? 5}, W=${health.asmie.spec_tree.tree_width ?? 16})${health.asmie.spec_tree.drafted > 0 ? ` · ${(health.asmie.spec_tree.accept_rate * 100).toFixed(0)}% accept` : ""}`
+                    : "Standby (self-speculative ready)"}
                 </dd>
                 <dt>Hot-Swap .asml LoRA</dt>
                 <dd>{health?.asmie?.lora_id || "None attached (0.34 us slot ready)"}</dd>

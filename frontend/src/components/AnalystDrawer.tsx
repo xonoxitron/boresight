@@ -142,7 +142,7 @@ export default function AnalystDrawer({
       setBoundContextLabel(context.label);
     }
     setStatusText(
-      mode === "agent" ? "Initializing ASMIE v0.4.0 ReAct planner..." : "Retrieving hybrid RRF context...",
+      mode === "agent" ? "Initializing ASMIE v0.5.0 ReAct planner..." : "Retrieving hybrid RRF context...",
     );
 
     const contextualPrompt = context ? `[Atlas Context: ${context.label}] ${q}` : q;
@@ -247,7 +247,7 @@ export default function AnalystDrawer({
           } else if (ev.event === "token") {
             const chunk = typeof d === "string" ? d : String(d?.text ?? d?.token ?? d?.delta ?? "");
             if (chunk) {
-              setStatusText("Streaming from ASMIE v0.4.0...");
+              setStatusText("Streaming from ASMIE v0.5.0...");
               updateLast((m) => ({ ...m, content: m.content + chunk }));
             }
           } else if (ev.event === "done") {
@@ -334,7 +334,7 @@ export default function AnalystDrawer({
             </small>
           ) : (
             <small>
-              ● {health?.asmie?.model_id || "ASMIE v0.4.0"} · {health?.asmie?.isa || "AVX2-FMA"} · 0 CLOUD
+              ● {health?.asmie?.model_id || "ASMIE v0.5.0"} · {health?.asmie?.isa || "AVX2-FMA"} · 0 CLOUD
             </small>
           )}
         </div>

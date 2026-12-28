@@ -12,6 +12,7 @@ import hashlib
 import inspect
 import io
 import json
+import logging
 import re
 import time
 import urllib.parse
@@ -27,6 +28,8 @@ from .taxonomy import class_of
 
 if TYPE_CHECKING:
     from .tools import ToolRuntime
+
+logger = logging.getLogger("boresight.workflows")
 
 MAX_ENRICH_BYTES = 10 * 1024 * 1024  # 10 MiB hard upload cap
 _MAX_ENRICH_FINDINGS = 250
@@ -53,6 +56,11 @@ _VALID_ENRICH_FORMATS = (
     "metamorph",
     "bulkhead",
     "caplock",
+    "shearwall",
+    "trivy",
+    "semgrep",
+    "checkov",
+    "checksec",
 )
 _VALID_FAIL_ON = ("none", "kev", "critical", "high", "medium", "low")
 
@@ -1025,61 +1033,240 @@ def _parse_nmap_xml(root_or_bytes: Any) -> Tuple[List[Dict[str, Any]], int]:
     return out, raw_total
 
 
-def _parse_sarif(obj: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int]:
+def _numeric_severity_band(raw: Any) -> Optional[str]:
+    """Convert numeric CVSS / SARIF `security-severity` value (0.0-10.0) into canonical severity."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    try:
+        val = float(s)
+    except ValueError:
+        return None
+    if val >= 9.0:
+        return "critical"
+    if val >= 7.0:
+        return "high"
+    if val >= 4.0:
+        return "medium"
+    if val > 0.0:
+        return "low"
+    return "info"
+
+
+def _sarif_security_severity_str(sev: str, max_cvss: Optional[float] = None) -> str:
+    if max_cvss is not None:
+        try:
+            v = max(0.0, min(10.0, float(max_cvss)))
+            return f"{v:.1f}"
+        except (TypeError, ValueError):
+            pass
+    return {
+        "critical": "9.5",
+        "high": "7.5",
+        "medium": "5.0",
+        "low": "3.0",
+        "info": "0.0",
+    }.get(_norm_severity(sev), "0.0")
+
+
+def _parse_sarif(
+    obj: Dict[str, Any],
+    *,
+    include_review: bool = False,
+    parse_stats: Optional[Dict[str, int]] = None,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Parse OASIS SARIF 2.1.0 payloads with full SHEARWALL/IRONFORGE/METAMORPH fidelity.
+
+    - Honors `security-severity` on BOTH `result.properties` and `rule.properties` so CRITICAL
+      findings are never downgraded to `high` and LOW findings are never inflated to `medium`.
+    - Respects `kind` (`pass`/`notApplicable`/`informational` skipped; `review` marked
+      `review_required=True` and non-blocking unless `include_review=True`) and `suppressions`.
+    - Resolves `ruleIndex` as well as `ruleId`, extracts CVEs/CWEs/KEV from `fullDescription.text`,
+      `help.text`/`markdown`, `result.properties`, `rule.properties`, and `taxa`, supports
+      `logicalLocations`, and preserves upstream `partialFingerprints` & tool provenance.
+    """
     out: List[Dict[str, Any]] = []
     raw_total = 0
+    skipped_suppressed = 0
+    skipped_non_fail = 0
+    review_count = 0
+
     for run in obj.get("runs") or []:
         if not isinstance(run, dict):
             continue
         driver = (run.get("tool") or {}).get("driver") or {}
+        driver_name = str(driver.get("name") or "").strip()
+        driver_version = str(driver.get("version") or driver.get("semanticVersion") or "").strip()
+        rules_list: List[Dict[str, Any]] = [
+            r for r in (driver.get("rules") or []) if isinstance(r, dict)
+        ]
         rule_meta: Dict[str, Dict[str, Any]] = {}
-        for r in driver.get("rules") or []:
-            if isinstance(r, dict) and r.get("id"):
+        for r in rules_list:
+            if r.get("id"):
                 rule_meta[str(r["id"])] = r
+
         for res in run.get("results") or []:
             if not isinstance(res, dict):
                 continue
+
+            # Skip active suppressions (waived / false-positive results)
+            supps = res.get("suppressions")
+            if isinstance(supps, list) and supps:
+                has_active_supp = any(
+                    (not isinstance(sp, dict))
+                    or str(sp.get("status") or "accepted").strip().lower() != "rejected"
+                    for sp in supps
+                )
+                if has_active_supp:
+                    skipped_suppressed += 1
+                    continue
+
+            # Respect SARIF `kind`
+            kind_raw = str(res.get("kind") or "fail").strip()
+            kind_low = kind_raw.lower()
+            if kind_low in ("pass", "notapplicable", "informational"):
+                skipped_non_fail += 1
+                continue
+            is_review = kind_low == "review"
+            if is_review:
+                review_count += 1
+
             raw_total += 1
             if len(out) >= _MAX_ENRICH_FINDINGS:
                 continue
-            rid = str(res.get("ruleId") or f"sarif-{raw_total}")
-            rm = rule_meta.get(rid, {})
-            msg = (res.get("message") or {}).get("text") or ""
-            short_desc = (rm.get("shortDescription") or {}).get("text") or ""
+
+            # Resolve rule metadata via ruleId OR integer ruleIndex
+            rm: Dict[str, Any] = {}
+            rid_raw = res.get("ruleId")
+            r_idx = res.get("ruleIndex")
+            if isinstance(rid_raw, str) and rid_raw.strip():
+                rm = rule_meta.get(rid_raw.strip(), {})
+            if not rm and isinstance(r_idx, int) and not isinstance(r_idx, bool) and 0 <= r_idx < len(rules_list):
+                rm = rules_list[r_idx]
+            rid = str(rid_raw or rm.get("id") or f"sarif-{raw_total}").strip()
+
+            msg = str((res.get("message") or {}).get("text") or "").strip()
+            short_desc = str((rm.get("shortDescription") or {}).get("text") or "").strip()
+            full_desc = str((rm.get("fullDescription") or {}).get("text") or "").strip()
+            help_obj = rm.get("help") if isinstance(rm.get("help"), dict) else {}
+            help_txt = str(help_obj.get("text") or "").strip()
+            help_md = str(help_obj.get("markdown") or "").strip()
             title = short_desc or msg[:120] or rid
+
             props = rm.get("properties") if isinstance(rm.get("properties"), dict) else {}
             r_props = res.get("properties") if isinstance(res.get("properties"), dict) else {}
-            sev_raw = (
-                r_props.get("security-severity")
-                or props.get("problem.severity")
-                or res.get("level")
-                or (rm.get("defaultConfiguration") or {}).get("level")
-                or "medium"
-            )
-            sev = _norm_severity(str(sev_raw))
-            try:
-                num_sev = float(str(sev_raw))
-                if num_sev >= 9.0:
-                    sev = "critical"
-                elif num_sev >= 7.0:
-                    sev = "high"
-                elif num_sev >= 4.0:
-                    sev = "medium"
-                elif num_sev > 0:
-                    sev = "low"
-            except ValueError:
-                pass
+
+            # Deterministic severity resolution:
+            # 1) Numeric security-severity (result.properties -> rule.properties)
+            # 2) Explicit string severity (result.properties -> rule.properties)
+            # 3) SARIF level (result.level -> rule.defaultConfiguration.level)
+            sev: Optional[str] = None
+            for num_cand in (r_props.get("security-severity"), props.get("security-severity")):
+                band = _numeric_severity_band(num_cand)
+                if band is not None:
+                    sev = band
+                    break
+            if sev is None:
+                for str_cand in (
+                    r_props.get("severity"),
+                    r_props.get("baseSeverity"),
+                    props.get("severity"),
+                    props.get("problem.severity"),
+                    props.get("baseSeverity"),
+                ):
+                    if str_cand is not None and str(str_cand).strip():
+                        band = _numeric_severity_band(str_cand)
+                        sev = band if band is not None else _norm_severity(str(str_cand))
+                        break
+            if sev is None:
+                lvl = (
+                    res.get("level")
+                    or (rm.get("defaultConfiguration") or {}).get("level")
+                    or "medium"
+                )
+                sev = _norm_severity(str(lvl))
+
+            if is_review and not include_review:
+                sev = "info"
+
+            # Target extraction: physicalLocation.artifactLocation.uri[:startLine] OR logicalLocations
             target = ""
             locs = res.get("locations") or []
             if locs and isinstance(locs[0], dict):
-                pl = locs[0].get("physicalLocation") or {}
-                uri = (pl.get("artifactLocation") or {}).get("uri") or ""
+                loc0 = locs[0]
+                pl = loc0.get("physicalLocation") if isinstance(loc0.get("physicalLocation"), dict) else {}
+                uri = str((pl.get("artifactLocation") or {}).get("uri") or "").strip()
                 line = (pl.get("region") or {}).get("startLine")
-                target = f"{uri}:{line}" if uri and line else uri
-            tags = props.get("tags") or []
-            blob = " ".join([rid, title, msg, " ".join(str(t) for t in tags)])
+                if uri:
+                    target = f"{uri}:{line}" if line else uri
+                else:
+                    llocs = loc0.get("logicalLocations") or []
+                    if llocs and isinstance(llocs[0], dict):
+                        target = str(
+                            llocs[0].get("fullyQualifiedName")
+                            or llocs[0].get("decoratedName")
+                            or llocs[0].get("name")
+                            or ""
+                        ).strip()
+
+            # Collect tags, taxa, explicit CVE/CWE/KEV properties, and fullDescription/help
+            tags_all: List[str] = []
+            for tlist in (props.get("tags"), r_props.get("tags")):
+                if isinstance(tlist, list):
+                    tags_all.extend(str(t) for t in tlist if str(t).strip())
+
+            taxa_ids: List[str] = []
+            for tx in res.get("taxa") or []:
+                if isinstance(tx, dict) and tx.get("id"):
+                    taxa_ids.append(str(tx["id"]))
+
+            extra_id_bits: List[str] = []
+            for k in ("cveId", "cve", "cweId", "cwe"):
+                if r_props.get(k):
+                    extra_id_bits.append(str(r_props[k]))
+                if props.get(k):
+                    extra_id_bits.append(str(props[k]))
+            for k in ("cves", "cveIds", "cweIds", "cwes"):
+                for container in (r_props.get(k), props.get(k)):
+                    if isinstance(container, list):
+                        extra_id_bits.extend(str(x) for x in container if x)
+
+            blob = " ".join(
+                [
+                    rid,
+                    title,
+                    msg,
+                    full_desc,
+                    help_txt,
+                    help_md[:600],
+                    " ".join(tags_all),
+                    " ".join(taxa_ids),
+                    " ".join(extra_id_bits),
+                ]
+            )
             cves, cwes = _extract_ids(blob)
-            out.append({
+
+            raw_kev = bool(
+                props.get("kevPriority")
+                or props.get("kev")
+                or r_props.get("kevPriority")
+                or r_props.get("kev")
+                or any(t.strip().lower() in ("cisa-kev", "kev") for t in tags_all)
+            )
+            # ManualVerify review items must not falsely trigger KEV/Critical CI failures unless include_review=True
+            kev_hint = raw_kev and (not is_review or include_review)
+
+            up_fps_raw = res.get("partialFingerprints")
+            upstream_fps = (
+                {str(k): str(v) for k, v in up_fps_raw.items() if k and v}
+                if isinstance(up_fps_raw, dict)
+                else {}
+            )
+
+            detail_txt = msg or full_desc or short_desc
+            rec: Dict[str, Any] = {
                 "index": raw_total,
                 "source_format": "sarif",
                 "rule_id": rid,
@@ -1089,8 +1276,32 @@ def _parse_sarif(obj: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int]:
                 "technology": None,
                 "cves": cves,
                 "cwes": cwes,
-                "detail": msg[:400],
-            })
+                "detail": detail_txt[:400],
+                "sarif_kind": kind_raw,
+                "review_required": is_review,
+            }
+            if kev_hint:
+                rec["kev_hint"] = True
+            if raw_kev and is_review and not include_review:
+                rec["review_kev_hint"] = True
+            if upstream_fps:
+                rec["upstream_fingerprints"] = upstream_fps
+            if driver_name:
+                rec["upstream_tool"] = driver_name
+            if driver_version:
+                rec["upstream_tool_version"] = driver_version
+            if help_md or help_txt:
+                rec["remediation_hint"] = (help_md or help_txt)[:600]
+            if isinstance(r_props.get("regulations"), list):
+                rec["regulations"] = [str(x) for x in r_props["regulations"][:12]]
+            if r_props.get("cvssV4_0") or props.get("cvssV4_0"):
+                rec["cvss_v4"] = r_props.get("cvssV4_0") or props.get("cvssV4_0")
+            out.append(rec)
+
+    if parse_stats is not None:
+        parse_stats["skipped_suppressed"] = skipped_suppressed
+        parse_stats["skipped_non_fail"] = skipped_non_fail
+        parse_stats["review_findings"] = review_count
     return out, raw_total
 
 
@@ -1278,11 +1489,17 @@ def _parse_ebpf_sentinel(obj: Any) -> Tuple[List[Dict[str, Any]], int]:
 
 
 def _parse_metamorph(obj: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int]:
-    """Reverse-ingest `xonoxitron/metamorph` prior-art & KEV variant bundles."""
+    """Reverse-ingest `xonoxitron/metamorph` prior-art, KEV variant bundles, and tool-run outputs.
+
+    Deduplicates primary CVEs & `(rule_id, cve, target)` across `kev_and_cve_variants` and
+    `findings` so `metamorph export --target boresight` never double-counts the primary CVE.
+    """
     out: List[Dict[str, Any]] = []
     raw_total = 0
     scenario = str(obj.get("scenario") or "")
     vuln_cls = str(obj.get("vuln_class") or "")
+    seen_by_key: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    seen_by_cve: Dict[str, Dict[str, Any]] = {}
 
     def _add(
         rule_id: str,
@@ -1292,13 +1509,42 @@ def _parse_metamorph(obj: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int]:
         tech: Optional[str],
         detail: str,
         extra_blob: str = "",
+        *,
+        from_findings: bool = False,
     ) -> None:
         nonlocal raw_total
+        cves, cwes = _extract_ids(f"{rule_id} {title} {detail} {extra_blob}")
+        primary_cve = cves[0].upper() if cves else ""
+        dedup_key = (rule_id.strip().lower(), primary_cve, target.strip().lower())
+        existing = seen_by_key.get(dedup_key)
+        if existing is None and from_findings and primary_cve and primary_cve in seen_by_cve:
+            cand = seen_by_cve[primary_cve]
+            cand_rid = str(cand.get("rule_id") or "").strip().upper()
+            if cand_rid == primary_cve or rule_id.strip().upper() == primary_cve or not target.strip() or target.strip().lower() == str(cand.get("target") or "").strip().lower():
+                existing = cand
+
+        if existing is not None:
+            # Merge richer metadata without double-counting
+            if _SEV_RANK.get(_norm_severity(sev), 0) > _SEV_RANK.get(existing["severity"], 0):
+                existing["severity"] = _norm_severity(sev)
+            if not existing.get("target") and target:
+                existing["target"] = target
+            if not existing.get("technology") and tech:
+                existing["technology"] = tech
+            for c in cves:
+                if c not in existing["cves"]:
+                    existing["cves"].append(c)
+            for cw in cwes:
+                if cw not in existing["cwes"]:
+                    existing["cwes"].append(cw)
+            if detail and detail not in existing["detail"] and len(existing["detail"]) < 360:
+                existing["detail"] = f"{existing['detail']} | {detail}"[:400]
+            return
+
         raw_total += 1
         if len(out) >= _MAX_ENRICH_FINDINGS:
             return
-        cves, cwes = _extract_ids(f"{rule_id} {title} {detail} {extra_blob}")
-        out.append({
+        rec: Dict[str, Any] = {
             "index": raw_total,
             "source_format": "metamorph",
             "rule_id": rule_id,
@@ -1309,7 +1555,11 @@ def _parse_metamorph(obj: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int]:
             "cves": cves,
             "cwes": cwes,
             "detail": detail[:400],
-        })
+        }
+        out.append(rec)
+        seen_by_key[dedup_key] = rec
+        if primary_cve and primary_cve not in seen_by_cve:
+            seen_by_cve[primary_cve] = rec
 
     # KEV/CVE variants
     for i, v in enumerate(obj.get("kev_and_cve_variants") or obj.get("variants") or [], 1):
@@ -1321,19 +1571,29 @@ def _parse_metamorph(obj: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int]:
         sev = str(v.get("severity") or ("critical" if v.get("kev") else "high"))
         tgt = str(v.get("target") or tech or cid)
         detail = str(v.get("description") or v.get("mutation") or scenario or name)
-        _add(cid, name, sev, tgt, tech, detail, f"{cid} {vuln_cls}")
+        _add(cid, name, sev, tgt, tech, detail, f"{cid} {vuln_cls}", from_findings=False)
 
-    # Direct metamorph findings / mutated payloads
-    for i, f in enumerate(obj.get("findings") or [], 1):
+    # Direct metamorph findings / mutated payloads / tool-run parsed_findings
+    findings_src = obj.get("findings") or obj.get("parsed_findings") or []
+    for i, f in enumerate(findings_src, 1):
         if not isinstance(f, dict):
             continue
-        rid = str(f.get("id") or f.get("rule_id") or f"metamorph-{i}")
+        rid = str(f.get("id") or f.get("rule_id") or f.get("cve_id") or f"metamorph-{i}")
         title = str(f.get("title") or f.get("name") or rid)
         sev = str(f.get("severity") or "medium")
         tgt = str(f.get("target") or f.get("url") or f.get("endpoint") or "")
         tech = str(f.get("technology") or "").strip() or None
         detail = str(f.get("detail") or f.get("payload") or f.get("description") or scenario)
-        _add(rid, title, sev, tgt, tech, detail, f"{vuln_cls} {f.get('cve_id') or ''} {f.get('cwe_id') or ''}")
+        _add(
+            rid,
+            title,
+            sev,
+            tgt,
+            tech,
+            detail,
+            f"{vuln_cls} {f.get('cve_id') or ''} {f.get('cwe_id') or ''}",
+            from_findings=True,
+        )
 
     # Fallback: if only prior_art_reports or defense_bypass_precedents exist
     if raw_total == 0:
@@ -1645,6 +1905,453 @@ def _looks_like_caplock_dict(obj: Dict[str, Any]) -> bool:
     return False
 
 
+def _parse_shearwall(
+    obj: Any,
+    *,
+    include_review: bool = False,
+    parse_stats: Optional[Dict[str, int]] = None,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Native parser for `xonoxitron/shearwall` `shearwall.agent-report/v1` JSON reports."""
+    out: List[Dict[str, Any]] = []
+    raw_total = 0
+    skipped_non_fail = 0
+    review_count = 0
+
+    records: List[Dict[str, Any]] = []
+    if isinstance(obj, list):
+        records = [x for x in obj if isinstance(x, dict)]
+    elif isinstance(obj, dict):
+        for key in ("findings", "failed_controls", "controls", "checks"):
+            val = obj.get(key)
+            if isinstance(val, list):
+                records.extend(x for x in val if isinstance(x, dict))
+                if records:
+                    break
+        if not records and ("control_id" in obj or "verdict" in obj):
+            records = [obj]
+
+    host_fallback = str((obj.get("host") or obj.get("target") or obj.get("profile") or "") if isinstance(obj, dict) else "").strip()
+    for i, item in enumerate(records, 1):
+        verdict = str(item.get("verdict") or item.get("status") or "Fail").strip().lower()
+        if verdict in ("pass", "passed", "notapplicable", "not_applicable", "skipped"):
+            skipped_non_fail += 1
+            continue
+        is_review = verdict in ("manualverify", "manual_verify", "review", "unknown")
+        if is_review:
+            review_count += 1
+
+        raw_total += 1
+        if len(out) >= _MAX_ENRICH_FINDINGS:
+            continue
+
+        cid = str(item.get("control_id") or item.get("id") or item.get("rule_id") or f"shearwall-{i}").strip()
+        title = str(item.get("title") or item.get("name") or cid).strip()
+        sev_raw = item.get("severity") or item.get("risk") or "medium"
+        sev = _numeric_severity_band(sev_raw) or _norm_severity(str(sev_raw))
+        if is_review and not include_review:
+            sev = "info"
+        tgt = str(item.get("target") or item.get("resource") or item.get("path") or host_fallback or cid).strip()
+        remed = str(item.get("remediation") or item.get("fix") or "").strip()
+        detail = str(item.get("detail") or item.get("message") or item.get("rationale") or remed or title).strip()
+        regs = [str(r) for r in (item.get("regulations") or []) if str(r).strip()]
+        tags = [str(t) for t in (item.get("tags") or []) if str(t).strip()]
+        extra = " ".join([*regs, *tags, str(item.get("cwe") or ""), str(item.get("cve") or ""), remed[:300]])
+        cves, cwes = _extract_ids(f"{cid} {title} {detail} {extra}")
+        raw_kev = bool(
+            item.get("kev_priority")
+            or item.get("kevPriority")
+            or item.get("kev")
+            or any(t.lower() in ("cisa-kev", "kev") for t in tags)
+        )
+        kev_hint = raw_kev and (not is_review or include_review)
+        rec: Dict[str, Any] = {
+            "index": raw_total,
+            "source_format": "shearwall",
+            "rule_id": cid,
+            "title": title,
+            "severity": sev,
+            "target": tgt,
+            "technology": None,
+            "cves": cves,
+            "cwes": cwes,
+            "detail": detail[:400],
+            "review_required": is_review,
+            "upstream_tool": "SHEARWALL",
+        }
+        if kev_hint:
+            rec["kev_hint"] = True
+        if remed:
+            rec["remediation_hint"] = remed[:600]
+        if regs:
+            rec["regulations"] = regs[:12]
+        fp_up = item.get("fingerprint") or item.get("control_fingerprint")
+        if fp_up:
+            rec["upstream_fingerprints"] = {"shearwallControlFingerprint/v1": str(fp_up)}
+        out.append(rec)
+
+    if parse_stats is not None:
+        parse_stats["skipped_non_fail"] = skipped_non_fail
+        parse_stats["review_findings"] = review_count
+    return out, raw_total
+
+
+def _parse_trivy(obj: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int]:
+    """Native parser for Aqua Trivy JSON (`Results[].{Vulnerabilities,Misconfigurations,Secrets}`)."""
+    out: List[Dict[str, Any]] = []
+    raw_total = 0
+    results = obj.get("Results") or []
+    if not isinstance(results, list):
+        return [], 0
+
+    for res in results:
+        if not isinstance(res, dict):
+            continue
+        res_target = str(res.get("Target") or obj.get("ArtifactName") or "").strip()
+
+        for v in res.get("Vulnerabilities") or []:
+            if not isinstance(v, dict):
+                continue
+            raw_total += 1
+            if len(out) >= _MAX_ENRICH_FINDINGS:
+                continue
+            vid = str(v.get("VulnerabilityID") or f"trivy-vuln-{raw_total}").strip()
+            pkg = str(v.get("PkgName") or "").strip()
+            ver = str(v.get("InstalledVersion") or "").strip()
+            fixed = str(v.get("FixedVersion") or "").strip()
+            tech = f"{pkg} {ver}".strip() if pkg else None
+            purl = str((v.get("PkgIdentifier") or {}).get("PURL") or v.get("PkgID") or "").strip()
+            if purl and not purl.startswith("pkg:"):
+                purl = ""
+            title = str(v.get("Title") or f"{vid} in {tech or res_target}").strip()
+            sev = _norm_severity(str(v.get("Severity") or "medium"))
+            cwe_list = [str(x) for x in (v.get("CweIDs") or []) if x]
+            desc = str(v.get("Description") or "").strip()
+            detail = f"{desc} (fixed: {fixed})".strip() if fixed else (desc or title)
+            cves, cwes = _extract_ids(f"{vid} {title} {detail} {' '.join(cwe_list)}")
+            rec: Dict[str, Any] = {
+                "index": raw_total,
+                "source_format": "trivy",
+                "rule_id": vid,
+                "title": title,
+                "severity": sev,
+                "target": f"{res_target} ({pkg}@{ver})" if res_target and pkg else (res_target or tech or vid),
+                "technology": tech,
+                "cves": cves,
+                "cwes": cwes,
+                "detail": detail[:400],
+                "upstream_tool": "Trivy",
+            }
+            if purl:
+                rec["purl"] = purl
+            if fixed:
+                rec["remediation_hint"] = f"Upgrade {pkg} from {ver or 'current'} to {fixed}."
+            out.append(rec)
+
+        for m in res.get("Misconfigurations") or []:
+            if not isinstance(m, dict):
+                continue
+            if str(m.get("Status") or "FAIL").strip().upper() == "PASS":
+                continue
+            raw_total += 1
+            if len(out) >= _MAX_ENRICH_FINDINGS:
+                continue
+            mid = str(m.get("ID") or m.get("AVDID") or f"trivy-misconfig-{raw_total}").strip()
+            title = str(m.get("Title") or mid).strip()
+            sev = _norm_severity(str(m.get("Severity") or "medium"))
+            msg = str(m.get("Message") or m.get("Description") or title).strip()
+            remed = str(m.get("Resolution") or "").strip()
+            cves, cwes = _extract_ids(f"{mid} {title} {msg} {remed}")
+            rec = {
+                "index": raw_total,
+                "source_format": "trivy",
+                "rule_id": mid,
+                "title": title,
+                "severity": sev,
+                "target": res_target or mid,
+                "technology": None,
+                "cves": cves,
+                "cwes": cwes,
+                "detail": msg[:400],
+                "upstream_tool": "Trivy",
+            }
+            if remed:
+                rec["remediation_hint"] = remed[:600]
+            out.append(rec)
+
+        for sec in res.get("Secrets") or []:
+            if not isinstance(sec, dict):
+                continue
+            raw_total += 1
+            if len(out) >= _MAX_ENRICH_FINDINGS:
+                continue
+            sid = str(sec.get("RuleID") or f"trivy-secret-{raw_total}").strip()
+            title = str(sec.get("Title") or f"Hardcoded secret: {sid}").strip()
+            sev = _norm_severity(str(sec.get("Severity") or "high"))
+            line = sec.get("StartLine")
+            tgt = f"{res_target}:{line}" if res_target and line else (res_target or sid)
+            out.append({
+                "index": raw_total,
+                "source_format": "trivy",
+                "rule_id": sid,
+                "title": title,
+                "severity": sev,
+                "target": tgt,
+                "technology": None,
+                "cves": [],
+                "cwes": ["CWE-798"],
+                "detail": f"Secret category={sec.get('Category') or 'credential'} detected in {tgt}"[:400],
+                "upstream_tool": "Trivy",
+            })
+
+    return out, raw_total
+
+
+def _parse_semgrep(obj: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int]:
+    """Native parser for Semgrep `--json` output."""
+    out: List[Dict[str, Any]] = []
+    raw_total = 0
+    for item in obj.get("results") or []:
+        if not isinstance(item, dict):
+            continue
+        raw_total += 1
+        if len(out) >= _MAX_ENRICH_FINDINGS:
+            continue
+        check_id = str(item.get("check_id") or f"semgrep-{raw_total}").strip()
+        path = str(item.get("path") or "").strip()
+        line = (item.get("start") or {}).get("line") if isinstance(item.get("start"), dict) else None
+        target = f"{path}:{line}" if path and line else path
+        extra = item.get("extra") if isinstance(item.get("extra"), dict) else {}
+        meta = extra.get("metadata") if isinstance(extra.get("metadata"), dict) else {}
+        msg = str(extra.get("message") or check_id).strip()
+        sev_raw = meta.get("security-severity") or meta.get("impact") or extra.get("severity") or "medium"
+        sev = _numeric_severity_band(sev_raw) or _norm_severity(str(sev_raw))
+        cwe_raw = meta.get("cwe") or []
+        cwe_blob = " ".join(cwe_raw) if isinstance(cwe_raw, list) else str(cwe_raw)
+        owasp_raw = meta.get("owasp") or []
+        owasp_blob = " ".join(owasp_raw) if isinstance(owasp_raw, list) else str(owasp_raw)
+        cves, cwes = _extract_ids(f"{check_id} {msg} {cwe_blob} {owasp_blob}")
+        rec: Dict[str, Any] = {
+            "index": raw_total,
+            "source_format": "semgrep",
+            "rule_id": check_id,
+            "title": msg[:140] or check_id,
+            "severity": sev,
+            "target": target,
+            "technology": None,
+            "cves": cves,
+            "cwes": cwes,
+            "detail": msg[:400],
+            "upstream_tool": "Semgrep",
+        }
+        if extra.get("fingerprint"):
+            rec["upstream_fingerprints"] = {"semgrep/v1": str(extra["fingerprint"])}
+        if extra.get("fix"):
+            rec["remediation_hint"] = str(extra["fix"])[:600]
+        out.append(rec)
+    return out, raw_total
+
+
+def _parse_checkov(obj: Any) -> Tuple[List[Dict[str, Any]], int]:
+    """Native parser for Bridgecrew Checkov IaC `--output json` reports (single dict or array)."""
+    out: List[Dict[str, Any]] = []
+    raw_total = 0
+    sections = obj if isinstance(obj, list) else ([obj] if isinstance(obj, dict) else [])
+    for sec in sections:
+        if not isinstance(sec, dict):
+            continue
+        check_type = str(sec.get("check_type") or "iac").strip()
+        res_block = sec.get("results") if isinstance(sec.get("results"), dict) else {}
+        for fc in res_block.get("failed_checks") or []:
+            if not isinstance(fc, dict):
+                continue
+            raw_total += 1
+            if len(out) >= _MAX_ENRICH_FINDINGS:
+                continue
+            cid = str(fc.get("check_id") or f"checkov-{raw_total}").strip()
+            name = str(fc.get("check_name") or cid).strip()
+            fpath = str(fc.get("file_path") or "").lstrip("/")
+            lines = fc.get("file_line_range")
+            line_no = lines[0] if isinstance(lines, list) and lines else None
+            resource = str(fc.get("resource") or "").strip()
+            target = f"{fpath}:{line_no}" if fpath and line_no else (fpath or resource or cid)
+            sev_raw = fc.get("severity") or ("high" if any(k in name.lower() for k in ("public", "encrypt", "admin", "root", "privilege", "secret")) else "medium")
+            sev = _norm_severity(str(sev_raw))
+            guide = str(fc.get("guideline") or "").strip()
+            detail = f"[{check_type}] {name} on {resource or target}".strip()
+            cves, cwes = _extract_ids(f"{cid} {name} {detail} {guide}")
+            rec: Dict[str, Any] = {
+                "index": raw_total,
+                "source_format": "checkov",
+                "rule_id": cid,
+                "title": name,
+                "severity": sev,
+                "target": target,
+                "technology": check_type,
+                "cves": cves,
+                "cwes": cwes,
+                "detail": detail[:400],
+                "upstream_tool": "Checkov",
+            }
+            if guide:
+                rec["remediation_hint"] = f"Checkov guideline: {guide}"
+            out.append(rec)
+    return out, raw_total
+
+
+def _parse_checksec(obj: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], int]:
+    """Native parser for `checksec --format=json` ELF binary hardening audit reports."""
+    out: List[Dict[str, Any]] = []
+    raw_total = 0
+
+    def _add(bin_path: str, rule_id: str, title: str, sev: str, cwe: str, detail: str, remed: str) -> None:
+        nonlocal raw_total
+        raw_total += 1
+        if len(out) >= _MAX_ENRICH_FINDINGS:
+            return
+        out.append({
+            "index": raw_total,
+            "source_format": "checksec",
+            "rule_id": rule_id,
+            "title": title,
+            "severity": sev,
+            "target": bin_path,
+            "technology": "elf-binary",
+            "cves": [],
+            "cwes": [cwe],
+            "detail": detail[:400],
+            "remediation_hint": remed,
+            "upstream_tool": "checksec",
+        })
+
+    for bin_path, meta in obj.items():
+        if not isinstance(meta, dict):
+            continue
+        nx = str(meta.get("nx") or "").strip().lower()
+        relro = str(meta.get("relro") or "").strip().lower()
+        canary = str(meta.get("canary") or "").strip().lower()
+        pie = str(meta.get("pie") or "").strip().lower()
+        rpath = str(meta.get("rpath") or "").strip().lower()
+        runpath = str(meta.get("runpath") or "").strip().lower()
+        fortify = str(meta.get("fortify_source") or "").strip().lower()
+
+        if nx in ("no", "disabled", "false"):
+            _add(
+                bin_path,
+                "checksec-no-nx",
+                f"Executable stack (NX disabled) in {bin_path}",
+                "high",
+                "CWE-119",
+                f"Binary {bin_path} lacks NX/DEP stack execution protection (nx={nx}).",
+                "Recompile with -Wl,-z,noexecstack (remove executable GNU_STACK).",
+            )
+        if relro in ("no", "none", "disabled"):
+            _add(
+                bin_path,
+                "checksec-no-relro",
+                f"Missing RELRO protection in {bin_path}",
+                "medium",
+                "CWE-119",
+                f"Binary {bin_path} has writable GOT entries (relro={relro}).",
+                "Link with -Wl,-z,relro,-z,now for Full RELRO.",
+            )
+        if canary in ("no", "disabled", "false"):
+            _add(
+                bin_path,
+                "checksec-no-canary",
+                f"Missing stack canary in {bin_path}",
+                "medium",
+                "CWE-121",
+                f"Binary {bin_path} lacks stack smashing protection (canary={canary}).",
+                "Compile with -fstack-protector-strong.",
+            )
+        if pie in ("no", "disabled", "false"):
+            _add(
+                bin_path,
+                "checksec-no-pie",
+                f"Position-Independent Executable (PIE) disabled in {bin_path}",
+                "medium",
+                "CWE-119",
+                f"Binary {bin_path} is non-PIE, weakening ASLR (pie={pie}).",
+                "Compile and link with -fPIE -pie.",
+            )
+        if rpath in ("yes", "enabled", "true") or runpath in ("yes", "enabled", "true"):
+            _add(
+                bin_path,
+                "checksec-rpath-set",
+                f"Untrusted library search path (RPATH/RUNPATH) in {bin_path}",
+                "high",
+                "CWE-426",
+                f"Binary {bin_path} embeds RPATH/RUNPATH (rpath={rpath}, runpath={runpath}), risking shared-library hijack.",
+                "Strip RPATH/RUNPATH or restrict to immutable root-owned system directories.",
+            )
+        if fortify in ("no", "disabled", "false"):
+            _add(
+                bin_path,
+                "checksec-no-fortify",
+                f"FORTIFY_SOURCE disabled in {bin_path}",
+                "low",
+                "CWE-120",
+                f"Binary {bin_path} was built without glibc FORTIFY_SOURCE bounds checks.",
+                "Compile with -O2 -D_FORTIFY_SOURCE=3.",
+            )
+    return out, raw_total
+
+
+def _looks_like_shearwall_dict(obj: Dict[str, Any]) -> bool:
+    schema = str(obj.get("schema") or obj.get("schema_version") or "").lower()
+    tool_s = str(obj.get("tool") or obj.get("tool_name") or "").lower()
+    if "shearwall" in schema or "shearwall" in tool_s:
+        return True
+    if any(k in obj for k in ("failed_controls", "controls")) and any(
+        k in obj for k in ("profile", "tier", "compliance_score", "hardening_score", "regulations")
+    ):
+        return True
+    return False
+
+
+def _looks_like_trivy_dict(obj: Dict[str, Any]) -> bool:
+    if isinstance(obj.get("Results"), list) and (
+        "SchemaVersion" in obj or "ArtifactName" in obj or "ArtifactType" in obj
+    ):
+        return True
+    return False
+
+
+def _looks_like_semgrep_dict(obj: Dict[str, Any]) -> bool:
+    results = obj.get("results")
+    if isinstance(results, list) and (
+        "errors" in obj or "paths" in obj or "version" in obj
+    ):
+        if not results:
+            return "paths" in obj and "errors" in obj
+        first = results[0]
+        if isinstance(first, dict) and "check_id" in first and "extra" in first:
+            return True
+    return False
+
+
+def _looks_like_checkov_dict(obj: Dict[str, Any]) -> bool:
+    return (
+        "check_type" in obj
+        and isinstance(obj.get("results"), dict)
+        and (
+            "failed_checks" in obj["results"]
+            or "passed_checks" in obj["results"]
+        )
+    )
+
+
+def _looks_like_checksec_dict(obj: Dict[str, Any]) -> bool:
+    if not obj:
+        return False
+    first_val = next(iter(obj.values()), None)
+    if isinstance(first_val, dict) and {"relro", "nx", "pie"}.issubset(
+        {str(k).lower() for k in first_val.keys()}
+    ):
+        return True
+    return False
+
+
 def _parse_ndjson_dicts(text: str) -> Optional[List[Dict[str, Any]]]:
     objs: List[Dict[str, Any]] = []
     for line in text.splitlines():
@@ -1661,7 +2368,13 @@ def _parse_ndjson_dicts(text: str) -> Optional[List[Dict[str, Any]]]:
     return objs if objs else None
 
 
-def _detect_and_parse(raw_bytes: bytes, fmt: str) -> Tuple[str, List[Dict[str, Any]], int]:
+def _detect_and_parse(
+    raw_bytes: bytes,
+    fmt: str,
+    *,
+    include_review: bool = False,
+    parse_stats: Optional[Dict[str, int]] = None,
+) -> Tuple[str, List[Dict[str, Any]], int]:
     req_fmt = (fmt or "auto").strip().lower()
     if req_fmt not in _VALID_ENRICH_FORMATS:
         raise ValueError(f"Unsupported format {fmt!r}. Expected one of: {', '.join(_VALID_ENRICH_FORMATS)}.")
@@ -1684,7 +2397,7 @@ def _detect_and_parse(raw_bytes: bytes, fmt: str) -> Tuple[str, List[Dict[str, A
 
     text = raw_bytes.decode("utf-8", errors="replace").strip()
 
-    # Try single JSON document first (SARIF, SBOM, Bulkhead, Caplock, Metamorph, eBPF-Sentinel JSON, or Nuclei JSON)
+    # Try single JSON document first
     try:
         parsed_json = json.loads(text)
     except json.JSONDecodeError:
@@ -1692,6 +2405,21 @@ def _detect_and_parse(raw_bytes: bytes, fmt: str) -> Tuple[str, List[Dict[str, A
 
     if isinstance(parsed_json, dict):
         schema_tag = str(parsed_json.get("schema") or "").lower()
+        if req_fmt == "shearwall" or (req_fmt == "auto" and _looks_like_shearwall_dict(parsed_json)):
+            items, raw_total = _parse_shearwall(parsed_json, include_review=include_review, parse_stats=parse_stats)
+            return "shearwall", items, raw_total
+        if req_fmt == "trivy" or (req_fmt == "auto" and _looks_like_trivy_dict(parsed_json)):
+            items, raw_total = _parse_trivy(parsed_json)
+            return "trivy", items, raw_total
+        if req_fmt == "semgrep" or (req_fmt == "auto" and _looks_like_semgrep_dict(parsed_json)):
+            items, raw_total = _parse_semgrep(parsed_json)
+            return "semgrep", items, raw_total
+        if req_fmt == "checkov" or (req_fmt == "auto" and _looks_like_checkov_dict(parsed_json)):
+            items, raw_total = _parse_checkov(parsed_json)
+            return "checkov", items, raw_total
+        if req_fmt == "checksec" or (req_fmt == "auto" and _looks_like_checksec_dict(parsed_json)):
+            items, raw_total = _parse_checksec(parsed_json)
+            return "checksec", items, raw_total
         if req_fmt == "bulkhead" or (req_fmt == "auto" and _looks_like_bulkhead_dict(parsed_json)):
             items, raw_total = _parse_bulkhead(parsed_json)
             return "bulkhead", items, raw_total
@@ -1703,6 +2431,7 @@ def _detect_and_parse(raw_bytes: bytes, fmt: str) -> Tuple[str, List[Dict[str, A
             and (
                 schema_tag.startswith("xonoxitron.metamorph")
                 or "kev_and_cve_variants" in parsed_json
+                or ("tool_name" in parsed_json and "parsed_findings" in parsed_json)
                 or ("prior_art_reports" in parsed_json and "defense_bypass_precedents" in parsed_json)
             )
         ):
@@ -1722,7 +2451,7 @@ def _detect_and_parse(raw_bytes: bytes, fmt: str) -> Tuple[str, List[Dict[str, A
             req_fmt == "auto"
             and ("runs" in parsed_json and ("version" in parsed_json or "$schema" in parsed_json))
         ):
-            items, raw_total = _parse_sarif(parsed_json)
+            items, raw_total = _parse_sarif(parsed_json, include_review=include_review, parse_stats=parse_stats)
             return "sarif", items, raw_total
         if req_fmt == "sbom" or (
             req_fmt == "auto"
@@ -1744,12 +2473,19 @@ def _detect_and_parse(raw_bytes: bytes, fmt: str) -> Tuple[str, List[Dict[str, A
             return "nuclei", items, raw_total
         raise ValueError(
             "Unrecognized JSON finding schema; expected SARIF 2.1.0, CycloneDX/SPDX SBOM, "
-            "Nuclei JSON, Bulkhead RAM-KEV/OCSF JSON, Caplock audit-mcp/ActionReceipt JSON, "
+            "Nuclei JSON, Trivy JSON, Semgrep JSON, Checkov JSON, Checksec JSON, Shearwall JSON, "
+            "Bulkhead RAM-KEV/OCSF JSON, Caplock audit-mcp/ActionReceipt JSON, "
             "Metamorph JSON, or eBPF-Sentinel JSON."
         )
 
     if isinstance(parsed_json, list):
         first_dict = next((x for x in parsed_json if isinstance(x, dict)), None)
+        if req_fmt == "checkov" or (req_fmt == "auto" and first_dict and _looks_like_checkov_dict(first_dict)):
+            items, raw_total = _parse_checkov(parsed_json)
+            return "checkov", items, raw_total
+        if req_fmt == "shearwall" or (req_fmt == "auto" and first_dict and _looks_like_shearwall_dict(first_dict)):
+            items, raw_total = _parse_shearwall(parsed_json, include_review=include_review, parse_stats=parse_stats)
+            return "shearwall", items, raw_total
         if req_fmt == "bulkhead" or (req_fmt == "auto" and first_dict and _looks_like_bulkhead_dict(first_dict)):
             items, raw_total = _parse_bulkhead(parsed_json)
             return "bulkhead", items, raw_total
@@ -2087,8 +2823,9 @@ def enrich_findings(
     limit: int = 3,
     fail_on: str = "none",
     epss_threshold_pct: float = 50.0,
+    include_review: bool = False,
 ) -> Dict[str, Any]:
-    """Parse and enrich Nuclei/Burp/SARIF/Nmap/SBOM/eBPF-Sentinel/Metamorph findings 100% offline."""
+    """Parse and enrich Nuclei/Burp/SARIF/Nmap/SBOM/Trivy/Semgrep/Checkov/Checksec/Shearwall/Bulkhead/Caplock/eBPF-Sentinel/Metamorph findings 100% offline."""
     t0 = time.perf_counter()
     raw_bytes = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
     cap = min(max(int(max_bytes or MAX_ENRICH_BYTES), 1024), MAX_ENRICH_BYTES)
@@ -2103,7 +2840,17 @@ def enrich_findings(
     lim = min(max(int(limit or 3), 1), 10)
     epss_thresh = max(0.0, min(100.0, float(epss_threshold_pct)))
 
-    detected_fmt, parsed, raw_input_findings = _detect_and_parse(raw_bytes, fmt)
+    parse_stats: Dict[str, int] = {
+        "skipped_suppressed": 0,
+        "skipped_non_fail": 0,
+        "review_findings": 0,
+    }
+    detected_fmt, parsed, raw_input_findings = _detect_and_parse(
+        raw_bytes,
+        fmt,
+        include_review=include_review,
+        parse_stats=parse_stats,
+    )
     truncated = raw_input_findings > len(parsed)
 
     # Pass 1: Resolve CVE & OSV intelligence + prepare canonical search queries for every finding
@@ -2292,20 +3039,26 @@ def enrich_findings(
             })
 
         eff_sev = item["severity"]
-        for ci in cve_intel:
-            csev = _norm_severity(ci.get("severity"))
-            if _SEV_RANK.get(csev, 0) > _SEV_RANK.get(eff_sev, 0):
-                eff_sev = csev
-        for adv in osv_hits:
-            asev = _norm_severity(adv.get("severity"))
-            if _SEV_RANK.get(asev, 0) > _SEV_RANK.get(eff_sev, 0):
-                eff_sev = asev
-            if adv.get("cvss") is not None:
-                acvss = float(adv["cvss"])
-                if max_cvss is None or acvss > max_cvss:
-                    max_cvss = acvss
+        is_non_blocking_review = bool(item.get("review_required")) and not include_review
+        if not is_non_blocking_review:
+            for ci in cve_intel:
+                csev = _norm_severity(ci.get("severity"))
+                if _SEV_RANK.get(csev, 0) > _SEV_RANK.get(eff_sev, 0):
+                    eff_sev = csev
+            for adv in osv_hits:
+                asev = _norm_severity(adv.get("severity"))
+                if _SEV_RANK.get(asev, 0) > _SEV_RANK.get(eff_sev, 0):
+                    eff_sev = asev
+                if adv.get("cvss") is not None:
+                    acvss = float(adv["cvss"])
+                    if max_cvss is None or acvss > max_cvss:
+                        max_cvss = acvss
+        else:
+            kev_active = False
 
-        if kev_active or max_epss >= epss_thresh:
+        if is_non_blocking_review:
+            priority = "P3-INFO"
+        elif kev_active or max_epss >= epss_thresh:
             priority = "P0-KEV"
         elif eff_sev in ("critical", "high") or (max_cvss is not None and max_cvss >= 7.0):
             priority = "P1-HIGH"
@@ -2389,13 +3142,14 @@ def enrich_findings(
 
         violated = False
         reason = ""
-        if policy == "kev" and (kev_active or max_epss >= epss_thresh):
-            violated = True
-            reason = "CISA KEV active or EPSS above threshold"
-        elif policy in ("critical", "high", "medium", "low"):
-            if _SEV_RANK.get(eff_sev, 0) >= _SEV_RANK[policy] or kev_active:
+        if not is_non_blocking_review:
+            if policy == "kev" and (kev_active or max_epss >= epss_thresh):
                 violated = True
-                reason = f"severity={eff_sev} meets/exceeds fail_on={policy}"
+                reason = "CISA KEV active or EPSS above threshold"
+            elif policy in ("critical", "high", "medium", "low"):
+                if _SEV_RANK.get(eff_sev, 0) >= _SEV_RANK[policy] or kev_active:
+                    violated = True
+                    reason = f"severity={eff_sev} meets/exceeds fail_on={policy}"
         if violated:
             policy_violations.append({
                 "index": item["index"],
@@ -2424,6 +3178,9 @@ def enrich_findings(
         "raw_input_findings": raw_input_findings,
         "total_findings": len(enriched),
         "truncated": truncated,
+        "skipped_suppressed": int(parse_stats.get("skipped_suppressed", 0)),
+        "skipped_non_fail": int(parse_stats.get("skipped_non_fail", 0)),
+        "review_findings": int(parse_stats.get("review_findings", 0)),
         "unique_queries_batched": len(precomputed_vecs),
         "p0_kev": p_counts["P0-KEV"],
         "p1_high": p_counts["P1-HIGH"],
@@ -2531,19 +3288,54 @@ def _render_enrich_markdown(
 
 def _render_enrich_sarif(findings: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     level_map = {"critical": "error", "high": "error", "medium": "warning", "low": "note", "info": "note"}
-    rules_map: Dict[str, Dict[str, Any]] = {}
+    rules_list: List[Dict[str, Any]] = []
+    rule_index_map: Dict[str, int] = {}
     results: List[Dict[str, Any]] = []
+
     for f in findings:
         rid = str(f["rule_id"] or f"boresight-{f['index']}")
-        if rid not in rules_map:
-            rules_map[rid] = {
+        eff_sev = str(f.get("effective_severity") or f.get("severity") or "info")
+        sec_sev = _sarif_security_severity_str(eff_sev, f.get("max_cvss"))
+        rule_lvl = level_map.get(eff_sev, "note")
+        precision = "high" if (f.get("kev_active") or f.get("cve_intelligence")) else "medium"
+        if rid not in rule_index_map:
+            rule_index_map[rid] = len(rules_list)
+            tags = list(
+                dict.fromkeys(
+                    [
+                        "security",
+                        f["priority"],
+                        *(["cisa-kev"] if f.get("kev_active") else []),
+                        *f["cwes"][:3],
+                    ]
+                )
+            )
+            rule_entry: Dict[str, Any] = {
                 "id": rid,
                 "name": f["title"][:120],
                 "shortDescription": {"text": f["title"][:240]},
+                "defaultConfiguration": {"level": rule_lvl},
                 "properties": {
-                    "tags": list(dict.fromkeys(["security", f["priority"], *f["cwes"][:3]])),
+                    "tags": tags,
+                    "security-severity": sec_sev,
+                    "precision": precision,
+                    "severity": eff_sev,
                 },
             }
+            if f.get("detail"):
+                rule_entry["fullDescription"] = {"text": str(f["detail"])[:500]}
+            if f.get("remediation_hint"):
+                rule_entry["help"] = {
+                    "text": str(f["remediation_hint"])[:600],
+                    "markdown": str(f["remediation_hint"])[:600],
+                }
+            elif f.get("owasp_remediation"):
+                fix0 = f["owasp_remediation"][0]
+                fix_txt = f"{fix0.get('title', '')}: {fix0.get('snippet', '')}".strip(": ")
+                if fix_txt:
+                    rule_entry["help"] = {"text": fix_txt[:600], "markdown": fix_txt[:600]}
+            rules_list.append(rule_entry)
+
         cve_str = ", ".join(c["id"] for c in f["cve_intelligence"][:3])
         fix_str = f["owasp_remediation"][0]["title"] if f["owasp_remediation"] else ""
         msg = f"[{f['priority']}] {f['title']}"
@@ -2551,26 +3343,49 @@ def _render_enrich_sarif(findings: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
             msg += f" | CVEs: {cve_str}"
         if fix_str:
             msg += f" | Fix: {fix_str}"
+
+        fps: Dict[str, str] = {"boresight/v1": f["fingerprint"]}
+        up_fps = f.get("upstream_fingerprints")
+        if isinstance(up_fps, dict):
+            for k, v in up_fps.items():
+                if k and v and k not in fps:
+                    fps[str(k)] = str(v)
+
+        res_props: Dict[str, Any] = {
+            "security-severity": sec_sev,
+            "severity": eff_sev,
+            "boresight_priority": f["priority"],
+            "boresight_fingerprint": f["fingerprint"],
+            "kev_active": f["kev_active"],
+            "max_epss_percent": f["max_epss_percent"],
+            "max_cvss": f["max_cvss"],
+            "h1_precedents": [h["id"] for h in f["h1_precedents"][:3]],
+            "empirical_median_bounty_usd": f["empirical_median_bounty_usd"],
+        }
+        if f.get("review_required"):
+            res_props["review_required"] = True
+        if f.get("cves"):
+            res_props["cves"] = list(f["cves"][:8])
+        if f.get("cwes"):
+            res_props["cweIds"] = list(f["cwes"][:8])
+        if f.get("regulations"):
+            res_props["regulations"] = list(f["regulations"])
+
         entry: Dict[str, Any] = {
             "ruleId": rid,
-            "level": level_map.get(f["effective_severity"], "note"),
+            "ruleIndex": rule_index_map[rid],
+            "kind": "review" if f.get("review_required") else "fail",
+            "level": "note" if f.get("review_required") else rule_lvl,
             "message": {"text": msg},
-            "partialFingerprints": {"boresight/v1": f["fingerprint"]},
-            "properties": {
-                "boresight_priority": f["priority"],
-                "boresight_fingerprint": f["fingerprint"],
-                "kev_active": f["kev_active"],
-                "max_epss_percent": f["max_epss_percent"],
-                "max_cvss": f["max_cvss"],
-                "h1_precedents": [h["id"] for h in f["h1_precedents"][:3]],
-                "empirical_median_bounty_usd": f["empirical_median_bounty_usd"],
-            },
+            "partialFingerprints": fps,
+            "properties": res_props,
         }
         if f["target"]:
             entry["locations"] = [
                 {"physicalLocation": {"artifactLocation": {"uri": str(f["target"])}}}
             ]
         results.append(entry)
+
     return {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -2580,11 +3395,497 @@ def _render_enrich_sarif(findings: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
                     "driver": {
                         "name": APP_NAME,
                         "version": __version__,
+                        "semanticVersion": __version__,
                         "informationUri": "https://github.com/xonoxitron/boresight",
-                        "rules": list(rules_map.values()),
+                        "rules": rules_list,
                     }
                 },
+                "invocations": [{"executionSuccessful": True}],
                 "results": results,
             }
         ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 5. Empirical Target-Surface Profiler & Attack-Chain Correlator (100% Offline)
+# ---------------------------------------------------------------------------
+
+_PORT_SERVICE_HINTS: Dict[int, Tuple[str, str]] = {
+    22: ("openssh", "CWE-287"),
+    80: ("http", "CWE-319"),
+    443: ("https", "CWE-295"),
+    445: ("smb", "CWE-284"),
+    1433: ("mssql", "CWE-89"),
+    2375: ("docker", "CWE-306"),
+    3306: ("mysql", "CWE-89"),
+    3389: ("rdp", "CWE-287"),
+    5432: ("postgresql", "CWE-89"),
+    6379: ("redis", "CWE-306"),
+    6443: ("kubernetes", "CWE-284"),
+    8080: ("http-proxy", "CWE-918"),
+    8443: ("https-alt", "CWE-284"),
+    9000: ("sonarqube", "CWE-284"),
+    9200: ("elasticsearch", "CWE-306"),
+    27017: ("mongodb", "CWE-306"),
+}
+
+
+def profile_target(
+    rt: "ToolRuntime",
+    target: str,
+    *,
+    technologies: Optional[Sequence[str]] = None,
+    ports: Optional[Sequence[Any]] = None,
+    cwes: Optional[Sequence[str]] = None,
+    subdomains: Optional[Sequence[str]] = None,
+    program: Optional[str] = None,
+    limit: int = 6,
+) -> Dict[str, Any]:
+    """Empirical defensive target-surface & stack risk profiler (H1 / CWE / KEV / EPSS / OWASP / SigmaHQ)."""
+    t0 = time.perf_counter()
+    clean_target = (target or "").strip()[:200]
+    if not clean_target:
+        raise ValueError("target must be non-empty.")
+    lim = min(max(int(limit or 6), 1), 20)
+
+    tech_list: List[str] = []
+    for t in technologies or []:
+        s = str(t).strip()
+        if s and s not in tech_list:
+            tech_list.append(s)
+    inferred_cwes: List[str] = []
+    for cw in cwes or []:
+        m = _CWE_RE.search(str(cw))
+        if m:
+            norm_cw = m.group(0).upper()
+            if norm_cw not in inferred_cwes:
+                inferred_cwes.append(norm_cw)
+
+    port_profiles: List[Dict[str, Any]] = []
+    for p_raw in (ports or [])[:40]:
+        p_num: Optional[int] = None
+        p_svc = ""
+        if isinstance(p_raw, int) and not isinstance(p_raw, bool):
+            p_num = p_raw
+        elif isinstance(p_raw, dict):
+            try:
+                p_num = int(p_raw.get("port")) if p_raw.get("port") is not None else None
+            except (TypeError, ValueError):
+                p_num = None
+            p_svc = str(p_raw.get("service") or p_raw.get("product") or "").strip()
+            p_ver = str(p_raw.get("version") or "").strip()
+            if p_svc and f"{p_svc} {p_ver}".strip() not in tech_list:
+                tech_list.append(f"{p_svc} {p_ver}".strip())
+        else:
+            s_p = str(p_raw).strip()
+            if s_p.isdigit():
+                p_num = int(s_p)
+            elif "/" in s_p and s_p.split("/", 1)[0].isdigit():
+                p_num = int(s_p.split("/", 1)[0])
+        if p_num is not None and 1 <= p_num <= 65535:
+            hint = _PORT_SERVICE_HINTS.get(p_num)
+            if hint:
+                if not p_svc:
+                    p_svc = hint[0]
+                    if p_svc not in tech_list:
+                        tech_list.append(p_svc)
+                if hint[1] not in inferred_cwes:
+                    inferred_cwes.append(hint[1])
+            port_profiles.append({"port": p_num, "service": p_svc or "unknown"})
+
+    # 1) Match H1 program history & empirical payout/class distribution
+    prog_query = (program or clean_target).strip()
+    prog_history: Optional[Dict[str, Any]] = None
+    matched_program: Optional[str] = None
+    try:
+        ph = rt.execute(
+            "boresight_get_program_history",
+            {"program": prog_query, "limit": lim},
+            caller="workflow",
+            record_audit=False,
+        )["data"]
+        if ph and int(ph.get("total_reports") or 0) > 0:
+            prog_history = ph
+            matched_program = str(ph.get("program") or prog_query)
+    except Exception as exc:
+        logger.debug("Program history lookup skipped for %s: %s", prog_query, exc)
+
+    # 2) Evaluate stack CVEs, CISA KEV, FIRST EPSS, and OSV advisories
+    stack_cves: List[Dict[str, Any]] = []
+    seen_cve_ids: set[str] = set()
+    nuclei_cmds: List[str] = []
+    kev_count = 0
+    high_epss_count = 0
+    max_epss_pct = 0.0
+    max_cvss = 0.0
+
+    for tech in tech_list[:15]:
+        t_name, t_ver = cve_mod.parse_tech(tech)
+        cands = cve_mod.cves_for(rt.db, t_name or tech, lim * 3)
+        for c in cands:
+            cid = str(c.get("id") or "").upper()
+            if not cid or cid in seen_cve_ids:
+                continue
+            if t_ver and cve_mod.same_product(t_name, c) and cve_mod.looks_affected(t_ver, c) == "unlikely":
+                continue
+            full_c = cve_mod.get_cve(rt.db, cid) or c
+            seen_cve_ids.add(cid)
+            in_kev = bool(full_c.get("kev"))
+            epss_pct = round(float(full_c["epss"]) * 100.0, 1) if full_c.get("epss") is not None else 0.0
+            cvss_val = float(full_c["cvss"]) if full_c.get("cvss") is not None else None
+            if in_kev:
+                kev_count += 1
+            if epss_pct >= 10.0:
+                high_epss_count += 1
+            if epss_pct > max_epss_pct:
+                max_epss_pct = epss_pct
+            if cvss_val is not None and cvss_val > max_cvss:
+                max_cvss = cvss_val
+            if full_c.get("cwe"):
+                m_cw = _CWE_RE.search(str(full_c["cwe"]))
+                if m_cw and m_cw.group(0).upper() not in inferred_cwes:
+                    inferred_cwes.append(m_cw.group(0).upper())
+            ncmd = f"nuclei -id {cid} -u <target>" if full_c.get("template_path") else None
+            if ncmd and ncmd not in nuclei_cmds:
+                nuclei_cmds.append(ncmd)
+            stack_cves.append({
+                "id": cid,
+                "technology": tech,
+                "name": full_c.get("name"),
+                "severity": full_c.get("severity"),
+                "cvss": cvss_val,
+                "in_cisa_kev": in_kev,
+                "epss_percent": epss_pct,
+                "cwe": full_c.get("cwe"),
+                "nuclei_command": ncmd,
+            })
+
+    stack_cves.sort(
+        key=lambda x: (
+            0 if x["in_cisa_kev"] else 1,
+            -float(x["epss_percent"] or 0.0),
+            -float(x["cvss"] or 0.0),
+        )
+    )
+    stack_cves = stack_cves[: lim * 2]
+
+    # 3) Empirical H1 precedents & CWE frequency across stack/target
+    query_terms = " ".join(
+        p for p in [clean_target, *tech_list[:6], *inferred_cwes[:4]] if p
+    ).strip()[:300]
+    h1_hits = rt.search_engine.hybrid_search(
+        query_terms, scope="reports", mode="hybrid", limit=lim
+    ).get("results", [])
+    h1_precedents = [
+        {
+            "id": h.get("id"),
+            "title": h.get("title"),
+            "program": h.get("program"),
+            "severity": h.get("severity"),
+            "vuln_class": h.get("vuln_class"),
+            "bounty_usd": h.get("bounty_usd"),
+        }
+        for h in h1_hits[:lim]
+    ]
+    bounties = [float(h["bounty_usd"]) for h in h1_precedents if h.get("bounty_usd")]
+    payout_stats = _quartiles(bounties)
+
+    cwe_counts: Dict[str, int] = {}
+    for cw in inferred_cwes:
+        cwe_counts[cw] = cwe_counts.get(cw, 0) + 1
+    for h in h1_hits:
+        rid = h.get("id")
+        if isinstance(rid, int):
+            row = rt.db.fetchone("SELECT cwe_id FROM reports WHERE id = ?", (rid,))
+            if row and row["cwe_id"]:
+                m_cw = _CWE_RE.search(str(row["cwe_id"]))
+                if m_cw:
+                    cwe_id = m_cw.group(0).upper()
+                    cwe_counts[cwe_id] = cwe_counts.get(cwe_id, 0) + 1
+    cwe_profile = [
+        {"cwe_id": k, "evidence_count": v}
+        for k, v in sorted(cwe_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+    ]
+
+    # 4) Attack surface high-value host signals
+    supplied_hosts = [str(h).strip() for h in (subdomains or []) if str(h).strip()]
+    high_value_hosts = [h for h in supplied_hosts if _HIGH_VALUE_HOST_RE.search(h)][:20]
+    if not high_value_hosts and matched_program:
+        try:
+            surf = rt.execute(
+                "boresight_get_attack_surface",
+                {"program": matched_program, "limit": 20},
+                caller="workflow",
+                record_audit=False,
+            )["data"]
+            high_value_hosts = [
+                h for h in (surf.get("hosts") or []) if _HIGH_VALUE_HOST_RE.search(str(h))
+            ][:15]
+        except Exception as exc:
+            logger.debug("Attack surface lookup skipped for %s: %s", matched_program, exc)
+
+    # 5) Defensive triage playbooks (OWASP CheatSheets, WSTG, MITRE ATT&CK, SigmaHQ)
+    def _t_hits(src: str, q: str, k: int) -> List[Dict[str, Any]]:
+        try:
+            rows = rt.search_engine.hybrid_search(
+                q, scope="techniques", source=src, mode="hybrid", limit=k
+            ).get("results", [])
+            return [
+                {
+                    "id": r.get("id"),
+                    "title": r.get("title"),
+                    "topic": r.get("topic"),
+                    "snippet": (r.get("snippet") or "")[:220],
+                    "url": r.get("url"),
+                }
+                for r in rows[:k]
+            ]
+        except Exception as exc:
+            logger.debug("Profile technique search (%s) failed: %s", src, exc)
+            return []
+
+    owasp_fixes = _t_hits("OWASP-CheatSheets", query_terms, min(4, lim))
+    wstg_checks = _t_hits("OWASP-WSTG", query_terms, min(3, lim))
+    attack_techs = _t_hits("MITRE-ATTACK", query_terms, min(3, lim))
+    sigma_rules = _t_hits("SigmaHQ", query_terms, min(3, lim))
+
+    # 6) Empirical risk score (0..100, strictly grounded in observed KEV/EPSS/CVSS/H1/surface evidence)
+    score = 0.0
+    score += min(40.0, kev_count * 25.0)
+    score += min(25.0, (max_epss_pct / 100.0) * 25.0)
+    score += min(15.0, (max_cvss / 10.0) * 15.0)
+    score += min(10.0, len(h1_precedents) * 2.0)
+    score += min(10.0, len(high_value_hosts) * 1.5 + len(port_profiles) * 1.0)
+    risk_score = int(round(min(100.0, score)))
+    if kev_count > 0 or risk_score >= 80:
+        risk_tier = "CRITICAL"
+    elif risk_score >= 55:
+        risk_tier = "HIGH"
+    elif risk_score >= 25:
+        risk_tier = "MEDIUM"
+    else:
+        risk_tier = "LOW"
+
+    # Ranked defensive triage queue
+    triage_queue: List[Dict[str, Any]] = []
+    for c in stack_cves[:6]:
+        prio = "P0-KEV" if (c["in_cisa_kev"] or float(c["epss_percent"] or 0.0) >= 50.0) else "P1-HIGH"
+        triage_queue.append({
+            "priority": prio,
+            "kind": "cve_verification",
+            "subject": c["id"],
+            "rationale": f"{c['technology']}: CVSS {c['cvss'] or 'n/a'}, EPSS {c['epss_percent']}%"
+            + (" [CISA KEV]" if c["in_cisa_kev"] else ""),
+            "recommended_action": c["nuclei_command"] or f"Verify patch level for {c['technology']} against {c['id']}",
+        })
+    for cwe_item in cwe_profile[:4]:
+        triage_queue.append({
+            "priority": "P2-MED",
+            "kind": "cwe_hardening_check",
+            "subject": cwe_item["cwe_id"],
+            "rationale": f"Observed across {cwe_item['evidence_count']} empirical stack/H1 evidence records.",
+            "recommended_action": f"Audit target controls for {cwe_item['cwe_id']} using OWASP WSTG verification checklist.",
+        })
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    median_payout = payout_stats.get("median")
+    median_payout_label = f"${median_payout:,}" if median_payout else "n/a"
+    md_lines = [
+        f"# Boresight Defensive Target Risk Profile: {_escape_md_inline(clean_target, 120)}",
+        "",
+        f"- **Empirical Risk Score**: `{risk_score}/100` (**{risk_tier}**)",
+        f"- **Stack Audited**: {', '.join(f'`{_escape_md_code(t, 60)}`' for t in tech_list[:10]) or 'none supplied'}",
+        f"- **CISA KEV Matches**: {kev_count} | **Elevated EPSS (>=10%)**: {high_epss_count} (max {max_epss_pct:.1f}%) | **Max CVSS**: {max_cvss:.1f}",
+        f"- **H1 Precedents**: {len(h1_precedents)} | **Empirical Median Payout**: {median_payout_label}",
+    ]
+    if triage_queue:
+        md_lines.append("\n## Prioritized Defensive Triage Queue")
+        for item in triage_queue[:10]:
+            md_lines.append(
+                f"- **[{item['priority']}]** `{_escape_md_code(item['subject'], 64)}`: "
+                f"{_escape_md_inline(item['rationale'], 160)} -> {_escape_md_inline(item['recommended_action'], 160)}"
+            )
+
+    return {
+        "target": clean_target,
+        "matched_program": matched_program,
+        "risk_score": risk_score,
+        "risk_tier": risk_tier,
+        "technologies": tech_list,
+        "ports": port_profiles,
+        "summary": {
+            "risk_score": risk_score,
+            "risk_tier": risk_tier,
+            "stack_cves": len(stack_cves),
+            "kev_matches": kev_count,
+            "elevated_epss_matches": high_epss_count,
+            "max_epss_percent": max_epss_pct,
+            "max_cvss": max_cvss,
+            "h1_precedents": len(h1_precedents),
+            "empirical_payout_usd": payout_stats,
+            "high_value_hosts": len(high_value_hosts),
+            "elapsed_ms": elapsed_ms,
+        },
+        "cwe_profile": cwe_profile,
+        "stack_cves": stack_cves,
+        "nuclei_commands": nuclei_cmds,
+        "h1_precedents": h1_precedents,
+        "high_value_hosts": high_value_hosts,
+        "program_history": prog_history,
+        "defensive_guidance": {
+            "owasp_cheatsheets": owasp_fixes,
+            "owasp_wstg": wstg_checks,
+            "mitre_attack": attack_techs,
+            "sigmahq_rules": sigma_rules,
+        },
+        "triage_queue": triage_queue,
+        "markdown": "\n".join(md_lines).strip() + "\n",
+    }
+
+
+def correlate_attack_chain(
+    rt: "ToolRuntime",
+    seed: str,
+    *,
+    vuln_class: Optional[str] = None,
+    limit: int = 6,
+) -> Dict[str, Any]:
+    """Correlate a CVE, CWE, ATT&CK technique, or finding seed into empirical multi-step attack chains offline."""
+    t0 = time.perf_counter()
+    clean_seed = (seed or "").strip()[:300]
+    if not clean_seed:
+        raise ValueError("seed must be non-empty.")
+    lim = min(max(int(limit or 6), 1), 15)
+
+    cves, cwes = _extract_ids(f"{clean_seed} {vuln_class or ''}")
+    inferred_class = (vuln_class or "").strip().upper() or class_of(clean_seed).id
+
+    # 1) Query 1-hop entity_links graph neighbors if populated
+    graph_edges: List[Dict[str, Any]] = []
+    entity_keys: List[str] = []
+    for cid in cves:
+        entity_keys.extend([cid, cid.lower()])
+    for cw in cwes:
+        entity_keys.extend([cw, cw.lower()])
+    if inferred_class and inferred_class != "OTHER":
+        entity_keys.append(inferred_class)
+
+    if entity_keys:
+        placeholders = ",".join("?" for _ in entity_keys)
+        try:
+            rows = rt.db.fetchall(
+                f"SELECT src_scope, src_id, dst_scope, dst_id, rel, weight "
+                f"FROM entity_links WHERE src_id IN ({placeholders}) OR dst_id IN ({placeholders}) "
+                f"ORDER BY weight DESC LIMIT ?",
+                (*entity_keys, *entity_keys, lim * 3),
+            )
+            for r in rows:
+                graph_edges.append({
+                    "src_scope": r["src_scope"],
+                    "src_id": r["src_id"],
+                    "dst_scope": r["dst_scope"],
+                    "dst_id": r["dst_id"],
+                    "relation": r["rel"],
+                    "weight": float(r["weight"]),
+                })
+        except Exception as exc:
+            logger.debug("entity_links correlation skipped: %s", exc)
+
+    # 2) Retrieve empirical H1 report chains & co-occurring weakness classes
+    h1_hits = rt.search_engine.hybrid_search(
+        f"{clean_seed} {inferred_class}", scope="reports", mode="hybrid", limit=lim
+    ).get("results", [])
+    report_ids = [int(h["id"]) for h in h1_hits if isinstance(h.get("id"), int)]
+    linked_reports: List[Dict[str, Any]] = []
+    if report_ids:
+        ph = ",".join("?" for _ in report_ids)
+        try:
+            ref_rows = rt.db.fetchall(
+                f"SELECT rr.report_id, rr.ref_id, r.title, r.program, r.severity, r.cwe_id "
+                f"FROM report_refs rr JOIN reports r ON r.id = rr.ref_id "
+                f"WHERE rr.report_id IN ({ph}) LIMIT ?",
+                (*report_ids, lim * 2),
+            )
+            for rr in ref_rows:
+                linked_reports.append({
+                    "from_report_id": int(rr["report_id"]),
+                    "to_report_id": int(rr["ref_id"]),
+                    "title": rr["title"],
+                    "program": rr["program"],
+                    "severity": rr["severity"],
+                    "cwe_id": rr["cwe_id"],
+                })
+        except Exception as exc:
+            logger.debug("report_refs chain lookup skipped: %s", exc)
+
+    # 3) MITRE ATT&CK, CAPEC, OWASP remediation & SigmaHQ kill-chain breaks
+    def _hits(src: str, q: str, k: int) -> List[Dict[str, Any]]:
+        try:
+            rows = rt.search_engine.hybrid_search(
+                q, scope="techniques", source=src, mode="hybrid", limit=k
+            ).get("results", [])
+            return [
+                {
+                    "id": r.get("id"),
+                    "title": r.get("title"),
+                    "topic": r.get("topic"),
+                    "snippet": (r.get("snippet") or "")[:220],
+                    "url": r.get("url"),
+                }
+                for r in rows[:k]
+            ]
+        except Exception as exc:
+            logger.debug("Chain technique search (%s) failed: %s", src, exc)
+            return []
+
+    attack_steps = _hits("MITRE-ATTACK", clean_seed, min(4, lim))
+    capec_patterns = _hits("MITRE-CAPEC", f"{clean_seed} {' '.join(cwes)}", min(3, lim))
+    owasp_breaks = _hits("OWASP-CheatSheets", clean_seed, min(3, lim))
+    sigma_breaks = _hits("SigmaHQ", clean_seed, min(3, lim))
+
+    chain_stages = [
+        {
+            "stage": 1,
+            "phase": "Initial Primitive",
+            "signals": {"seed": clean_seed, "vuln_class": inferred_class, "cves": cves, "cwes": cwes},
+        },
+        {
+            "stage": 2,
+            "phase": "Empirical Escalation & Related Disclosures",
+            "h1_precedents": [
+                {"id": h.get("id"), "title": h.get("title"), "program": h.get("program"), "severity": h.get("severity")}
+                for h in h1_hits[:lim]
+            ],
+            "report_chain_refs": linked_reports[:lim],
+            "entity_graph_edges": graph_edges[:lim],
+        },
+        {
+            "stage": 3,
+            "phase": "ATT&CK / CAPEC Post-Exploitation Mapping",
+            "mitre_attack": attack_steps,
+            "mitre_capec": capec_patterns,
+        },
+        {
+            "stage": 4,
+            "phase": "Defensive Kill-Chain Breaks",
+            "owasp_remediation": owasp_breaks,
+            "sigmahq_detection": sigma_breaks,
+        },
+    ]
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return {
+        "seed": clean_seed,
+        "vuln_class": inferred_class,
+        "cves": cves,
+        "cwes": cwes,
+        "chain_stages": chain_stages,
+        "entity_graph_edges": graph_edges,
+        "linked_reports": linked_reports,
+        "mitre_attack": attack_steps,
+        "mitre_capec": capec_patterns,
+        "owasp_remediation": owasp_breaks,
+        "sigmahq_detection": sigma_breaks,
+        "elapsed_ms": elapsed_ms,
     }

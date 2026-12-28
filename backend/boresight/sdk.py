@@ -1794,6 +1794,48 @@ class BoresightKB:
         }
         return self.tools.execute("boresight_search_custom_docs", args, caller="sdk", record_audit=False)["data"]
 
+    def profile_target(
+        self,
+        target: str,
+        *,
+        technologies: Optional[Sequence[str]] = None,
+        ports: Optional[Sequence[Any]] = None,
+        cwes: Optional[Sequence[str]] = None,
+        subdomains: Optional[Sequence[str]] = None,
+        program: Optional[str] = None,
+        limit: int = 6,
+    ) -> Dict[str, Any]:
+        """Build an empirical offline defensive risk profile (H1 / CWE / KEV / EPSS / OWASP / SigmaHQ)."""
+        args: Dict[str, Any] = {"target": target, "limit": limit}
+        if technologies:
+            args["technologies"] = list(technologies)
+        if ports:
+            args["ports"] = list(ports)
+        if cwes:
+            args["cwes"] = list(cwes)
+        if subdomains:
+            args["subdomains"] = list(subdomains)
+        if program:
+            args["program"] = program
+        return self.tools.execute("boresight_profile_target", args, caller="sdk", record_audit=False)["data"]
+
+    def correlate_attack_chain(
+        self,
+        seed: str,
+        *,
+        vuln_class: Optional[str] = None,
+        limit: int = 6,
+    ) -> Dict[str, Any]:
+        """Correlate a CVE/CWE/finding seed into empirical multi-step attack chains & kill-chain breaks offline."""
+        args: Dict[str, Any] = {"seed": seed, "limit": limit}
+        if vuln_class:
+            args["vuln_class"] = vuln_class
+        return self.tools.execute("boresight_correlate_attack_chain", args, caller="sdk", record_audit=False)["data"]
+
+    def sync_status(self) -> Dict[str, Any]:
+        """Return offline corpus, delta overlay, and Receipt Ledger status."""
+        return self.tools.execute("boresight_sync_status", {}, caller="sdk", record_audit=False)["data"]
+
     def hunt_target(
         self,
         target: str,
@@ -1817,9 +1859,10 @@ class BoresightKB:
         fmt: str = "auto",
         fail_on: str = "none",
         epss_threshold_pct: float = 50.0,
+        include_review: bool = False,
         limit: int = 3,
     ) -> EnrichFindingsResult:
-        """Parse and enrich Nuclei JSONL, Burp XML, SARIF 2.1.0, Nmap XML, SBOM, eBPF-Sentinel, or Metamorph offline."""
+        """Parse and enrich Nuclei, Burp, SARIF 2.1.0, Nmap, SBOM, Trivy, Semgrep, Checkov, Checksec, Shearwall, Bulkhead, Caplock, eBPF-Sentinel, or Metamorph offline."""
         from .core.workflows import MAX_ENRICH_BYTES, enrich_findings as _enrich
 
         req_fmt = (fmt or "auto").strip().lower()
@@ -1832,6 +1875,7 @@ class BoresightKB:
                 limit=limit,
                 fail_on=fail_on,
                 epss_threshold_pct=epss_threshold_pct,
+                include_review=include_review,
             )  # type: ignore[return-value]
         except ValueError as exc:
             if req_fmt in ("ebpf-sentinel", "metamorph") and "Unsupported format" in str(exc):
@@ -3424,6 +3468,15 @@ class AsyncBoresightKB:
 
     async def hunt_target(self, target: str, **kwargs: Any) -> HuntTargetResult:
         return await self._run("hunt_target", target, **kwargs)
+
+    async def profile_target(self, target: str, **kwargs: Any) -> Dict[str, Any]:
+        return await self._run("profile_target", target, **kwargs)
+
+    async def correlate_attack_chain(self, seed: str, **kwargs: Any) -> Dict[str, Any]:
+        return await self._run("correlate_attack_chain", seed, **kwargs)
+
+    async def sync_status(self) -> Dict[str, Any]:
+        return await self._run("sync_status")
 
     async def enrich_findings(self, content: str | bytes, **kwargs: Any) -> EnrichFindingsResult:
         return await self._run("enrich_findings", content, **kwargs)

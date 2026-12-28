@@ -1,22 +1,22 @@
-# Boresight v0.6.0: Multi-Stage Hardened Offline Container Image
-# 100% Local Offensive-Security Intelligence Engine powered by ASMIE v0.4.0
+# Boresight v0.7.0: Multi-Stage Hardened Offline Container Image
+# 100% Local Offensive-Security Intelligence Engine powered by ASMIE v0.5.0
 #
 # Build:
-#   docker build -f deploy/Dockerfile -t boresight:0.6.0 .
+#   docker build -f deploy/Dockerfile -t boresight:0.7.0 .
 #
 # Run strictly offline & read-only (recommended for host bind mounts):
 #   docker run --rm --network=none --read-only --cap-drop=ALL --pids-limit=128 \
 #     --tmpfs /tmp:size=512m,noexec,nosuid,nodev \
-#     -e BORESIGHT_READONLY=1 -v "$(pwd)/data:/data:ro" boresight:0.6.0 doctor --fast --embedder-only
+#     -e BORESIGHT_READONLY=1 -v "$(pwd)/data:/data:ro" boresight:0.7.0 doctor --fast --embedder-only
 #
 # Serve on loopback with immutable corpus (:ro) and optional writable state DB overlay:
 #   docker run --rm --read-only --cap-drop=ALL --pids-limit=128 \
 #     --tmpfs /tmp:size=512m,noexec,nosuid,nodev \
 #     -p 127.0.0.1:8787:8787 -e BORESIGHT_READONLY=1 \
-#     -v "$(pwd)/data:/data:ro" boresight:0.6.0
+#     -v "$(pwd)/data:/data:ro" boresight:0.7.0
 
 # ============================================================================
-# Stage 1: Native ASMIE v0.4.0 & Boresight C99 SIMD Kernel Builder
+# Stage 1: Native ASMIE v0.5.0 & Boresight C99 SIMD Kernel Builder
 # ============================================================================
 FROM debian:bookworm-slim AS asmie-builder
 
@@ -76,9 +76,9 @@ RUN npm run typecheck && npm run build
 FROM python:3.12-slim-bookworm AS runtime
 
 LABEL org.opencontainers.image.title="Boresight" \
-      org.opencontainers.image.description="100% local offensive-security intelligence engine and 5-lens optical command deck powered by ASMIE v0.4.0" \
+      org.opencontainers.image.description="100% local offensive-security intelligence engine and 5-lens optical command deck powered by ASMIE v0.5.0" \
       org.opencontainers.image.source="https://github.com/xonoxitron/boresight" \
-      org.opencontainers.image.version="0.6.0" \
+      org.opencontainers.image.version="0.7.0" \
       org.opencontainers.image.licenses="MIT"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

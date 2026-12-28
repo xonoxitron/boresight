@@ -1,4 +1,4 @@
-"""PEFT LoRA -> ASMIE v0.4.0 `.asml` hot-swappable adapter tooling & recipe generator.
+"""PEFT LoRA -> ASMIE v0.5.0 `.asml` hot-swappable adapter tooling & recipe generator.
 
 Generates:
   - `data/trainset/lora_config.json`: portable geometry & hyperparameters matching
@@ -247,14 +247,14 @@ def resolve_base_model_geometry(base_path: Path, repo_root: Path) -> Dict[str, A
 
 
 _TRAIN_SCRIPT = '''#!/usr/bin/env python3
-"""Reproducible Boresight Security PEFT LoRA -> ASMIE v0.4.0 `.asml` Pipeline.
+"""Reproducible Boresight Security PEFT LoRA -> ASMIE v0.5.0 `.asml` Pipeline.
 
 Modes:
   1. Validate trainsets, base GGUF geometry & converter without GPU:
        python3 data/trainset/train_lora_to_asml.py --dry-run
 
   2. Synthesize & verify a real SHA-256-attested smoke `.asml` adapter on CPU
-     (exercises ASMIE v0.4.0 `AsmieLora` + `ctx.attach_lora` hot-swap end-to-end):
+     (exercises ASMIE v0.5.0 `AsmieLora` + `ctx.attach_lora` hot-swap end-to-end):
        python3 data/trainset/train_lora_to_asml.py --synthesize-smoke-asml
 
   3. Convert an existing PEFT `adapter_model.safetensors` into `.asml`:

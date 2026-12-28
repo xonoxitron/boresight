@@ -8,7 +8,7 @@
 #   2. Program-scoped hybrid search (`reports` + `sections`)
 #   3. Rejected & duplicate precedent check (`--status informative`, `--status duplicate`)
 #   4. Offensive payload & methodology lookup (`PayloadsAllTheThings`, `HackTricks`)
-#   5. Optional `--with-llm` local ASMIE v0.4.0 grounded briefing (`boresight ask`)
+#   5. Optional `--with-llm` local ASMIE v0.5.0 grounded briefing (`boresight ask`)
 #   6. Writes a clean Markdown hunt dossier under `/tmp` (or `--out`)
 #
 # Copy-paste usage (from repository root):
@@ -131,10 +131,10 @@ echo ""
 
 if [[ "$WITH_LLM" -eq 1 ]]; then
   echo ""
-  echo "[LLM] Running local ASMIE v0.4.0 grounded analyst synthesis..."
+  echo "[LLM] Running local ASMIE v0.5.0 grounded analyst synthesis..."
   {
     echo ""
-    echo "## Local ASMIE v0.4.0 Analyst Brief"
+    echo "## Local ASMIE v0.5.0 Analyst Brief"
     "$CLI" ask "Summarize top $FOCUS attack vectors and bypass patterns seen on $PROGRAM with #report_id citations." \
       --db "$DB_PATH" \
       --program "$PROGRAM" \

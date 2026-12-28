@@ -1,6 +1,6 @@
 """Incremental, resumable 6x1T offline ONNX INT8 batch embedder for Boresight.
 
-Generates 384-dim L2-normalized symmetric Int8 dense vectors matching ASMIE v0.4.0
+Generates 384-dim L2-normalized symmetric Int8 dense vectors matching ASMIE v0.5.0
 `examples/19_local_rag_hybrid_search/local_rag.c` (`scale = max(|v|)/127`,
 `q = clip(round(v/scale), -127, 127)` as signed `<i1`, `norm = ||q||_2`) and
 writes incrementally via `content_hash` (SHA-256) into:

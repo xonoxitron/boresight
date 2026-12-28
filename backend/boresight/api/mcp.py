@@ -5,7 +5,7 @@ Implements MCP 2025-06-18 / 2025-11-25 Streamable HTTP:
 - `MCP-Protocol-Version` header negotiation & validation
 - `POST` SSE streaming (`Accept: text/event-stream`) with `notifications/progress` for `_meta.progressToken`
 - `notifications/cancelled` tracking & in-flight cancellation
-- 16 canonical `boresight_*` tools with JSON `outputSchema` (plus `hexbrain_*` & unprefixed aliases)
+- 20 canonical `boresight_*` tools with JSON `outputSchema` & `--profile core|full` filtering (plus `hexbrain_*` & unprefixed aliases)
 - 5 read-only `boresight://*` resources with spec `-32002` Resource Not Found error codes
 - `completion/complete` for program, CVE, vulnerability class, format, and policy arguments
 - Prompts (`hunt_program`, `check_finding`, `triage_scanner_output`, `analyze_cve`)
@@ -35,7 +35,15 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from .. import APP_NAME, __version__
 from ..core.db import PROGRAM_SQL, escape_like
 from ..core.taxonomy import CLASSES, OTHER
-from ..core.tools import INSTRUCTIONS, PROMPTS, TOOLS, ToolError, ToolRuntime
+from ..core.tools import (
+    INSTRUCTIONS,
+    PROMPTS,
+    TOOLS,
+    VALID_MCP_PROFILES,
+    ToolError,
+    ToolRuntime,
+    tools_for_profile,
+)
 
 VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 DEFAULT_PROTOCOL_VERSION = "2025-06-18"
@@ -295,6 +303,58 @@ _TOOL_OUTPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "sarif": {"type": "object"},
         },
         "required": ["format_detected", "summary", "findings", "markdown"],
+        "additionalProperties": True,
+    },
+    "boresight_profile_target": {
+        "type": "object",
+        "properties": {
+            "target": {"type": "string"},
+            "risk_score": {"type": "integer"},
+            "risk_tier": {"type": "string"},
+            "summary": {"type": "object"},
+            "cwe_profile": {"type": "array", "items": {"type": "object"}},
+            "stack_cves": {"type": "array", "items": {"type": "object"}},
+            "triage_queue": {"type": "array", "items": {"type": "object"}},
+            "markdown": {"type": "string"},
+        },
+        "required": ["target", "risk_score", "risk_tier", "summary", "triage_queue", "markdown"],
+        "additionalProperties": True,
+    },
+    "boresight_correlate_attack_chain": {
+        "type": "object",
+        "properties": {
+            "seed": {"type": "string"},
+            "vuln_class": {"type": "string"},
+            "chain_stages": {"type": "array", "items": {"type": "object"}},
+            "entity_graph_edges": {"type": "array", "items": {"type": "object"}},
+            "owasp_remediation": {"type": "array", "items": {"type": "object"}},
+            "sigmahq_detection": {"type": "array", "items": {"type": "object"}},
+        },
+        "required": ["seed", "vuln_class", "chain_stages"],
+        "additionalProperties": True,
+    },
+    "boresight_sync_status": {
+        "type": "object",
+        "properties": {
+            "offline_default": {"type": "boolean"},
+            "corpus": {"type": "object"},
+            "delta_overlay": {"type": "object"},
+            "receipt_ledger": {"type": "object"},
+        },
+        "required": ["offline_default", "corpus", "delta_overlay", "receipt_ledger"],
+        "additionalProperties": True,
+    },
+    "boresight_export_metamorph_seed": {
+        "type": "object",
+        "properties": {
+            "schema": {"type": "string"},
+            "target": {"type": "string"},
+            "risk_score": {"type": "integer"},
+            "risk_tier": {"type": "string"},
+            "metamorph_bundle": {"type": "object"},
+            "triage_queue": {"type": "array", "items": {"type": "object"}},
+        },
+        "required": ["schema", "target", "risk_score", "risk_tier", "metamorph_bundle"],
         "additionalProperties": True,
     },
 }
@@ -687,13 +747,29 @@ def _complete_argument(rt: ToolRuntime, ref: Dict[str, Any], argument: Dict[str,
                 if (not low or low in tp.lower()) and tp not in seen:
                     seen.add(tp)
                     cands.append(tp)
-        except Exception:
-            pass
+        except Exception as exc:
+            _AUDIT_LOGGER.debug("MCP completion technique_topics fallback: %s", exc)
         total = len(cands)
         values = cands[:limit]
 
     elif arg_name == "format":
-        opts = ["auto", "nuclei", "burp", "sarif", "nmap", "sbom", "ebpf-sentinel", "metamorph", "bulkhead", "caplock"]
+        opts = [
+            "auto",
+            "nuclei",
+            "burp",
+            "sarif",
+            "nmap",
+            "sbom",
+            "ebpf-sentinel",
+            "metamorph",
+            "bulkhead",
+            "caplock",
+            "shearwall",
+            "trivy",
+            "semgrep",
+            "checkov",
+            "checksec",
+        ]
         matched = [o for o in opts if not prefix or o.startswith(prefix.lower())]
         total = len(matched)
         values = matched[:limit]
@@ -727,6 +803,7 @@ def handle_rpc_message(
     session_id: Optional[str] = None,
     auth_enabled: bool = False,
     auth_scopes: Optional[FrozenSet[str]] = None,
+    profile: str = "full",
 ) -> Optional[Dict[str, Any]]:
     """Process one JSON-RPC 2.0 MCP message synchronously."""
     if not isinstance(msg, dict):
@@ -736,6 +813,8 @@ def handle_rpc_message(
 
     method = msg["method"]
     params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+    active_tools = tools_for_profile(profile)
+    active_names = {t.name for t in active_tools}
 
     if "id" not in msg:
         # Notification handling (no reply)
@@ -786,7 +865,7 @@ def handle_rpc_message(
                             "openWorldHint": False,
                         },
                     }
-                    for t in TOOLS
+                    for t in active_tools
                 ]
             },
         )
@@ -796,11 +875,11 @@ def handle_rpc_message(
             return _fail(req_id, -32800, "Request cancelled.")
         raw_name = str(params.get("name") or "")
         tool = rt.resolve_tool(raw_name)
-        if not tool:
+        if not tool or tool.name not in active_names:
             return _fail(
                 req_id,
                 -32602,
-                f'Unknown tool "{raw_name}". Available: {", ".join(t.name for t in TOOLS)}.',
+                f'Unknown tool "{raw_name}" for profile "{profile}". Available: {", ".join(t.name for t in active_tools)}.',
             )
         if auth_enabled and tool.name in _PRIVATE_SCOPE_TOOLS:
             eff_scopes = auth_scopes or frozenset()
@@ -948,8 +1027,8 @@ def _apply_stdio_sandbox_if_requested(rt: ToolRuntime) -> None:
         try:
             rt.db.fetchone("SELECT 1")
             rt.search_engine.stats()
-        except Exception:
-            pass
+        except Exception as exc:
+            _AUDIT_LOGGER.debug("mcp-stdio sandbox pre-warm skipped: %s", exc)
         ro_root = cfg.data_dir
         try:
             rt.db.db_path.resolve().relative_to(cfg.data_dir.resolve())
@@ -984,8 +1063,11 @@ def _apply_stdio_sandbox_if_requested(rt: ToolRuntime) -> None:
     )
 
 
-def run_stdio_loop(rt: ToolRuntime) -> int:
+def run_stdio_loop(rt: ToolRuntime, *, profile: str = "full") -> int:
     """Run Boresight MCP server over newline-delimited stdin/stdout JSON-RPC 2.0."""
+    norm_profile = (profile or "full").strip().lower()
+    if norm_profile not in VALID_MCP_PROFILES:
+        raise ValueError(f"Unsupported MCP profile {profile!r}. Expected one of: {', '.join(VALID_MCP_PROFILES)}.")
     _apply_stdio_sandbox_if_requested(rt)
     stdin = sys.stdin
     stdout = sys.stdout
@@ -1018,6 +1100,7 @@ def run_stdio_loop(rt: ToolRuntime) -> int:
                         caller="mcp_stdio",
                         session_store=stdio_sessions,
                         session_id=stdio_sess.session_id,
+                        profile=norm_profile,
                     )
                     for m in payload
                 )
@@ -1033,6 +1116,7 @@ def run_stdio_loop(rt: ToolRuntime) -> int:
                 caller="mcp_stdio",
                 session_store=stdio_sessions,
                 session_id=stdio_sess.session_id,
+                profile=norm_profile,
             )
             if resp is not None:
                 stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
@@ -1048,7 +1132,8 @@ def run_stdio_loop(rt: ToolRuntime) -> int:
 def _normalize_origin(raw: str) -> Optional[str]:
     try:
         p = urlparse((raw or "").strip())
-    except Exception:
+    except ValueError as exc:
+        _AUDIT_LOGGER.debug("Malformed Origin header rejected: %s", exc)
         return None
     scheme = (p.scheme or "").lower()
     host = (p.hostname or "").lower()
@@ -1175,6 +1260,16 @@ def build_mcp_router(session_store: Optional[_McpSessionStore] = None) -> APIRou
         auth_scopes: FrozenSet[str] = getattr(request.state, "auth_scopes", frozenset())
         principal = _request_principal(request)
         principal_filter = principal if auth_enabled else None
+        raw_profile = (
+            request.query_params.get("profile")
+            or getattr(settings, "mcp_profile", "full")
+            or "full"
+        ).strip().lower()
+        if raw_profile not in VALID_MCP_PROFILES:
+            return JSONResponse(
+                _fail(None, -32602, f"Unsupported MCP profile '{raw_profile}'. Expected one of: {', '.join(VALID_MCP_PROFILES)}."),
+                status_code=400,
+            )
 
         if not _origin_allowed(request, settings):
             _AUDIT_LOGGER.warning(
@@ -1234,6 +1329,7 @@ def build_mcp_router(session_store: Optional[_McpSessionStore] = None) -> APIRou
                         session_id=req_sid,
                         auth_enabled=auth_enabled,
                         auth_scopes=auth_scopes,
+                        profile=raw_profile,
                     )
                     if r is not None:
                         out_list.append(r)
@@ -1338,6 +1434,7 @@ def build_mcp_router(session_store: Optional[_McpSessionStore] = None) -> APIRou
                             session_id=req_sid,
                             auth_enabled=auth_enabled,
                             auth_scopes=auth_scopes,
+                            profile=raw_profile,
                         ),
                     )
 
@@ -1418,6 +1515,7 @@ def build_mcp_router(session_store: Optional[_McpSessionStore] = None) -> APIRou
             session_id=req_sid,
             auth_enabled=auth_enabled,
             auth_scopes=auth_scopes,
+            profile=raw_profile,
         )
 
         resp_headers = {}

@@ -186,13 +186,13 @@ describe("api.ts auth token propagation, cache invalidation & response normalize
       mockJsonResponse({
         ok: true,
         profile: "full",
-        version: "0.6.0",
+        version: "0.7.0",
         checks: [
           {
-            check: "asmie_v0.4.0",
+            check: "asmie_runtime",
             ok: true,
             critical: true,
-            detail: { lib_path: "libasmie.so", threads: 6, kv_dtype: "i8", cpu: { arch: "x86_64", avx2: true } },
+            detail: { lib_path: "libasmie.so.0.5.0", version: "0.5.0", threads: 6, kv_dtype: "i8", cpu: { arch: "x86_64", avx2: true } },
           },
           {
             check: "sqlite_fts5",
@@ -374,5 +374,63 @@ describe("api.ts auth token propagation, cache invalidation & response normalize
     await authFetch("/api/subdomains?program=Shopify");
     expect(authSpy).toHaveBeenCalledTimes(1);
     unsub();
+  });
+
+  it("normalizes ASMIE v0.5.0 Acceleration Matrix fields in getSystemHealth", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        status: "ok",
+        offline_mode: true,
+        version: "0.7.0",
+        asmie: {
+          available: true,
+          loaded: true,
+          accel_backend: "x86_64-avx2-fma",
+          v5_accel_ready: true,
+          repack_weights: true,
+          flash_attn_v2: true,
+          adaptive_kv: true,
+          tokenizer_backend: "asmie-tok-index",
+          grammar_backend: "asmie-grammar-cache",
+          threads: 8,
+          kv_dtype: "i8",
+          cpu: { asmie_version: "0.5.0" },
+          radix_cache: {
+            enabled: true,
+            entries: 12,
+            bytes_used: 4194304,
+            max_bytes: 268435456,
+            hits: 9,
+            misses: 3,
+            hit_rate: 0.75,
+            prefix_hit_tokens: 1800,
+          },
+          spec_tree: {
+            enabled: true,
+            mode: "auto",
+            draft_len: 5,
+            tree_width: 16,
+            runs: 4,
+            drafted: 40,
+            accepted: 28,
+            accept_rate: 0.7,
+          },
+          sampler_ext: { supported: true, default_dry_multiplier: 0.8 },
+        },
+      }),
+    );
+
+    const h = await getSystemHealth();
+    expect(h.version).toBe("0.7.0");
+    expect(h.asmie?.version).toBe("v0.5.0");
+    expect(h.asmie?.v5_accel_ready).toBe(true);
+    expect(h.asmie?.repack_weights).toBe(true);
+    expect(h.asmie?.flash_attn_v2).toBe(true);
+    expect(h.asmie?.adaptive_kv).toBe(true);
+    expect(h.asmie?.tokenizer_backend).toBe("asmie-tok-index");
+    expect(h.asmie?.grammar_backend).toBe("asmie-grammar-cache");
+    expect(h.asmie?.radix_cache?.hit_rate).toBeCloseTo(0.75, 4);
+    expect(h.asmie?.spec_tree?.accept_rate).toBeCloseTo(0.7, 4);
+    expect(h.asmie?.sampler_ext?.supported).toBe(true);
   });
 });

@@ -3725,7 +3725,7 @@ def build_trainsets(
         card_lines.extend(
             [
                 "",
-                "## Fine-Tuning & Hot-Swapping into ASMIE v0.4.0 (`.asml` LoRA)",
+                "## Fine-Tuning & Hot-Swapping into ASMIE v0.5.0 (`.asml` LoRA)",
                 "",
                 "1. **Dry-run verify datasets & converter (CPU, zero GPU required)**:",
                 "   ```bash",

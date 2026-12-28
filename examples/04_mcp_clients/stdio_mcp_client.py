@@ -4,7 +4,7 @@
 Spawns `.venv/bin/boresight mcp-stdio --readonly` over stdin/stdout (zero TCP
 ports, 100% offline) and walks through the complete MCP JSON-RPC 2.0 lifecycle:
   1. `initialize` + `notifications/initialized` + `ping`
-  2. `tools/list` (verifies all 16 read-only `boresight_*` tools + `outputSchema`)
+  2. `tools/list` (verifies all 20 read-only `boresight_*` tools + `outputSchema`)
   3. `resources/list`, `resources/templates/list`, and `resources/read` across all 5 `boresight://*` URIs
   4. `tools/call` on canonical `boresight_list_classes` & `boresight_get_program_history`
   5. `tools/call` via transparent `hexbrain_*` alias (`hexbrain_find_bypasses`)
@@ -161,11 +161,11 @@ def main() -> int:
         print(f"Protocol: {init['protocolVersion']}")
         print(f"Ping:     {pong}")
 
-        # 2. List all 16 tools + outputSchema metadata
-        _section("2. tools/list (16 Canonical Read-Only Tools + outputSchema)")
+        # 2. List all 20 tools + outputSchema metadata
+        _section("2. tools/list (20 Canonical Read-Only Tools + outputSchema)")
         tools_res = mcp.request("tools/list")
         tools: List[Dict[str, Any]] = tools_res["tools"]
-        assert len(tools) == 16, f"Expected 16 MCP tools, got {len(tools)}"
+        assert len(tools) == 20, f"Expected 20 MCP tools, got {len(tools)}"
         with_out_schema = sum(1 for t in tools if isinstance(t.get("outputSchema"), dict))
         print(f"Advertised {len(tools)} tools (outputSchema present on {with_out_schema}/{len(tools)}):")
         for t in tools:

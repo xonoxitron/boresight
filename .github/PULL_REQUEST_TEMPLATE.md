@@ -6,9 +6,9 @@ Closes #(issue)
 
 ## Type of Change
 
-- [ ] ASMIE v0.4.0 runtime / `.asml` LoRA / `ASPX` prefix cache / grammar decoding / kernel sandbox
+- [ ] ASMIE v0.5.0 runtime / `.asml` LoRA / `AsmieRadixCache` / `AsmieGrammarCache` / speculative tree / kernel sandbox
 - [ ] Hybrid retrieval / C99 SIMD Int8 kernel / ONNX INT8 embeddings / `ARAG v1` portable pack
-- [ ] MCP server (`stdio` / Streamable HTTP, 16 tools + 5 resources), OpenAI `/v1/*`, Ollama `/api/*`, Anthropic `/v1/messages`, REST v1, Python SDK, or CLI (`hunt` / `enrich` / `triage`)
+- [ ] MCP server (`stdio` / Streamable HTTP, 20 tools `--profile core|full` + 5 resources), OpenAI `/v1/*`, Ollama `/api/*`, Anthropic `/v1/messages`, REST v1, Python SDK, or CLI (`hunt` / `enrich` / `triage` / `sync`)
 - [ ] Corpus ingestion, lateral infosec sources, or 5-track ML trainsets
 - [ ] 5-Lens Optical Command Deck, Interactive `/enrich`, Engagement Workspace & Analyst UI (`frontend/`)
 - [ ] Examples, documentation, CI/CD, packaging (Homebrew / Nix / Action), or deployment (`deploy/`)

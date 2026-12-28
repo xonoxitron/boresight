@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""09.1 / Direct ASMIE v0.4.0 Bare-Metal Inference & `ASPX` KV Prefix Cache Benchmark.
+"""09.1 / Direct ASMIE v0.5.0 Bare-Metal Inference & `ASPX` KV Prefix Cache Benchmark.
 
-Talks directly to ASMIE v0.4.0 (`libasmie.{so,dylib,dll}`) + `Qwen2.5-Coder-3B-Instruct Q4_0` +
+Talks directly to ASMIE v0.5.0 (`libasmie.{so,dylib,dll}`) + `Qwen2.5-Coder-3B-Instruct Q4_0` +
 HF Rust `tokenizers` (zero HTTP server, zero cloud calls):
   1. Queries CPU architecture, AVX2/FMA ISA mask, and active assembly backend
   2. Tokenizes a realistic multi-paragraph Boresight security analyst system prompt
@@ -40,7 +40,7 @@ QWEN_IM_END_ID = 151645
 # Realistic Boresight system prompt (~320 tokens) cached once in ASPX KV format
 ANALYST_SYSTEM_PROMPT = (
     "You are Boresight, a 100% local, zero-cloud offensive-security intelligence analyst "
-    "running on bare-metal ASMIE v0.4.0. Your knowledge base spans 15,316 disclosed HackerOne "
+    "running on bare-metal ASMIE v0.5.0. Your knowledge base spans 15,316 disclosed HackerOne "
     "reports, 43,082 write-up passages, 10,088 lateral infosec entries across 11 complementary "
     "sources (Exploit-DB, HackTricks, PayloadsAllTheThings, OWASP-CheatSheets, MITRE-CWE, "
     "MITRE-ATTACK, OWASP-WSTG, MITRE-CAPEC, GTFOBins, SigmaHQ, LOLBAS), and 6,354 Nuclei/KEV/EPSS CVEs.\n\n"
@@ -62,7 +62,7 @@ ANALYST_SYSTEM_PROMPT = (
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Direct ASMIE v0.4.0 + ASPX KV prefix cache benchmark")
+    ap = argparse.ArgumentParser(description="Direct ASMIE v0.5.0 + ASPX KV prefix cache benchmark")
     ap.add_argument("--threads", type=int, default=6)
     ap.add_argument("--max-tokens", type=int, default=48)
     args = ap.parse_args()
@@ -74,7 +74,7 @@ def main() -> int:
     import asmie  # type: ignore
     from tokenizers import Tokenizer
 
-    print("=== Bare-Metal ASMIE v0.4.0 & ASPX Prefix Cache Benchmark ===")
+    print("=== Bare-Metal ASMIE v0.5.0 & ASPX Prefix Cache Benchmark ===")
     ci = asmie.cpu_info()
     print(
         f"CPU / ISA   : arch={ci.arch_name} | cores={ci.num_cores} | vlen={ci.vlen_bytes * 8}-bit | "

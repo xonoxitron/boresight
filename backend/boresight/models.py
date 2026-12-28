@@ -242,7 +242,7 @@ MODEL_ARTIFACTS: Tuple[ModelArtifact, ...] = (
         url="https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct-GGUF/resolve/main/qwen2.5-coder-3b-instruct-q4_0.gguf",
         sha256=KNOWN_MODEL_SHA256["qwen2.5-coder-3b-instruct-q4_0.gguf"],
         expected_bytes=1_997_879_744,
-        description="Qwen2.5-Coder-3B-Instruct Q4_0 GGUF for ASMIE v0.4.0 bare-metal inference",
+        description="Qwen2.5-Coder-3B-Instruct Q4_0 GGUF for ASMIE v0.5.0 bare-metal inference",
         chat_template="chatml",
         tier="default-3b",
     ),

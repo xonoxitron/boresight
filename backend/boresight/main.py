@@ -1751,7 +1751,7 @@ def _engage_runtime_sandbox(
     search_engine: Optional[HybridSearchEngine] = None,
     allow_net_server: bool = True,
 ) -> Dict[str, Any]:
-    """Activate ASMIE v0.4.0 Linux kernel sandbox when `BORESIGHT_ASMIE_SANDBOX=1`.
+    """Activate ASMIE v0.5.0 Linux kernel sandbox when `BORESIGHT_ASMIE_SANDBOX=1`.
 
     Post-bind / lifecycle semantics:
     - Invoked inside FastAPI `_lifespan` startup BEFORE any HTTP request submits work to
@@ -1951,16 +1951,17 @@ def _render_offline_docs_html() -> str:
     <tbody>
       <tr><td><code>POST /api/v1/semantic_search</code></td><td>Hybrid Int8 dense + FTS5 BM25 RRF search across reports, sections, techniques, CVEs, and custom docs.</td></tr>
       <tr><td><code>POST /api/v1/hunt</code></td><td>Synthesize a 1-shot offline Target Attack Dossier for a program or product.</td></tr>
-      <tr><td><code>POST /api/v1/enrich</code></td><td>Enrich Nuclei JSONL, Burp XML, SARIF 2.1.0, Nmap XML, CycloneDX/SPDX SBOMs offline (10 MiB cap, XXE hardened).</td></tr>
+      <tr><td><code>POST /api/v1/enrich</code></td><td>Enrich Nuclei JSONL, Burp XML, SARIF 2.1.0, Nmap XML, CycloneDX/SPDX SBOMs, Trivy, Semgrep, Checkov, Checksec, and ecosystem payloads offline (10 MiB cap, XXE hardened).</td></tr>
       <tr><td><code>POST /api/v1/enrich/diff</code></td><td>Diff baseline vs current scan payloads into New, Escalated, Persisting, and Fixed buckets with fail_on and EPSS gates.</td></tr>
+      <tr><td><code>POST /api/v1/profile</code> &amp; <code>/api/v1/correlate</code></td><td>Empirical target stack/CWE/H1/KEV/EPSS risk profiler and multi-stage attack-chain correlator (100% offline).</td></tr>
       <tr><td><code>POST /api/v1/triage</code></td><td>Pre-submission duplicate/informative risk triage and multi-platform finding drafts with CVSS 3.1 vectors.</td></tr>
-      <tr><td><code>POST /api/v1/ask</code> &amp; <code>/api/v1/agent/run</code></td><td>Grounded local ASMIE v0.4.0 Q&amp;A and multi-step ReAct agent with SSE streaming and HMAC-SHA256 receipts.</td></tr>
+      <tr><td><code>POST /api/v1/ask</code> &amp; <code>/api/v1/agent/run</code></td><td>Grounded local ASMIE v0.5.0 Q&amp;A and multi-step ReAct agent with SSE streaming and HMAC-SHA256 receipts.</td></tr>
       <tr><td><code>GET|POST|DELETE /api/v1/docs</code></td><td>Private researcher Markdown notes indexed with FTS5 and immediate Int8 embeddings.</td></tr>
       <tr><td><code>GET|POST|PATCH|DELETE /api/v1/engagements</code></td><td>Engagement workspace CRUD, pinned artifacts, and signed offline <code>/bundle</code> ZIP evidence packs.</td></tr>
-      <tr><td><code>POST /api/v1/export/{{target}}</code></td><td>Schema-validated ecosystem exports for <code>metamorph</code>, <code>bounty-report-studio</code>, and <code>ebpf-sentinel</code>.</td></tr>
+      <tr><td><code>POST /api/v1/export/{{target}}</code></td><td>Schema-validated ecosystem exports for <code>metamorph</code>, <code>bounty-report-studio</code>, <code>ebpf-sentinel</code>, <code>bulkhead-kev-catalog</code>, <code>ironforge-cti-pack</code>, and <code>caisson-pov-seed</code>.</td></tr>
       <tr><td><code>GET /api/v1/receipts/verify</code> &amp; <code>POST /api/v1/receipts/rotate</code></td><td>Verify hash-chained HMAC-SHA256 tool execution receipt integrity and rotate active signing keys (admin).</td></tr>
       <tr><td><code>GET /api/v1/system/{{health,doctor,verify-pack,models}}</code></td><td>Runtime diagnostics, offline doctor checks, portable pack SHA-256 verification, and installed model status.</td></tr>
-      <tr><td><code>GET|POST /api/v1/{{tool}}</code></td><td>Invoke any of the 16 canonical Boresight tools directly over JSON REST.</td></tr>
+      <tr><td><code>GET|POST /api/v1/{{tool}}</code></td><td>Invoke any of the 20 canonical Boresight tools directly over JSON REST.</td></tr>
     </tbody>
   </table>
 
@@ -1968,7 +1969,7 @@ def _render_offline_docs_html() -> str:
   <table>
     <thead><tr><th>Protocol &amp; Endpoint</th><th>Description</th></tr></thead>
     <tbody>
-      <tr><td><code>POST|DELETE /api/mcp</code></td><td>MCP Streamable HTTP (2025-06-18 / 2025-11-25): 16 tools with outputSchema, 5 resources, prompts, completions, SSE progress, and per-principal session quotas.</td></tr>
+      <tr><td><code>POST|DELETE /api/mcp</code></td><td>MCP Streamable HTTP (2025-11-25 / 2025-06-18): 20 tools (`?profile=full|core`) with outputSchema, 5 resources, prompts, completions, SSE progress, and per-principal session quotas.</td></tr>
       <tr><td><code>POST /v1/chat/completions</code> &amp; <code>/v1/embeddings</code></td><td>OpenAI-compatible chat (streaming tool calls, json_schema validation, usage) and ONNX INT8 embeddings (float/base64).</td></tr>
       <tr><td><code>POST /v1/messages</code> &amp; <code>/v1/messages/count_tokens</code></td><td>Anthropic Messages API compatibility with monotonic streaming tool_use blocks, ASPX cache telemetry, and grounded citations.</td></tr>
       <tr><td><code>POST /api/{{chat,generate,embed,embeddings,show}}</code></td><td>Ollama-compatible NDJSON streaming tool-calls, JSON Schema validation, and embeddings plus <code>GET /api/tags</code>, <code>/api/ps</code>, <code>/api/version</code>.</td></tr>

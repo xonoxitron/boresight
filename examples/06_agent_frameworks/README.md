@@ -15,7 +15,7 @@ Boresight plugs into **any** Python agent stack **100% locally** with zero cloud
 ### 1. Self-Contained Bare-Metal ReAct Agent (`01_custom_asmie_react_agent.py`)
 A complete, zero-server local ReAct agent built directly on `BoresightKB(readonly=True)` + `AsmieRuntime`:
 - **RFC 8259 JSON constrained decoding (`json_mode=True`)** for deterministic tool-selection plans
-- **ASMIE v0.4.0 `ASPX` prefix cache (`use_prefix_cache=True`)** so static system prompts are prefilled once and restored across steps
+- **ASMIE v0.5.0 `ASPX` prefix cache (`use_prefix_cache=True`)** so static system prompts are prefilled once and restored across steps
 - **`<untrusted_report_content>` prompt-injection fencing** (`fence_untrusted`) around every third-party report and tool observation
 - Supports `--dry-run` (instant deterministic smoke test without loading the 1.86 GiB GGUF weights) and `--max-steps 1` for fast live ASMIE runs:
 
@@ -23,7 +23,7 @@ A complete, zero-server local ReAct agent built directly on `BoresightKB(readonl
 # Instant dry-run (live BoresightKB tools + fenced prompts, no LLM load)
 .venv/bin/python examples/06_agent_frameworks/01_custom_asmie_react_agent.py --dry-run
 
-# Live bare-metal ASMIE v0.4.0 ReAct agent (1 planning step + grounded synthesis)
+# Live bare-metal ASMIE v0.5.0 ReAct agent (1 planning step + grounded synthesis)
 .venv/bin/python examples/06_agent_frameworks/01_custom_asmie_react_agent.py \
   --max-steps 1 --max-tokens 160 --program Shopify \
   --query "How have researchers bypassed Shopify SSRF or image-fetch filters?"
@@ -48,7 +48,7 @@ A clean, importable module exposing all **16 canonical `boresight_*` tools** (in
 Two-persona purple-team tabletop simulation running directly over `BoresightKB(readonly=True)`:
 - **Red Team** hunts a target feature using **HackerOne disclosures** (`plan_tests`, `get_testing_playbook`, `find_bypasses`), **HackTricks**, **MITRE ATT&CK**, and **PayloadsAllTheThings**
 - **Blue Team** counters using **OWASP CheatSheets**, **OWASP WSTG**, **SigmaHQ** SIEM detection rules, and **CISA KEV / Nuclei** CVE checks
-- Pass `--with-llm` to have local **ASMIE v0.4.0** synthesize a unified Purple-Team Executive Brief:
+- Pass `--with-llm` to have local **ASMIE v0.5.0** synthesize a unified Purple-Team Executive Brief:
 
 ```bash
 # Fast deterministic Red vs Blue tabletop dossier (<2s, zero LLM needed)
@@ -57,7 +57,7 @@ Two-persona purple-team tabletop simulation running directly over `BoresightKB(r
   --program Shopify \
   --tech "apache 2.4.49,grafana 8.3.0"
 
-# Include local ASMIE v0.4.0 Executive Purple-Team synthesis
+# Include local ASMIE v0.5.0 Executive Purple-Team synthesis
 .venv/bin/python examples/06_agent_frameworks/03_red_blue_tabletop.py \
   --feature "webhook URL configuration and PDF export" \
   --program Shopify \

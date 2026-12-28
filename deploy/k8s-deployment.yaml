@@ -1,4 +1,4 @@
-# Boresight v0.6.0: Hardened Air-Gapped Kubernetes Deployment, Service & NetworkPolicy
+# Boresight v0.7.0: Hardened Air-Gapped Kubernetes Deployment, Service & NetworkPolicy
 #
 # Runs Boresight strictly offline (BORESIGHT_OFFLINE=1, BORESIGHT_READONLY=1) with:
 # - Non-root UID/GID 65532, readOnlyRootFilesystem: true, RuntimeDefault seccomp
@@ -15,7 +15,7 @@ metadata:
   name: boresight
   labels:
     app.kubernetes.io/name: boresight
-    app.kubernetes.io/version: "0.6.0"
+    app.kubernetes.io/version: "0.7.0"
     app.kubernetes.io/component: security-intelligence
 spec:
   # Single replica recommended when using local MCP sessions, rate-limit buckets,
@@ -29,7 +29,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: boresight
-        app.kubernetes.io/version: "0.6.0"
+        app.kubernetes.io/version: "0.7.0"
       annotations:
         # When BORESIGHT_API_TOKEN or BORESIGHT_API_TOKENS is set, /metrics requires
         # bearer auth: configure a dedicated read-scoped token Secret in your Prometheus
@@ -48,7 +48,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: boresight
-          image: ghcr.io/xonoxitron/boresight:0.6.0
+          image: ghcr.io/xonoxitron/boresight:0.7.0
           imagePullPolicy: IfNotPresent
           args:
             - "serve"
@@ -159,7 +159,7 @@ metadata:
   name: boresight
   labels:
     app.kubernetes.io/name: boresight
-    app.kubernetes.io/version: "0.6.0"
+    app.kubernetes.io/version: "0.7.0"
 spec:
   type: ClusterIP
   selector:
@@ -176,7 +176,7 @@ metadata:
   name: boresight-offline-zero-egress
   labels:
     app.kubernetes.io/name: boresight
-    app.kubernetes.io/version: "0.6.0"
+    app.kubernetes.io/version: "0.7.0"
 spec:
   podSelector:
     matchLabels:

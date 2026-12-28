@@ -23,7 +23,7 @@ body:
     attributes:
       label: Affected Component
       options:
-        - ASMIE v0.4.0 Runtime / LoRA / ASPX Cache / Sandbox
+        - ASMIE v0.5.0 Runtime / LoRA / RadixCache / GrammarCache / Sandbox
         - Hybrid Retrieval / C99 SIMD Kernel / ONNX Embeddings / ARAG v1 Pack
         - MCP Server (Stdio / Streamable HTTP / Resources)
         - OpenAI /v1, Ollama /api, Anthropic /v1/messages, or REST v1 API

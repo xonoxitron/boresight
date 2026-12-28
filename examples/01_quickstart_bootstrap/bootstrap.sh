@@ -2,7 +2,7 @@
 # ==============================================================================
 # Boresight 1-Command Environment Bootstrapper & Sanity Check
 # ==============================================================================
-# Verifies the local Boresight stack (.venv, ASMIE v0.4.0 native library, GGUF +
+# Verifies the local Boresight stack (.venv, ASMIE v0.5.0 native library, GGUF +
 # HF tokenizer, ONNX INT8 embedder, data/boresight.db, portable pack, offline
 # frontend SPA), runs `boresight doctor`, executes a live offline hybrid search
 # smoke test, and prints ready-to-paste quickstart commands.
@@ -36,7 +36,7 @@ Options:
   --serve          Launch the 100% local Boresight Web UI & API server after checks pass
   --host ADDR      Bind host for --serve (default: 127.0.0.1)
   --port PORT      Bind port for --serve (default: 8787)
-  --lora PATH      Optional ASMIE v0.4.0 .asml LoRA adapter path when using --serve
+  --lora PATH      Optional ASMIE v0.5.0 .asml LoRA adapter path when using --serve
   -h, --help       Show this help message
 EOF
 }
@@ -128,9 +128,9 @@ if [[ -z "$ASMIE_LIB" ]]; then
   done
 fi
 if [[ -n "$ASMIE_LIB" ]]; then
-  ok "ASMIE v0.4.0 native library: $ASMIE_LIB"
+  ok "ASMIE v0.5.0 native library: $ASMIE_LIB"
 else
-  fail "Missing ASMIE v0.4.0 shared library (libasmie.{so,dylib,dll}). Run 'make asmie'."
+  fail "Missing ASMIE v0.5.0 shared library (libasmie.{so,dylib,dll}). Run 'make asmie'."
   MISSING=$((MISSING + 1))
 fi
 

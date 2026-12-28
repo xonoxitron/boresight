@@ -1,4 +1,4 @@
-# Boresight v0.6.0: Hardened Offline Docker Compose Stack
+# Boresight v0.7.0: Hardened Offline Docker Compose Stack
 #
 # Quickstart:
 #   docker compose -f deploy/docker-compose.yml up --build
@@ -24,7 +24,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: runtime
-    image: boresight:0.6.0
+    image: boresight:0.7.0
     container_name: boresight
     restart: unless-stopped
     user: "65532:65532"
@@ -88,7 +88,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: runtime
-    image: boresight:0.6.0
+    image: boresight:0.7.0
     container_name: boresight-overlay
     restart: unless-stopped
     user: "65532:65532"

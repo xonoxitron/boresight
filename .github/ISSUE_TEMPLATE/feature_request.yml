@@ -16,7 +16,7 @@ body:
     attributes:
       label: Target Surface
       options:
-        - ASMIE v0.4.0 Bare-Metal Inference (TurboQuant / LoRA / Grammar / Prefix / Sandbox)
+        - ASMIE v0.5.0 Bare-Metal Inference (TokIndex / GrammarCache / RadixCache / SpecTree / AdaptiveKV / Sandbox)
         - Lateral Infosec Corpus & Ingestion Adapter
         - Hybrid Retrieval / C99 SIMD Kernel / Embedder / ARAG v1 Portable Pack
         - Operator Workflows (hunt / enrich / triage / engagements / SARIF)

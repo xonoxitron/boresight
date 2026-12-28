@@ -9,7 +9,7 @@ single self-contained script against `data/boresight.db` (`readonly=True`):
   4. Target program history & Chaos attack surface (`get_program_history`, `get_attack_surface`)
   5. CVE / CISA KEV / FIRST EPSS / Nuclei check audit (`find_cves`)
   6. Lateral purple-team lookup across MITRE-ATTACK, OWASP-CheatSheets & SigmaHQ
-  7. Optional `--with-llm` local ASMIE v0.4.0 bare-metal grounded synthesis
+  7. Optional `--with-llm` local ASMIE v0.5.0 bare-metal grounded synthesis
 
 Copy-paste run commands (from repository root):
     .venv/bin/python examples/01_quickstart_bootstrap/quickstart.py
@@ -47,7 +47,7 @@ def run_llm_synthesis(
     program: str | None,
     max_tokens: int,
 ) -> None:
-    """Run 100% local ASMIE v0.4.0 grounded synthesis using read-only KB retrieval."""
+    """Run 100% local ASMIE v0.5.0 grounded synthesis using read-only KB retrieval."""
     from boresight.engine.agent import run_ask_sync_payload
     from boresight.engine.asmie_runtime import AsmieRuntime
 
@@ -72,7 +72,7 @@ def run_llm_synthesis(
     t = payload["telemetry"]
     cites = [f"#{c['id']}" if c["type"] == "report" else c["id"] for c in payload.get("citations", [])]
     print(f"Question  : {question}")
-    print(f"Model     : {t['model']} (local ASMIE v0.4.0, prefix_cache_hit={t['prefix_cache_hit']})")
+    print(f"Model     : {t['model']} (local ASMIE v0.5.0, prefix_cache_hit={t['prefix_cache_hit']})")
     print(f"Telemetry : {t['decode_tok_per_sec']} tok/s | {t['latency_ms']} ms | {t['completion_tokens']} tokens")
     print(f"Citations : {', '.join(cites) if cites else '(none parsed)'}")
     print(f"Receipt   : {payload['receipt_id']} (hmac={payload['receipt_hmac'][:20]}...)\n")
@@ -84,7 +84,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--db", type=Path, default=DEFAULT_DB, help="Path to boresight.db (opened readonly=True)")
     p.add_argument("--program", default="Shopify", help="Bug bounty program to inspect (default: Shopify)")
     p.add_argument("--report-id", type=int, default=341876, help="HackerOne report ID to inspect (default: 341876)")
-    p.add_argument("--with-llm", action="store_true", help="Also run live local ASMIE v0.4.0 synthesis")
+    p.add_argument("--with-llm", action="store_true", help="Also run live local ASMIE v0.5.0 synthesis")
     p.add_argument("--max-tokens", type=int, default=192, help="Max tokens when --with-llm is set (default: 192)")
     return p.parse_args()
 
@@ -178,9 +178,9 @@ def main() -> int:
                 print(f"  [{source:<17}] {top['title']} (rrf={top['rrf_score']:.4f}, {lres['elapsed_ms']} ms)")
                 print(f"      {top['snippet'][:140].replace(chr(10), ' ')}...")
 
-        # 7. Optional Local ASMIE v0.4.0 LLM Synthesis
+        # 7. Optional Local ASMIE v0.5.0 LLM Synthesis
         if args.with_llm:
-            banner("LLM", "Local ASMIE v0.4.0 Bare-Metal Grounded Synthesis")
+            banner("LLM", "Local ASMIE v0.5.0 Bare-Metal Grounded Synthesis")
             run_llm_synthesis(
                 kb,
                 question=f"Summarize top SSRF or webhook bypass patterns seen on {hist['program']} with #report_id citations.",

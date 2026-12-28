@@ -15,6 +15,7 @@ REST (`POST /api/v1/export/{target}`), and SDK (`BoresightKB.export_ecosystem`):
 from __future__ import annotations
 
 import json
+import logging
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,6 +28,8 @@ from ..config import _default_root, _resolve_packaged_resource
 from . import taxonomy as taxonomy_mod
 from .tools import ToolError, ToolRuntime
 from .workflows import _escape_md_code, _escape_md_inline, hunt_target
+
+logger = logging.getLogger("boresight.ecosystem")
 
 VALID_ECOSYSTEM_TARGETS: Tuple[str, ...] = (
     "metamorph",
@@ -637,11 +640,67 @@ def build_bounty_report_studio_draft(
         wstg_out.append({"title": ititle, "snippet": snip})
 
     md_text = "\n".join(lines) + "\n"
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    date_utc = now_dt.strftime("%Y-%m-%d")
+
+    # Map empirical CVSS band to a valid CVSS v3.1 base metric vector for Bounty Report Studio
+    med_score = empirical_cvss.get("median_score")
+    if isinstance(med_score, (int, float)) and med_score >= 9.0:
+        cvss_obj = {"AV": "N", "AC": "L", "PR": "N", "UI": "N", "S": "C", "C": "H", "I": "H", "A": "N"}
+    elif isinstance(med_score, (int, float)) and med_score >= 7.0:
+        cvss_obj = {"AV": "N", "AC": "L", "PR": "L", "UI": "N", "S": "U", "C": "H", "I": "H", "A": "N"}
+    elif isinstance(med_score, (int, float)) and med_score >= 4.0:
+        cvss_obj = {"AV": "N", "AC": "L", "PR": "L", "UI": "R", "S": "U", "C": "L", "I": "L", "A": "N"}
+    else:
+        cvss_obj = {"AV": "N", "AC": "H", "PR": "L", "UI": "R", "S": "U", "C": "L", "I": "N", "A": "N"}
+
+    brs_title = clean_scenario if len(clean_scenario) >= 10 else f"{clean_class} in {prog_name}: {clean_scenario}"
+    if len(brs_title) < 10:
+        brs_title = f"{clean_class} Security Finding in {prog_name}"
+    cves_in_scen = sorted({m.upper() for m in _CVE_ID_RE.findall(clean_scenario)})
+    remed_imm = (
+        "; ".join(f"{x['title']}: {x['snippet']}" for x in owasp_out[:2])
+        if owasp_out
+        else f"Apply strict input/boundary validation for {cwe_code} ({cwe_label})."
+    )
+    remed_arch = (
+        "; ".join(f"{x['title']}: {x['snippet']}" for x in wstg_out[:2])
+        if wstg_out
+        else "Add automated negative security regression tests covering this trust boundary."
+    )
+    payout_note = (
+        f"Empirical HackerOne precedent median bounty: ${median_bounty:,} (max ${max_bounty:,})."
+        if median_bounty and max_bounty
+        else f"Empirical corpus CVSS median: {cvss_display}."
+    )
+    brs_report: Dict[str, Any] = {
+        "dateUtc": date_utc,
+        "programId": "hackerone",
+        "program": prog_name,
+        "vector": "crypto" if clean_class.upper() == "CRYPTO" else "offsec",
+        "cwe": f"{cwe_code}: {cwe_label}" if cwe_label and cwe_code not in cwe_label else cwe_code,
+        "title": brs_title[:240],
+        "tldr": f"{clean_scenario}. Grounded against {len(prior_art)} local HackerOne prior-art disclosures ({cwe_code}).",
+        "businessImpact": payout_note,
+        "steps": [
+            "Confirm the target asset is explicitly in-scope under the program security policy.",
+            "Record a minimal non-destructive request/response proof demonstrating the trust boundary violation in an authorized environment.",
+            f"Verify novelty against {len(prior_art)} local prior-art reports before submission.",
+        ],
+        "remediationImmediate": remed_imm[:800],
+        "remediationArch": remed_arch[:800],
+        "cvss": cvss_obj,
+        "attest": {"scope": True, "minimal": True, "noPii": True, "cleanup": True},
+    }
+    if cves_in_scen:
+        brs_report["cve"] = ", ".join(cves_in_scen[:5])
+
     payload: Dict[str, Any] = {
         "schema": "xonoxitron.bounty-report-studio.draft.v1",
         "source_engine": f"boresight/{_clean_engine_version()}",
         "offline": True,
-        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "generated_at": now_iso,
         "program": {
             "name": prog_name,
             "total_reports": prog_total,
@@ -661,6 +720,7 @@ def build_bounty_report_studio_draft(
         "prior_art_radar": prior_art,
         "owasp_remediation": owasp_out,
         "wstg_verification": wstg_out,
+        "bounty_report_studio_report": brs_report,
         "markdown": md_text,
     }
 
@@ -863,8 +923,8 @@ def _collect_cves_for_suite(
                     seen[cid] = dict(row)
                 if len(seen) >= limit:
                     break
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Ecosystem hybrid CVE search fallback skipped: %s", exc)
 
     # 4) Fallback to highest-priority KEV / EPSS CVEs in local DB when still under limit
     if len(seen) < limit:
@@ -886,8 +946,8 @@ def _collect_cves_for_suite(
                 seen[cid] = dict(row)
                 if len(seen) >= limit:
                     break
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Ecosystem DB CVE priority fallback skipped: %s", exc)
 
     items = list(seen.values())
     if prefer_kev:

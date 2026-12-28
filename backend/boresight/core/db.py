@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import random
 import re
@@ -35,6 +36,8 @@ from .taxonomy import (
     status_label,
     taxonomy_signature,
 )
+
+logger = logging.getLogger(__name__)
 
 UNCLASSIFIED = "Unclassified"
 PROGRAM_SQL = "COALESCE(program_name, program)"
@@ -335,8 +338,8 @@ class _ThreadConnHolder:
             self._closed = True
             try:
                 self.conn.close()
-            except Exception:
-                pass
+            except sqlite3.Error as exc:
+                logger.debug("SQLite connection close ignored error: %s", exc)
 
     def __del__(self) -> None:
         self.close()
@@ -658,8 +661,8 @@ class Database:
             except BaseException:
                 try:
                     c.execute("ROLLBACK")
-                except Exception:
-                    pass
+                except sqlite3.Error as rb_exc:
+                    logger.debug("SQLite write_tx ROLLBACK ignored error: %s", rb_exc)
                 raise
 
     @contextmanager
@@ -680,8 +683,8 @@ class Database:
             except BaseException:
                 try:
                     c.execute("ROLLBACK")
-                except Exception:
-                    pass
+                except sqlite3.Error as rb_exc:
+                    logger.debug("SQLite write_tx ROLLBACK ignored error: %s", rb_exc)
                 raise
 
     def bump_meta_stamp(self, key: str, conn: Optional[sqlite3.Connection] = None) -> str:

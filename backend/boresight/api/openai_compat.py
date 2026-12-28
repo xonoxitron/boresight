@@ -263,6 +263,40 @@ class ChatMessage(BaseModel):
     tool_calls: Optional[List[Dict[str, Any]]] = None
 
 
+def _extract_sampler_ext(body: Any) -> Optional[Dict[str, Any]]:
+    ext: Dict[str, Any] = {}
+    for key in (
+        "dry_multiplier",
+        "dry_base",
+        "dry_allowed_length",
+        "top_nsigma",
+        "xtc_probability",
+        "xtc_threshold",
+        "dynatemp_range",
+        "dynatemp_exponent",
+        "mirostat_tau",
+        "mirostat_eta",
+        "dola_early_layer",
+        "dola_layers",
+    ):
+        val = getattr(body, key, None)
+        if val is not None:
+            ext[key] = val
+    return ext or None
+
+
+def _optional_sampler_kw(fn: Any, sampler_ext: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if not sampler_ext:
+        return {}
+    try:
+        params = inspect.signature(fn).parameters
+        if "sampler_ext" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return {"sampler_ext": sampler_ext}
+    except (TypeError, ValueError):
+        pass
+    return {}
+
+
 class ChatCompletionRequest(BaseModel):
     model: str = "qwen2.5-coder-3b-instruct"
     messages: List[ChatMessage]
@@ -278,6 +312,15 @@ class ChatCompletionRequest(BaseModel):
     parallel_tool_calls: Optional[bool] = None
     response_format: Optional[Dict[str, Any]] = None
     stream_options: Optional[Dict[str, Any]] = None
+    # ASMIE v0.5.0 SamplerExt optional knobs
+    dry_multiplier: Optional[float] = Field(default=None, ge=0.0, le=4.0)
+    top_nsigma: Optional[float] = Field(default=None, ge=0.0, le=10.0)
+    xtc_probability: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    xtc_threshold: Optional[float] = Field(default=None, ge=0.0, le=0.5)
+    dynatemp_range: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+    mirostat_tau: Optional[float] = Field(default=None, ge=0.0, le=20.0)
+    dola_early_layer: Optional[int] = Field(default=None, ge=0, le=128)
+    dola_layers: Optional[List[int]] = None
 
 
 class EmbeddingsRequest(BaseModel):
@@ -363,6 +406,7 @@ def build_openai_router() -> APIRouter:
         max_tok = body.max_completion_tokens or body.max_tokens or 512
         stop_seqs = _norm_stop(body.stop)
         include_usage = bool(isinstance(body.stream_options, dict) and body.stream_options.get("include_usage"))
+        sampler_ext = _extract_sampler_ext(body)
 
         # Tool-calling branch (OpenAI `tools` + `tool_choice` via ASMIE JSON-mode decoding)
         use_tools = bool(body.tools) and body.tool_choice != "none"
@@ -772,6 +816,7 @@ def build_openai_router() -> APIRouter:
                         json_mode=json_mode,
                         stop_sequences=stop_seqs,
                         cancel_event=cancel,
+                        **_optional_sampler_kw(llm.generate_stream, sampler_ext),
                     ):
                         if cancel.is_set():
                             break
@@ -861,6 +906,7 @@ def build_openai_router() -> APIRouter:
                     json_mode=json_mode,
                     stop_sequences=stop_seqs,
                     cancel_event=cancel,
+                    **_optional_sampler_kw(llm.generate_sync, sampler_ext),
                 )
         except AsmiePoolTimeoutError as exc:
             _record_pool_timeout(request)

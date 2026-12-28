@@ -1,9 +1,9 @@
 ---
 name: boresight
-description: Query and operate Boresight v0.6.0 (100% local, zero-cloud offensive-security intelligence engine powered by ASMIE v0.4.0 & C99 AVX2/AVX-512 VNNI/NEON Int8 SIMD) via 16-tool MCP 2025-06-18 + 5 boresight://* Resources + 4 prompts, zero-server Python SDK (BoresightKB & AsyncBoresightKB), streaming OpenAI/Ollama/Anthropic tool calling, 1-command hunt/enrich/diff/triage/engagement/export/init CLI workflows (incl. BULKHEAD/IRONFORGE/CAISSON exporters & BULKHEAD/CAPLOCK enrichers), signed offline evidence bundles, mandatory axe-core WCAG 2.1 AA Command Deck /api/semantic-map, or Rust/C99/Go/Node ARAG v1 for bug bounty recon dossiers, multi-scanner/SBOM enrichment, pre-report triage & drafts, WAF/SSRF/2FA bypasses, CVE/KEV/EPSS/OSV/Nuclei auditing, and MITRE ATT&CK/OWASP/SigmaHQ purple-teaming.
+description: Query and operate Boresight v0.7.0 (100% local, zero-cloud offensive-security intelligence engine powered by ASMIE v0.5.0 & C99 AVX2/AVX-512 VNNI/NEON Int8 SIMD) via 20-tool MCP 2025-11-25/2025-06-18 (`--profile full|core`) + 5 boresight://* Resources + 4 prompts, zero-server Python SDK (BoresightKB & AsyncBoresightKB), streaming OpenAI/Ollama/Anthropic tool calling, 1-command hunt/enrich/diff/triage/engagement/export/sync/init CLI workflows (14 scanner/SBOM formats incl. real-SARIF CRITICAL fidelity + Trivy/Semgrep/Checkov/Checksec/Shearwall/Bulkhead/Caplock), signed offline evidence bundles, mandatory axe-core WCAG 2.1 AA Command Deck /api/semantic-map, or Rust/C99/Go/Node ARAG v1 for bug bounty recon dossiers, empirical target risk profiling, attack-chain correlation, multi-scanner/SBOM enrichment, pre-report triage & drafts, WAF/SSRF/2FA bypasses, CVE/KEV/EPSS/OSV/Nuclei auditing, and MITRE ATT&CK/OWASP/SigmaHQ purple-teaming.
 ---
 
-# Boresight: Agent Skill Reference (`v0.6.0`)
+# Boresight: Agent Skill Reference (`v0.7.0`)
 
 Use this skill when performing **authorized** bug bounty reconnaissance, pre-submission finding triage, feature test planning, defense-bypass research, software-stack CVE auditing, purple-team threat modeling and SIEM detection design, private pentest note indexing, or air-gapped security intelligence backed by **Boresight** (`15,316` HackerOne reports, `43,082` passages, `10,088` entries across `11` lateral infosec feeds, `6,354` CVEs with CISA KEV/FIRST EPSS/Nuclei YAML, `2,006,593` Chaos subdomains, and `74,840` 384d Int8 vectors).
 
@@ -45,13 +45,13 @@ Always set `BORESIGHT_OFFLINE=1` during runtime operations.
 }
 ```
 
-Generate validated configs for Claude Code, Claude Desktop, Cursor, Antigravity, Windsurf, Zed, Codex CLI (TOML), VS Code, Hermes, or HTTP and test the live handshake across all 16 tools + 5 resources:
+Generate validated configs for Claude Code, Claude Desktop, Cursor, Antigravity, Windsurf, Zed, Codex CLI (TOML), VS Code, Hermes, or HTTP and test the live handshake across all 20 tools + 5 resources:
 
 ```bash
 ./examples/04_mcp_clients/bootstrap_mcp.sh --client all --out-dir /tmp/boresight-mcp --test
 ```
 
-### All 16 Read-Only MCP Tools (`boresight_*` / `hexbrain_*` aliases) & 5 MCP Resources
+### All 20 Read-Only MCP Tools (`boresight_*` / `hexbrain_*` aliases, `--profile full|core`) & 5 MCP Resources
 
 Every `tools/call` returns `structuredContent` with an `HMAC-SHA256` verification receipt (`_receipt.receipt_id`, `_receipt.receipt_hmac`). Retrieval v3 resolves exact security IDs (`CVE-*`, `CWE-*`, `T1552.005`, `CAPEC-*`, `WSTG-*`, `#341876`) with `100%` Hit@1 (`9/9`, `16.0 ms`) and `0.9675` cross-scope MRR@10.
 
@@ -72,7 +72,11 @@ Every `tools/call` returns `structuredContent` with an `HMAC-SHA256` verificatio
 | **13. Enumerate 18 vulnerability classes** | `boresight_list_classes` | `{}` |
 | **14. Search private engagement notes** | `boresight_search_custom_docs` | `{"query": "state fixation", "program": "acme", "mode": "hybrid", "limit": 10}` |
 | **15. 1-command Target Attack Dossier** | `boresight_hunt_target` | `{"target": "Shopify", "focus": "SSRF", "technologies": ["nginx 1.24"], "limit": 8}` |
-| **16. Enrich multi-scanner / SBOM findings** | `boresight_enrich_findings` | `{"content": "<nuclei/burp/sarif/nmap/sbom>", "format": "auto", "fail_on": "kev", "limit": 5}` |
+| **16. Enrich multi-scanner / SBOM findings** | `boresight_enrich_findings` | `{"content": "<nuclei/burp/sarif/nmap/sbom/trivy/semgrep/checkov/checksec/shearwall>", "format": "auto", "fail_on": "kev", "include_review": false, "limit": 5}` |
+| **17. Empirical target risk profile** | `boresight_profile_target` | `{"target": "Shopify", "technologies": ["nginx 1.24", "graphql"], "ports": [443, 8080], "limit": 6}` |
+| **18. Correlate 4-stage attack chain** | `boresight_correlate_attack_chain` | `{"seed": "SSRF to AWS IMDS metadata", "limit": 5}` |
+| **19. Corpus & delta overlay sync status** | `boresight_sync_status` | `{}` |
+| **20. Export Metamorph seed + risk profile** | `boresight_export_metamorph_seed` | `{"target": "Shopify", "vuln_class": "SSRF", "scenario": "webhook redirect", "limit": 5}` |
 
 - **Built-in MCP Prompts**: `prompts/get` with `name: "hunt_program"`, `"check_finding"`, `"triage_scanner_output"`, or `"analyze_cve"`.
 - **MCP Resources (`resources/list`, `resources/templates/list`, `resources/read`)**: `boresight://stats`, `boresight://classes`, `boresight://report/{id}`, `boresight://cve/{id}`, `boresight://program/{name}`.

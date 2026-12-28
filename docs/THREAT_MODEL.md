@@ -20,7 +20,7 @@ flowchart LR
         DEF["defusedxml XXE Guard + Zip/Tar-Slip Validator"]
         FENCE["Nonce Prompt-Injection Fence + Bidi/ChatML Scrubber"]
         DB["SQLite WAL (:ro Corpus + Optional :rw State DB)\n6x FTS5 + C99 SIMD Int8"]
-        ASMIE["ASMIE v0.4.0 (libasmie)\nCTX_FLAG_ZEROIZE_ON_FREE + seccomp/Landlock"]
+        ASMIE["ASMIE v0.5.0 (libasmie)\nCTX_FLAG_ZEROIZE_ON_FREE + seccomp/Landlock"]
         HMAC["Chained HMAC-SHA256 Receipts (.receipt_keys.json)"]
     end
 

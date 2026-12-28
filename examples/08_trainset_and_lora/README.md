@@ -1,6 +1,6 @@
 # 08: 5-Track ML Trainset, Embedder Fine-Tuning & PEFT-to-`.asml` LoRA Examples
 
-> Go end-to-end from Boresight's **leakage-free `60,380`-record 5-track offensive-security trainset** (`data/trainset/`, `111 MiB`) to fine-tuned security LLMs (Axolotl / Unsloth / TRL SFT+DPO), domain-adapted ONNX INT8 embedders, and **zero-malloc hot-swappable ASMIE v0.4.0 `.asml` LoRA adapters** (`<1 µs/swap`).
+> Go end-to-end from Boresight's **leakage-free `60,380`-record 5-track offensive-security trainset** (`data/trainset/`, `111 MiB`) to fine-tuned security LLMs (Axolotl / Unsloth / TRL SFT+DPO), domain-adapted ONNX INT8 embedders, and **zero-malloc hot-swappable ASMIE v0.5.0 `.asml` LoRA adapters** (`<1 µs/swap`).
 
 ---
 
@@ -32,7 +32,7 @@ Every split is constructed with **Union-Find duplicate-cluster & parent-document
 | [`01_inspect_and_audit_trainset.py`](./01_inspect_and_audit_trainset.py) | Yes (~1 s) | Verifies all `18/18` SHA-256 checksums in `manifest.json`, prints per-track & per-split statistics + sample records from all 5 tracks, and independently audits `0` cross-split leakage directly across the JSONL files |
 | [`02_prepare_training_configs.py`](./02_prepare_training_configs.py) | Yes (<1 s) | Generates & validates ready-to-run Axolotl YAML, Unsloth/TRL SFT+DPO script, HuggingFace `datasets` offline loader, and bash pipeline runner in `/tmp/boresight-train-bootstrap` |
 | [`03_finetune_embedder_recipe.py`](./03_finetune_embedder_recipe.py) | Yes (`--validate-data`) | Complete Sentence-Transformers `MultipleNegativesRankingLoss` + ONNX INT8 export script; `--validate-data` audits all `11,439` triplets AND scores baseline `all-MiniLM-L6-v2` triplet accuracy right now without PyTorch/GPU |
-| [`04_asmie_lora_hotswap_demo.py`](./04_asmie_lora_hotswap_demo.py) | Yes (live ASMIE) | Synthesizes a real SHA-256-verified `.asml` adapter via `train_lora_to_asml.py --synthesize-smoke-asml`, loads `Qwen2.5-Coder-3B-Instruct Q4_0` in ASMIE v0.4.0, benchmarks `ctx.attach_lora` / `ctx.detach_lora` microsecond swap latency, and runs live tokenized generation |
+| [`04_asmie_lora_hotswap_demo.py`](./04_asmie_lora_hotswap_demo.py) | Yes (live ASMIE) | Synthesizes a real SHA-256-verified `.asml` adapter via `train_lora_to_asml.py --synthesize-smoke-asml`, loads `Qwen2.5-Coder-3B-Instruct Q4_0` in ASMIE v0.5.0, benchmarks `ctx.attach_lora` / `ctx.detach_lora` microsecond swap latency, and runs live tokenized generation |
 
 ### Quick Run Commands (from repo root)
 
@@ -46,7 +46,7 @@ Every split is constructed with **Union-Find duplicate-cluster & parent-document
 # 3. Validate 11,439 contrastive triplets & measure baseline ONNX embedder triplet accuracy
 .venv/bin/python examples/08_trainset_and_lora/03_finetune_embedder_recipe.py --validate-data
 
-# 4. Live end-to-end .asml synthesis + ASMIE v0.4.0 microsecond LoRA hot-swap & generation
+# 4. Live end-to-end .asml synthesis + ASMIE v0.5.0 microsecond LoRA hot-swap & generation
 .venv/bin/python examples/08_trainset_and_lora/04_asmie_lora_hotswap_demo.py
 ```
 

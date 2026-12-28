@@ -3,7 +3,7 @@
 
 Sends a draft vulnerability report to Boresight's local triage instrument,
 which fuses hybrid dense+BM25 neighbor lookup, program rejection analytics,
-and ASMIE v0.4.0 RFC 8259 JSON-constrained reasoning to output:
+and ASMIE v0.5.0 RFC 8259 JSON-constrained reasoning to output:
   - duplicate_risk (0-100%) and informative_risk (0-100%)
   - predicted vulnerability class, CWE, severity, and empirical bounty range
   - target program rejection profile (classes often closed Informative/N/A)

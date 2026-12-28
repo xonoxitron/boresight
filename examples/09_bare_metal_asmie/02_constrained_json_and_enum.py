@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """09.2 / Zero-Malloc Constrained Decoding: RFC 8259 JSON & 18-Class ENUM.
 
-Demonstrates ASMIE v0.4.0's native finite-state-machine grammar constraints directly
+Demonstrates ASMIE v0.5.0's native finite-state-machine grammar constraints directly
 on real disclosed HackerOne reports loaded read-only from `data/portable/latest/boresight.db`:
   - **Part A: RFC 8259 Constrained JSON (`json_mode=True` & `AsmieGrammar.json()`)**:
     Forces the LLM token logits to emit strictly valid RFC 8259 JSON (zero markdown
@@ -81,7 +81,7 @@ def main() -> int:
     reports = load_reports(PORTABLE_DB, all_ids)
     assert len(reports) == len(all_ids), f"Expected {len(all_ids)} demo reports in {PORTABLE_DB}"
 
-    print("=== ASMIE v0.4.0 Constrained Decoding: RFC 8259 JSON & 18-Class ENUM ===")
+    print("=== ASMIE v0.5.0 Constrained Decoding: RFC 8259 JSON & 18-Class ENUM ===")
     t_load0 = time.perf_counter()
     tok = Tokenizer.from_file(str(TOKENIZER_JSON))
     model = asmie.AsmieModel(MODEL_GGUF, use_mmap=True, verify_crc=False, lib_path=ASMIE_LIB)

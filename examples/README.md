@@ -1,6 +1,6 @@
 # Boresight Examples: Interactive Use-Case Matrix (65 Files Across 10 Tracks)
 
-Boresight (`v0.6.0`) ships **65 runnable scripts, IDE MCP configs, polyglot C99/Go/Rust/Node.js consumers, OpenAI/Anthropic/Ollama tool-calling & MCP Resources clients, scanner & `xonoxitron` ecosystem bridges, reusable GitHub Action workflow, ML training recipes, and bare-metal ASMIE `v0.4.0` benchmarks** across 10 directories (`01_` through `10_`), plus a 1-command offline smoke runner ([`run_all_smoke.sh`](run_all_smoke.sh)).
+Boresight (`v0.6.0`) ships **65 runnable scripts, IDE MCP configs, polyglot C99/Go/Rust/Node.js consumers, OpenAI/Anthropic/Ollama tool-calling & MCP Resources clients, scanner & `xonoxitron` ecosystem bridges, reusable GitHub Action workflow, ML training recipes, and bare-metal ASMIE `v0.5.0` benchmarks** across 10 directories (`01_` through `10_`), plus a 1-command offline smoke runner ([`run_all_smoke.sh`](run_all_smoke.sh)).
 
 Every default smoke script runs **100% offline (`BORESIGHT_OFFLINE=1`)** and leaves `data/boresight.db` completely untouched (`readonly=True` or isolated `/tmp` WAL-safe backups).
 
@@ -15,7 +15,7 @@ bash examples/run_all_smoke.sh
 # Also spin up a temporary isolated localhost server on :18791 and test HTTP MCP + Resources, OpenAI/Anthropic/Ollama tool calling, /api/v1/hunt, /api/v1/enrich, OpenAI /v1/embeddings & curl cheatsheet
 bash examples/run_all_smoke.sh --with-server
 
-# Also run live bare-metal ASMIE v0.4.0 Qwen2.5-Coder-3B examples (ASPX cache, JSON/ENUM FSM, .asml LoRA hot-swap, ReAct)
+# Also run live bare-metal ASMIE v0.5.0 Qwen2.5-Coder-3B examples (ASPX cache, JSON/ENUM FSM, .asml LoRA hot-swap, ReAct)
 bash examples/run_all_smoke.sh --with-llm
 
 # Run everything (offline + temporary server + live ASMIE)

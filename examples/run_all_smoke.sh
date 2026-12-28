@@ -23,7 +23,7 @@
 # Usage:
 #   bash examples/run_all_smoke.sh                  # Fast offline suite (~60-90s)
 #   bash examples/run_all_smoke.sh --with-server    # + isolated localhost HTTP MCP/OpenAI/Ollama/Anthropic/REST
-#   bash examples/run_all_smoke.sh --with-llm       # + live ASMIE v0.4.0 Qwen2.5-Coder-3B runs
+#   bash examples/run_all_smoke.sh --with-llm       # + live ASMIE v0.5.0 Qwen2.5-Coder-3B runs
 #   bash examples/run_all_smoke.sh --all            # Offline + server + live ASMIE
 #   bash examples/run_all_smoke.sh --verbose        # Stream full command output
 # ==============================================================================
@@ -55,7 +55,7 @@ Options:
                    and run HTTP MCP + Resources, OpenAI /v1/embeddings, Ollama
                    /api/*, Anthropic /v1/messages, v0.3.0 tool calling &
                    /api/v1/{hunt,enrich}, and curl cheatsheet
-  --with-llm       Run live bare-metal ASMIE v0.4.0 Qwen2.5-Coder-3B examples
+  --with-llm       Run live bare-metal ASMIE v0.5.0 Qwen2.5-Coder-3B examples
                    (LoRA hot-swap, ASPX cache, JSON/ENUM FSM, ReAct, Ask/Triage)
   --all            Enable both --with-server and --with-llm
   --port PORT      Port for temporary --with-server instance (default: 18791)
@@ -324,10 +324,10 @@ src.close()
   fi
 fi
 
-# --- Optional: Live Bare-Metal ASMIE v0.4.0 LLM Suite (--with-llm) ---
+# --- Optional: Live Bare-Metal ASMIE v0.5.0 LLM Suite (--with-llm) ---
 if [[ "$WITH_LLM" -eq 1 ]]; then
   echo ""
-  echo "[Optional --with-llm] Live Bare-Metal ASMIE v0.4.0 Qwen2.5-Coder-3B Examples"
+  echo "[Optional --with-llm] Live Bare-Metal ASMIE v0.5.0 Qwen2.5-Coder-3B Examples"
   run_step "01/quickstart.py (--with-llm)" 0 "$PY" examples/01_quickstart_bootstrap/quickstart.py --with-llm --max-tokens 64
   run_step "06/01_custom_asmie_react_agent.py (live ASMIE)" 0 "$PY" examples/06_agent_frameworks/01_custom_asmie_react_agent.py --max-steps 1 --max-tokens 64
   run_step "08/04_asmie_lora_hotswap_demo.py" 0 "$PY" examples/08_trainset_and_lora/04_asmie_lora_hotswap_demo.py

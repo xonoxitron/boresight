@@ -1751,21 +1751,72 @@ export async function getSystemHealth(signal?: AbortSignal): Promise<SystemHealt
       ? raw.sandbox_layers.map(String)
       : [];
 
+  const rc = a.radix_cache && typeof a.radix_cache === "object" ? a.radix_cache : null;
+  const st = a.spec_tree && typeof a.spec_tree === "object" ? a.spec_tree : null;
+  const sx = a.sampler_ext && typeof a.sampler_ext === "object" ? a.sampler_ext : null;
+
   return {
     ok: raw?.status === "ok" || Boolean(raw?.ok),
     offline_mode: Boolean(raw?.offline_mode ?? true),
-    version: raw?.version ?? "0.6.0",
+    version: raw?.version ?? "0.7.0",
     uptime_sec: raw?.uptime_s ?? raw?.uptime_sec,
     asmie: {
       available: Boolean(a.available),
-      version: a.cpu?.asmie_version ? `v${String(a.cpu.asmie_version).replace(/^v/, "")}` : "v0.4.0",
-      isa: a.backend_name || a.cpu?.frontier_backend || a.cpu?.arch || "x86_64-avx2-fma",
+      version: a.cpu?.asmie_version ? `v${String(a.cpu.asmie_version).replace(/^v/, "")}` : "v0.5.0",
+      isa: a.accel_backend || a.backend_name || a.cpu?.frontier_backend || a.cpu?.arch || "x86_64-avx2-fma",
+      accel_backend: a.accel_backend || a.backend_name || a.cpu?.frontier_backend || undefined,
+      v5_accel_ready: Boolean(a.v5_accel_ready),
       threads: a.threads,
       kv_dtype: a.kv_dtype,
       pool_size: a.ctx_pool_size,
       model_id: a.model?.id || a.model_id,
       model_loaded: Boolean(a.loaded),
-      aspx_prefix_cached: Number(a.aspx_prefix_cache?.entries ?? 0) > 0,
+      aspx_prefix_cached:
+        Number(rc?.entries ?? 0) > 0 || Number(a.aspx_prefix_cache?.entries ?? 0) > 0,
+      repack_weights: Boolean(a.repack_weights),
+      flash_attn_v2: Boolean(a.flash_attn_v2),
+      adaptive_kv:
+        typeof a.adaptive_kv === "object" && a.adaptive_kv !== null
+          ? Boolean(a.adaptive_kv.enabled)
+          : Boolean(a.adaptive_kv),
+      tokenizer_backend: a.tokenizer_backend ? String(a.tokenizer_backend) : undefined,
+      grammar_backend: a.grammar_backend ? String(a.grammar_backend) : undefined,
+      radix_cache: rc
+        ? {
+            enabled: Boolean(rc.enabled ?? rc.backend === "asmie_radix_cache_v5"),
+            entries: Number(rc.entries ?? 0),
+            bytes_used: Number(rc.used_bytes ?? rc.bytes_used ?? 0),
+            max_bytes: Number(rc.max_bytes ?? 0),
+            hits: Number(rc.hits ?? 0),
+            misses: Number(rc.misses ?? 0),
+            hit_rate: Number(rc.hit_rate ?? 0),
+            prefix_hit_tokens: Number(rc.tokens_saved ?? rc.prefix_hit_tokens ?? 0),
+            insert_skips: Number(rc.insert_skips ?? 0),
+          }
+        : undefined,
+      spec_tree: st
+        ? {
+            enabled: Boolean(st.enabled),
+            mode: st.mode ? String(st.mode) : undefined,
+            draft_len: typeof st.draft_len === "number" ? st.draft_len : undefined,
+            tree_width: typeof st.tree_width === "number" ? st.tree_width : undefined,
+            runs: Number(st.runs ?? 0),
+            drafted: Number(st.drafted ?? 0),
+            accepted: Number(st.accepted ?? 0),
+            accept_rate: Number(st.acceptance_rate ?? st.accept_rate ?? 0),
+          }
+        : undefined,
+      sampler_ext: sx
+        ? {
+            supported: Array.isArray(sx.supported) ? sx.supported.length > 0 : Boolean(sx.supported),
+            default_dry_multiplier:
+              typeof sx.dry_multiplier_default === "number"
+                ? sx.dry_multiplier_default
+                : typeof sx.default_dry_multiplier === "number"
+                  ? sx.default_dry_multiplier
+                  : undefined,
+          }
+        : undefined,
       lora_id: a.lora?.attached ? a.lora?.path?.split("/").pop() || "attached" : null,
       lora_path: a.lora?.path ?? null,
       sandbox_layers: sandboxLayers,
@@ -1826,7 +1877,7 @@ export async function getSystemDoctor(
   return {
     ok: Boolean(raw?.ok ?? checks.every((c) => c.ok)),
     checks,
-    summary: raw?.profile ? `Profile: ${raw.profile} (${raw.version || "0.6.0"})` : undefined,
+    summary: raw?.profile ? `Profile: ${raw.profile} (${raw.version || "0.7.0"})` : undefined,
     raw,
   };
 }

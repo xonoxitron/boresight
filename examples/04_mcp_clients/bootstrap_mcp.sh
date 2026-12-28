@@ -4,7 +4,7 @@
 # Resolves your actual Boresight checkout path (Linux, macOS, or Windows), emits
 # validated configs for Claude Code, Claude Desktop, Cursor, Antigravity,
 # Windsurf, Zed, Codex CLI (TOML), VS Code, Hermes, or Streamable HTTP clients,
-# and optionally runs a live Stdio MCP verification asserting all 16 tools +
+# and optionally runs a live Stdio MCP verification asserting all 20 tools +
 # all 5 `boresight://*` MCP resources.
 #
 # Usage:
@@ -36,7 +36,7 @@ Options:
   --out-dir DIR     Write validated config file(s) into DIR instead of stdout
   --writable        Omit --readonly so MCP tool receipts persist into SQLite
   --http-url URL    Streamable HTTP MCP URL (default: http://127.0.0.1:8787/api/mcp)
-  --test            Spawn `boresight mcp-stdio --readonly` and assert all 16 tools + 5 resources
+  --test            Spawn `boresight mcp-stdio --readonly` and assert all 20 tools + 5 resources
   -h, --help        Show this help text
 EOF
 }
@@ -232,7 +232,7 @@ esac
 
 if [[ "${RUN_TEST}" -eq 1 ]]; then
   echo ""
-  echo "==> Running live Stdio MCP handshake & 16-tool + 5-resource audit against ${BORESIGHT_BIN}"
+  echo "==> Running live Stdio MCP handshake & 20-tool + 5-resource audit against ${BORESIGHT_BIN}"
   "${PYTHON_BIN}" - "${BORESIGHT_BIN}" "${DB_PATH}" <<'PY'
 import json
 import os
@@ -327,10 +327,14 @@ expected_tools = {
     "boresight_search_custom_docs",
     "boresight_hunt_target",
     "boresight_enrich_findings",
+    "boresight_profile_target",
+    "boresight_correlate_attack_chain",
+    "boresight_sync_status",
+    "boresight_export_metamorph_seed",
 }
 missing_tools = sorted(expected_tools - tool_names)
 assert not missing_tools, f"Missing expected MCP tools: {missing_tools}"
-assert len(tools) == 16, f"Expected 16 MCP tools, got {len(tools)}"
+assert len(tools) == 20, f"Expected 20 MCP tools, got {len(tools)}"
 
 n_output_schema = sum(1 for t in tools if isinstance(t.get("outputSchema"), dict))
 static_r = res_list["result"]["resources"]
@@ -343,7 +347,7 @@ cls_data = classes["result"]["structuredContent"]
 rcpt = cls_data.get("_receipt", {})
 print(f"[PASS] Server: {srv['title']} v{srv['version']} (protocol {init['result']['protocolVersion']})")
 print(f"[PASS] Ping: {pong['result']}")
-print(f"[PASS] Tools advertised: {len(tools)}/16 (outputSchema declared: {n_output_schema}/16)")
+print(f"[PASS] Tools advertised: {len(tools)}/20 (outputSchema declared: {n_output_schema}/20)")
 print(f"[PASS] MCP Resources verified: {len(static_r)} static + {len(tpl_r)} templates = 5/5 readable")
 for uri, sz in res_reads.items():
     print(f"       - {uri} ({sz:,} chars)")

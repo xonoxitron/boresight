@@ -24,7 +24,7 @@
 ### Why Boresight?
 
 1. **Literal Engineering Meaning**: *Boresighting* is the mechanical and optical calibration process that aligns a precision sight's reticle directly to the physical centerline of a bore, radar dish, or sensor axis: eliminating parallax, zeroing out drift, and locking every sighting directly to physical reality.
-2. **Bare-Metal Resonance**: Directly expresses what differentiates this platform from cloud-dependent security copilots. Reasoning runs natively on local silicon through ASMIE v0.4.0 (ISO C99 + hand-tuned AVX2/NEON/RVV assembly) with zero cloud APIs, zero OAuth, and zero telemetry drift.
+2. **Bare-Metal Resonance**: Directly expresses what differentiates this platform from cloud-dependent security copilots. Reasoning runs natively on local silicon through ASMIE v0.5.0 (ISO C99 + hand-tuned AVX2/NEON/RVV assembly) with zero cloud APIs, zero OAuth, and zero telemetry drift.
 3. **Offensive-Security Gravitas**: Carries the seriousness of Tier-1 research instruments (comparable in tone to *Nuclei*, *Censys*, *Caido*, *Ghidra*, *Sliver*) without cliché `"cyber-"`, `"hex-"`, `"-gpt"`, `"-ai"`, or toy/hacker-movie aesthetics.
 4. **Visual Alignment**: Pairs naturally with the rotating radial-dial atlas, graduated tick bezel, live coordinate crosshair (`x 0000 y 0000`), and corner fiducial registration marks.
 
@@ -121,7 +121,7 @@ A crisp 1px-stroke vector reticle (viewBox `0 0 32 32`, crisp at 20px–64px):
 1. **Corner Fiducials**: Four fixed 9×9px `+` registration crosshairs pinned `12px` from each viewport corner (`opacity: 0.48`).
 2. **Ambient Calibration Dial**: Top-right clipped 860×860px SVG tick-dial behind content pages, rotating slowly (`240s` linear; disabled under `prefers-reduced-motion: reduce`).
 3. **Live Coordinate & Bare-Metal Telemetry Strip**:
-   - Bottom-left subtle mono readout: `x 0000 y 0000` cursor coordinates (on desktop atlas) alongside a live local-attestation pill: `● LOCAL · ASMIE v0.4.0 · AVX2-FMA · 0 CLOUD` (emerald `--local` indicator).
+   - Bottom-left subtle mono readout: `x 0000 y 0000` cursor coordinates (on desktop atlas) alongside a live local-attestation pill: `● LOCAL · ASMIE v0.5.0 · AVX2-FMA · 0 CLOUD` (emerald `--local` indicator).
 4. **Cryptographic Receipt Chips**: Every local agent tool invocation and triage response displays a compact expandable receipt pill (`HMAC ✓ 8f3a…c912 · 14ms`) proving deterministic execution against the local SQLite corpus.
 5. **5-Lens Precision Optical Command Deck, `/enrich`, `/workspace` & Mandatory `axe-core` WCAG 2.1 AA UX (`v0.5.0`)**:
    - **Lens 1 (`Semantic Map`)**: High-DPI `<canvas>` 2D PCA projection of `18,972` vectors (`15,316` H1 + `1,793` lateral + `1,863` KEV) with smooth `tanh` normalization, collision-resolved cluster beacons, live vermilion/emerald **Optical Starburst** neighbor inspection on click, and bidirectional URL deep-linking (`/?lens=semantic&report=341876`).

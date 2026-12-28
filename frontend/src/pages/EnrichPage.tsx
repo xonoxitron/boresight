@@ -76,6 +76,13 @@ const FORMAT_OPTIONS = [
   { id: "sarif", label: "SARIF 2.1.0" },
   { id: "nmap", label: "Nmap XML" },
   { id: "sbom", label: "CycloneDX / SPDX SBOM" },
+  { id: "trivy", label: "Trivy JSON" },
+  { id: "semgrep", label: "Semgrep JSON" },
+  { id: "checkov", label: "Checkov JSON" },
+  { id: "checksec", label: "Checksec JSON" },
+  { id: "shearwall", label: "Shearwall" },
+  { id: "bulkhead", label: "Bulkhead" },
+  { id: "caplock", label: "Caplock" },
   { id: "ebpf-sentinel", label: "eBPF Sentinel" },
   { id: "metamorph", label: "Metamorph" },
 ] as const;
@@ -98,6 +105,66 @@ function priRank(pri: string): number {
   return 3;
 }
 
+function secSevForFinding(f: EnrichedFinding): string {
+  if (f.cvss != null && Number.isFinite(f.cvss)) return f.cvss.toFixed(1);
+  const sev = (f.severity || "").toLowerCase();
+  if (sev === "critical" || f.priority === "P0") return "9.5";
+  if (sev === "high" || f.priority === "P1") return "7.8";
+  if (sev === "medium" || f.priority === "P2") return "5.5";
+  if (sev === "low") return "3.1";
+  return "1.0";
+}
+
+function buildBrsDraftForFinding(f: EnrichedFinding, sourceFormat: string): Record<string, unknown> {
+  const sevNorm = (f.severity || (f.priority === "P0" ? "critical" : f.priority === "P1" ? "high" : f.priority === "P2" ? "medium" : "low")).toLowerCase();
+  const nowIso = new Date().toISOString();
+  const dateUtc = nowIso.slice(0, 10);
+  const cweVal = f.cwe_id || "CWE-200";
+  const summaryText = f.description || `${f.title}${f.cve_id ? ` (${f.cve_id})` : ""}`;
+  const cvssObj =
+    sevNorm === "critical" || f.priority === "P0"
+      ? { AV: "N", AC: "L", PR: "N", UI: "N", S: "C", C: "H", I: "H", A: "N" }
+      : sevNorm === "high" || f.priority === "P1"
+        ? { AV: "N", AC: "L", PR: "L", UI: "N", S: "U", C: "H", I: "H", A: "N" }
+        : sevNorm === "medium" || f.priority === "P2"
+          ? { AV: "N", AC: "L", PR: "L", UI: "R", S: "U", C: "L", I: "L", A: "N" }
+          : { AV: "N", AC: "H", PR: "L", UI: "R", S: "U", C: "L", I: "N", A: "N" };
+  return {
+    schema: "xonoxitron.bounty-report-studio.draft.v1",
+    source_engine: "boresight/0.7.0",
+    offline: true,
+    generated_at: nowIso,
+    title: f.title,
+    vuln_class: f.vuln_class || "OTHER",
+    cwe_id: cweVal,
+    bounty_report_studio_report: {
+      dateUtc,
+      programId: "hackerone",
+      program: f.target || sourceFormat,
+      vector: (f.vuln_class || "").toUpperCase() === "CRYPTO" ? "crypto" : "offsec",
+      cwe: cweVal,
+      ...(f.cve_id ? { cve: f.cve_id } : {}),
+      title: f.title.length >= 10 ? f.title.slice(0, 240) : `Security Finding: ${f.title}`,
+      tldr: summaryText,
+      businessImpact: `${f.kev ? "CISA KEV actively exploited vulnerability. " : ""}${f.epss != null ? `EPSS ${(f.epss * 100).toFixed(1)}%. ` : ""}${f.title}`,
+      steps: f.nuclei_cmd
+        ? [
+            `Confirm affected asset ${f.target || "target"} is explicitly in-scope.`,
+            `Run non-destructive verification: ${f.nuclei_cmd}`,
+            "Capture redacted request/response evidence and verify against prior-art.",
+          ]
+        : [
+            `Confirm affected asset ${f.target || "target"} is explicitly in-scope.`,
+            `Inspect scanner finding emitted by ${f.scanner || sourceFormat} and capture minimal proof.`,
+          ],
+      remediationImmediate: f.remediation || "Apply vendor patch and enforce least-privilege controls.",
+      remediationArch: "Add automated CI regression checks (SARIF/OWASP WSTG) covering this trust boundary.",
+      cvss: cvssObj,
+      attest: { scope: true, minimal: true, noPii: true, cleanup: true },
+    },
+  };
+}
+
 function buildFallbackSarif(
   res: EnrichResponse,
   findingsOverride?: EnrichedFinding[],
@@ -111,12 +178,15 @@ function buildFallbackSarif(
         tool: {
           driver: {
             name: "Boresight Scanner Enricher",
-            version: "0.6.0",
+            version: "0.7.0",
+            semanticVersion: "0.7.0",
             rules: list.map((f, idx) => ({
               id: f.cve_id || f.cwe_id || `BORESIGHT-${idx + 1}`,
               name: f.title,
               shortDescription: { text: f.title },
               properties: {
+                "security-severity": secSevForFinding(f),
+                precision: "high",
                 priority: f.priority,
                 kev: Boolean(f.kev),
                 epss: f.epss,
@@ -127,6 +197,7 @@ function buildFallbackSarif(
         },
         results: list.map((f, idx) => ({
           ruleId: f.cve_id || f.cwe_id || `BORESIGHT-${idx + 1}`,
+          ruleIndex: idx,
           level: f.priority === "P0" || f.priority === "P1" ? "error" : f.priority === "P2" ? "warning" : "note",
           message: {
             text: `${f.title}${f.kev ? " [CISA KEV]" : ""}${f.epss != null ? ` (EPSS ${(f.epss * 100).toFixed(1)}%)` : ""}`,
@@ -135,6 +206,8 @@ function buildFallbackSarif(
             ? [{ physicalLocation: { artifactLocation: { uri: f.target } } }]
             : [],
           properties: {
+            "security-severity": secSevForFinding(f),
+            severity: (f.severity || "medium").toLowerCase(),
             priority: f.priority,
             h1_precedents: f.h1_precedents.map((h) => h.id),
             nuclei_cmd: f.nuclei_cmd,
@@ -1093,12 +1166,28 @@ export default function EnrichPage() {
                             <td colSpan={8}>
                               <div className={s.drawerGrid}>
                                 <div className={s.drawerCol}>
-                                  {f.description && (
-                                    <div className={s.drawerBlock}>
+                                  <div className={s.drawerBlock}>
+                                    <div className={s.blockHead}>
                                       <h4>Advisory Context</h4>
-                                      <p>{f.description}</p>
+                                      <button
+                                        type="button"
+                                        className={s.miniBtn}
+                                        onClick={() =>
+                                          downloadJson(
+                                            `boresight-brs-draft-${(f.cve_id || f.cwe_id || `finding-${rowKey}`).toLowerCase().replace(/[^a-z0-9-]+/g, "-")}.json`,
+                                            buildBrsDraftForFinding(f, result.format),
+                                          )
+                                        }
+                                      >
+                                        Export BRS Draft
+                                      </button>
                                     </div>
-                                  )}
+                                    {f.description ? (
+                                      <p>{f.description}</p>
+                                    ) : (
+                                      <p className={s.muted}>Export a schema-validated Bounty Report Studio draft JSON directly for this finding.</p>
+                                    )}
+                                  </div>
 
                                   {f.nuclei_cmd && (
                                     <div className={s.drawerBlock}>

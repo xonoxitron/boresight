@@ -356,9 +356,9 @@ def build_autogen_callables(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Validate & smoke-test all 16 Boresight framework adapters")
+    parser = argparse.ArgumentParser(description="Validate & smoke-test all 20 Boresight framework adapters")
     parser.add_argument("--db", default=str(DEFAULT_DB), help="Path to boresight.db")
-    parser.add_argument("--dump-openai-schema", action="store_true", help="Print the 16 OpenAI tool schemas as JSON")
+    parser.add_argument("--dump-openai-schema", action="store_true", help="Print the 20 OpenAI tool schemas as JSON")
     args = parser.parse_args()
 
     openai_tools = export_openai_tools()
@@ -375,7 +375,7 @@ def main() -> int:
         crew_tools = build_crewai_tools(kb)
         ag_funcs = build_autogen_callables(kb)
 
-        assert len(openai_tools) == len(lc_tools) == len(crew_tools) == len(ag_funcs) == len(TOOLS) == 16
+        assert len(openai_tools) == len(lc_tools) == len(crew_tools) == len(ag_funcs) == len(TOOLS) == 20
         print(f"[PASS] OpenAI Function Calling schemas: {len(openai_tools)} tools")
         print(f"[PASS] LangChain/LangGraph tools:       {len(lc_tools)} tools (class={type(lc_tools[0]).__name__})")
         print(f"[PASS] CrewAI tools:                    {len(crew_tools)} tools (class={type(crew_tools[0]).__name__})")

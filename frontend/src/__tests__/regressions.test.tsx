@@ -124,7 +124,7 @@ describe("Pass 2 UX & Playwright QA regression tests", () => {
         });
       }
       if (url.includes("/api/v1/system/health")) {
-        return new Response(JSON.stringify({ status: "ok", version: "0.6.0" }), {
+        return new Response(JSON.stringify({ status: "ok", version: "0.7.0" }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         });
@@ -260,7 +260,7 @@ describe("Pass 2 UX & Playwright QA regression tests", () => {
     fetchMock.mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.toString();
       if (url.includes("/api/v1/system/health")) {
-        return new Response(JSON.stringify({ status: "ok", offline_mode: true, version: "0.6.0" }), {
+        return new Response(JSON.stringify({ status: "ok", offline_mode: true, version: "0.7.0" }), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         });

@@ -10,7 +10,7 @@ inputs:
     description: "Path to scanner or SBOM file (Nuclei JSONL, Burp XML, SARIF 2.1.0, Nmap XML, CycloneDX/SPDX JSON)"
     required: true
   format:
-    description: "Input format: auto | nuclei | burp | sarif | nmap | sbom | ebpf-sentinel | metamorph | bulkhead | caplock"
+    description: "Input format: auto | nuclei | burp | sarif | nmap | sbom | trivy | semgrep | checkov | checksec | shearwall | ebpf-sentinel | metamorph | bulkhead | caplock"
     required: false
     default: "auto"
   fail-on:
@@ -72,7 +72,7 @@ inputs:
   boresight-version:
     description: "Boresight version to install (uses local action checkout when matching or set to 'local')"
     required: false
-    default: "0.6.0"
+    default: "0.7.0"
 
 outputs:
   md-path:
@@ -108,9 +108,9 @@ runs:
         path: |
           ~/.cache/boresight/models
           ~/.cache/boresight/pack-archive
-        key: boresight-ci-v0.6.0-${{ runner.os }}-${{ inputs.embedder-only }}-${{ inputs.pack-sha256 || 'local' }}
+        key: boresight-ci-v0.7.0-${{ runner.os }}-${{ inputs.embedder-only }}-${{ inputs.pack-sha256 || 'local' }}
         restore-keys: |
-          boresight-ci-v0.6.0-${{ runner.os }}-${{ inputs.embedder-only }}-
+          boresight-ci-v0.7.0-${{ runner.os }}-${{ inputs.embedder-only }}-
 
     - name: Install Boresight CLI
       shell: bash

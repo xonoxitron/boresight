@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Boresight v0.6.0 - Zero-Stress POSIX Installer (Linux / macOS / BSD)
+# Boresight v0.7.0 - Zero-Stress POSIX Installer (Linux / macOS / BSD)
 # ==============================================================================
 # Auto-detects OS, CPU architecture, Python 3.11-3.13, CMake/Ninja, and Node.js.
-# Builds ASMIE v0.4.0 shared library + native C99 Int8 SIMD kernel, creates an
+# Builds ASMIE v0.5.0 shared library + native C99 Int8 SIMD kernel, creates an
 # isolated Python virtualenv, installs Boresight, optionally builds the offline
 # 5-Lens Command Deck SPA, runs `boresight init`, and symlinks `boresight` into
 # PREFIX/bin (default: $HOME/.local/bin).
@@ -32,7 +32,7 @@ UNINSTALL=0
 
 usage() {
   cat <<'EOF'
-Boresight v0.6.0 - Zero-Stress POSIX Installer (Linux / macOS)
+Boresight v0.7.0 - Zero-Stress POSIX Installer (Linux / macOS)
 
 Usage:
   ./scripts/install.sh [OPTIONS]
@@ -42,10 +42,10 @@ Options:
   --prefix DIR         Symlink CLI binary into DIR/bin (default: $HOME/.local)
   --install-dir DIR    Clone destination when run standalone (default: $HOME/.local/share/boresight)
   --embedder-only      Bootstrap fast ~22 MiB MiniLM INT8 embedder only (skips 1.86 GiB LLM & CMake/ASMIE)
-  --with-asmie         Force building ASMIE v0.4.0 even when --embedder-only is set
+  --with-asmie         Force building ASMIE v0.5.0 even when --embedder-only is set
   --pull-pack          Attempt to download & verify the hosted Portable Knowledge Pack during init
   --from-pack PATH     Import a local Portable Knowledge Pack directory or .tar.gz/.zip archive
-  --skip-asmie         Skip compiling ASMIE v0.4.0 CMake shared library
+  --skip-asmie         Skip compiling ASMIE v0.5.0 CMake shared library
   --skip-native        Skip compiling native C99 Int8 SIMD kernel (uses NumPy fallback)
   --skip-frontend      Skip building offline React/Vite frontend SPA
   --skip-init          Install runtime only; skip `boresight init` model/corpus bootstrap

@@ -31,7 +31,7 @@ BORESIGHT_OFFLINE=1 .venv/bin/boresight serve --host 127.0.0.1 --port 8787
 
 Available local models exposed across Ollama, Anthropic, and OpenAI endpoints:
 - **`boresight-analyst:latest`** (or **`boresight-analyst`**): Grounded local offensive-security analyst backed by hybrid Int8 + FTS5 RAG (`15,316` HackerOne reports + `11` lateral feeds + `6,354` CVEs) and prompt-injection fencing (`<untrusted_report_content>`).
-- **`qwen2.5-coder:3b-q4_0`** (or **`qwen2.5-coder-3b-instruct`**): Raw bare-metal ASMIE `v0.4.0` Q4_0 decode without automatic RAG injection.
+- **`qwen2.5-coder:3b-q4_0`** (or **`qwen2.5-coder-3b-instruct`**): Raw bare-metal ASMIE `v0.5.0` Q4_0 decode without automatic RAG injection.
 - **`all-minilm-l6-v2:int8`** / **`bge-small-en-v1.5:int8`**: 384-dimensional offline ONNX INT8 embedding models.
 
 ---

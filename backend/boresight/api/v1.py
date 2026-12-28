@@ -1,6 +1,6 @@
-"""Boresight REST v1 API: OpenAPI 3.1, Hybrid Search, Hunt, Enrich (+ Diff), Ask, ReAct Agent,
+"""Boresight REST v1 API: OpenAPI 3.1, Hybrid Search, Hunt, Profile, Enrich (+ Diff), Ask, ReAct Agent,
 Triage (LLM + Deterministic), Custom Docs, Engagements Workspace, Receipts (+ Verify),
-System Ops (Health/Doctor/Verify-Pack/Models) & 16 Tools."""
+System Ops (Health/Doctor/Verify-Pack/Models) & 20 Tools."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ from ..core.ecosystem import (
     normalize_target as _normalize_ecosystem_target,
 )
 from ..core.tools import INSTRUCTIONS, TOOLS, ToolError, ToolRuntime
-from ..core.workflows import MAX_ENRICH_BYTES, enrich_findings, hunt_target
+from ..core.workflows import MAX_ENRICH_BYTES, correlate_attack_chain, enrich_findings, hunt_target, profile_target
 from ..engine import receipts as receipts_mod
 from ..engine.agent import (
     delete_session,
@@ -190,6 +190,22 @@ class HuntBody(BaseModel):
     focus: Optional[str] = Field(default=None, max_length=240)
     technologies: Optional[List[str]] = Field(default=None, max_length=15)
     limit: int = Field(default=8, ge=1, le=20)
+
+
+class ProfileBody(BaseModel):
+    target: str = Field(..., min_length=1, max_length=200)
+    technologies: Optional[List[str]] = Field(default=None, max_length=15)
+    ports: Optional[List[Any]] = Field(default=None, max_length=40)
+    cwes: Optional[List[str]] = Field(default=None, max_length=15)
+    subdomains: Optional[List[str]] = Field(default=None, max_length=50)
+    program: Optional[str] = Field(default=None, max_length=200)
+    limit: int = Field(default=6, ge=1, le=20)
+
+
+class CorrelateChainBody(BaseModel):
+    seed: str = Field(..., min_length=1, max_length=300)
+    vuln_class: Optional[str] = Field(default=None, max_length=64)
+    limit: int = Field(default=6, ge=1, le=15)
 
 
 class EnrichDiffBody(BaseModel):
@@ -1322,6 +1338,69 @@ def build_v1_router() -> APIRouter:
         except (ToolError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    # ---- First-Class Empirical Target-Surface Profiler & Chain Correlator (`/api/v1/profile`, `/api/v1/correlate`) ----
+    @router.post("/profile")
+    async def profile_endpoint(body: ProfileBody, request: Request) -> Dict[str, Any]:
+        rt: ToolRuntime = request.app.state.tools
+        db: Database = request.app.state.db
+
+        def _work() -> Dict[str, Any]:
+            t0 = time.perf_counter()
+            data = profile_target(
+                rt,
+                body.target,
+                technologies=body.technologies,
+                ports=body.ports,
+                cwes=body.cwes,
+                subdomains=body.subdomains,
+                program=body.program,
+                limit=body.limit,
+            )
+            rcpt = record_receipt(
+                db,
+                caller="rest",
+                tool_name="boresight_profile_target",
+                args=body.model_dump(exclude_none=True),
+                result=data["summary"],
+                duration_ms=int((time.perf_counter() - t0) * 1000),
+                summary=f"Target risk profile for {body.target} ({data['risk_tier']} {data['risk_score']}/100)",
+            )
+            return {**data, "receipt": rcpt}
+
+        try:
+            return await _run_read(request, _work)
+        except (ToolError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/correlate")
+    async def correlate_endpoint(body: CorrelateChainBody, request: Request) -> Dict[str, Any]:
+        rt: ToolRuntime = request.app.state.tools
+        db: Database = request.app.state.db
+
+        def _work() -> Dict[str, Any]:
+            t0 = time.perf_counter()
+            data = correlate_attack_chain(
+                rt,
+                body.seed,
+                vuln_class=body.vuln_class,
+                limit=body.limit,
+            )
+            rcpt = record_receipt(
+                db,
+                caller="rest",
+                tool_name="boresight_correlate_attack_chain",
+                args=body.model_dump(exclude_none=True),
+                result={"vuln_class": data["vuln_class"], "edges": len(data["entity_graph_edges"])},
+                duration_ms=int((time.perf_counter() - t0) * 1000),
+                summary=f"Attack-chain correlation for {body.seed[:80]} ({data['vuln_class']})",
+            )
+            return {**data, "receipt": rcpt}
+
+        try:
+            return await _run_read(request, _work)
+        except (ToolError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     # ---- First-Class Scanner & SBOM Enrichment (`/api/v1/enrich` & `/api/v1/enrich/diff`) ----
     @router.post("/enrich")
     async def enrich_endpoint(
@@ -1329,6 +1408,7 @@ def build_v1_router() -> APIRouter:
         format: str = Query(default="auto", max_length=32),
         fail_on: str = Query(default="none", max_length=32),
         epss_threshold_pct: float = Query(default=50.0, ge=0.0, le=100.0),
+        include_review: bool = Query(default=False),
         limit: int = Query(default=3, ge=1, le=10),
     ) -> Dict[str, Any]:
         rt: ToolRuntime = request.app.state.tools
@@ -1344,12 +1424,13 @@ def build_v1_router() -> APIRouter:
         eff_fail = fail_on
         eff_epss = epss_threshold_pct
         eff_lim = limit
+        eff_inc_review = include_review
 
         ctype = (request.headers.get("content-type") or "").lower()
         if "application/json" in ctype:
             try:
                 parsed = json.loads(raw.decode("utf-8"))
-            except Exception:
+            except ValueError:
                 parsed = None
             # Distinguish wrapper `{content: "...", format?: ...}` from raw SARIF/SBOM/Nuclei JSON
             if isinstance(parsed, dict) and isinstance(parsed.get("content"), str) and "runs" not in parsed and "bomFormat" not in parsed:
@@ -1363,6 +1444,8 @@ def build_v1_router() -> APIRouter:
                         eff_epss = float(parsed["epss_threshold_pct"])
                     except (TypeError, ValueError):
                         pass
+                if parsed.get("include_review") is not None:
+                    eff_inc_review = bool(parsed["include_review"])
                 if parsed.get("limit") is not None:
                     try:
                         eff_lim = int(parsed["limit"])
@@ -1383,6 +1466,7 @@ def build_v1_router() -> APIRouter:
                 limit=eff_lim,
                 fail_on=eff_fail,
                 epss_threshold_pct=eff_epss,
+                include_review=eff_inc_review,
             )
             rcpt = record_receipt(
                 db,

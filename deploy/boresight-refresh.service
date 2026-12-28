@@ -1,4 +1,4 @@
-# Boresight v0.6.0: Scheduled Corpus Refresh & Offline Pipeline Unit
+# Boresight v0.7.0: Scheduled Corpus Refresh & Offline Pipeline Unit
 # Triggered by deploy/boresight-refresh.timer (explicitly allowed outbound sync only).
 #
 # Installation:

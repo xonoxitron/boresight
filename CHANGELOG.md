@@ -7,6 +7,37 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [0.7.0] - 2026-12-28 - Native ASMIE v0.5.0 Acceleration, P0 Real-SARIF CI Gate Fixes, Opt-In Delta Overlay Sync & 20-Tool Defensive Intel MCP
+
+### Added
+
+#### Native ASMIE v0.5.0 Submodule & Bare-Metal Acceleration (`asmie/` -> `8a2906e`, `engine/asmie_runtime.py`, `config.py`, `api/*_compat.py`, `engine/agent.py`, `frontend/`)
+- **ASMIE `v0.5.0` Submodule Fast-Forward (`8a2906ed296b647478bab35eed5414f2aae9c126`)**: Upgraded `asmie/` submodule cleanly to `v0.5.0` (`10/10` CTest passing, `ASMIE_0.5` native acceleration ABI + Python `flash_attn_v2` & full `generate_speculative_tree` sampling/grammar bindings).
+- **Zero-GIL Native Acceleration Wiring (`engine/asmie_runtime.py`, `config.py`)**:
+  - Wired `AsmieTokIndex` (`77,599x` faster native C99 BPE tokenizer) with `_AsmieSpecialTokenSplitter` (ChatML / Qwen3 / Llama-3 / Gemma-3 / Phi-4 special-token pre-splitting + UTF-8-safe 60 KiB chunking for `ASMIE_TOK_IDX_MAX_INPUT=65536`), making `*.tokenizer.json` optional while preserving `BORESIGHT_TOKENIZER_BACKEND=auto|asmie|hf` fallback.
+  - Wired `AsmieGrammarCache` (`339x` faster XGrammar bitset + CRC32 `.agrm` disk persistence + `asmie_grammar_ff_tokens()` multi-token fast-forward + bounded LRU caches: 32 JSON-Schema / 64 ENUM) with guaranteed `ctx.set_grammar_cache(None)` cleanup in `finally:` on pool recycle.
+  - Wired native thread-safe `AsmieRadixCache` (`7.49x` TTFT prefix cache passing `full_ids[:restore_cap]` with `restore_cap <= len(full_ids) - 1`, graceful ring-wrap `AsmieError` skip tracking, and `BORESIGHT_PREFIX_CACHE_MAX_MB=256`).
+  - Wired lossless 16-node SAM tree speculation (`ctx.generate_speculative_tree` with explicit `on_token` stop-token interception across ChatML/Llama3/Gemma3/Phi4 stop tokens, stop-token stripping, and live `spec_drafted`/`spec_accepted`/`spec_accept_rate` telemetry; `BORESIGHT_SPEC_TREE=auto|on|off`).
+  - Wired `CTX_FLAG_REPACK_WEIGHTS` (auto-disabled below 4 GiB RAM), `CTX_FLAG_FLASH_ATTN_V2`, `AdaptiveKvConfig` (auto-engaged at `max_seq_len >= 8192`), and `SamplerExt` (DRY default `0.8`, plus opt-in Top-NSigma, XTC, DynaTemp, Mirostat v2, and DoLa forwarded across OpenAI `/v1/*`, Anthropic `/v1/messages`, and Ollama `/api/*` with guaranteed `ctx.set_sampler_ext(None)` cleanup).
+- **Frontend ASMIE v0.5.0 Telemetry & 1-Click BRS Export (`frontend/`)**: Added live **ASMIE v0.5.0 Acceleration Matrix** on `/system`, live `Radix Hit` & `Spec Accept` telemetry chips on `/analyst`, 7 new scanner formats + 1-click **"Export BRS Draft"** (`xonoxitron.bounty-report-studio.draft.v1`) per finding on `/enrich`.
+
+#### Defensive Threat-Intel & 20-Tool MCP Leapfrog (`ingest/delta_sync.py`, `core/{workflows,tools,ecosystem}.py`, `api/{mcp,v1}.py`, `cli.py`, `sdk.py`)
+- **Opt-In Delta Overlay Sync (`boresight sync --delta --online` / `--source-dir`)**: Strictly preserves `BORESIGHT_OFFLINE=1` default (exits `2` fail-closed if invoked without `--online`, `--source-dir`, or `--dry-run`). Ingests incremental 24h/7d CISA KEV, FIRST EPSS, NVD, and OSV deltas into `delta_cve_overlay` + `delta_sync_runs` (supporting split `BORESIGHT_STATE_DB` without mutating read-only base corpora) and records cryptographic Receipt Ledger v3 (`hmac-sha256-v3`) entries.
+- **Empirical Target Risk Profiler & Attack-Chain Correlator (`core/workflows.py`, `api/v1.py`, `sdk.py`)**: Added 100% offline `profile_target()` (`POST /api/v1/profile`, `BoresightKB.profile_target()`) computing empirical stack/CWE/H1/KEV/EPSS risk scores & prioritized defensive triage queues, and `correlate_attack_chain()` (`POST /api/v1/correlate`, `BoresightKB.correlate_attack_chain()`) synthesizing 4-stage kill-chain breaks across H1 precedents, `entity_links`, ATT&CK/CAPEC, OWASP remediation, and SigmaHQ detections.
+- **Expanded Defensive Scanner Ingestion (`core/workflows.py`, `cli.py`, `action.yml`)**: Added native parsers and `auto` detection for **Trivy JSON**, **Semgrep JSON**, **Checkov JSON**, **Checksec JSON**, and **Shearwall JSON** (bringing total supported enrich formats to 14).
+- **20-Tool MCP Server with `--profile core|full` & Dual Protocol Negotiation (`core/tools.py`, `api/mcp.py`, `cli.py`)**: Expanded canonical MCP registry from 16 to **20 read-only tools** (adding `boresight_profile_target`, `boresight_correlate_attack_chain`, `boresight_sync_status`, and `boresight_export_metamorph_seed`, all with JSON `outputSchema`), added `--profile full|core` (`20` vs `10` core tools on both `boresight mcp-stdio` and `POST /api/mcp?profile=...`), and verified `2025-11-25` + `2025-06-18` protocol negotiation.
+- **Direct `bounty-report-studio` Schema Parity (`core/ecosystem.py`, `docs/schemas/bounty-report-studio.draft.v1.json`)**: Embedded a `report.schema.json`-conformant `bounty_report_studio_report` inside `xonoxitron.bounty-report-studio.draft.v1` exports for zero-friction import into `bounty-report-studio`.
+
+### Fixed
+
+- **P0 Real-SARIF CI Gate Bug (`core/workflows.py`)**:
+  - Fixed `_parse_sarif()` to honor `result.properties["security-severity"]`, `rule.properties["security-severity"]`, and `severity`/`baseSeverity` BEFORE falling back to coarse `level` (`error`/`warning`/`note`). `CRITICAL` findings from `SHEARWALL`, `IRONFORGE`, and `METAMORPH` are no longer downgraded to `high` (fixing `--fail-on critical` CI gates!), and `LOW` findings (`level: "warning"` + `security-severity: "3.0"`) are never inflated to `medium`.
+  - Added SARIF 2.1.0 integer `ruleIndex` lookup, active `suppressions` and `kind in ("pass","notApplicable","informational")` skipping, non-blocking `kind: "review"` handling (`review_required=True`, opt-in via `--include-review`), `fullDescription.text` & `help.markdown` CVE/CWE extraction (extracting `CVE-2021-42574` from `IRONFORGE` `TR39_BIDI_OVERRIDE`), `logicalLocations` fallback, and upstream `partialFingerprints` preservation.
+  - Fixed `_render_enrich_sarif()` to emit `rule.properties["security-severity"]`, `precision`, `defaultConfiguration.level`, `result.ruleIndex`, `tool.driver.semanticVersion`, `invocations`, and merged `partialFingerprints`.
+- **P1 Metamorph Export Deduplication & Exception Hygiene (`core/workflows.py`, `core/tools.py`, `core/db.py`, `core/ecosystem.py`, `engine/receipts.py`, `api/mcp.py`)**: Deduplicated primary CVE findings across `kev_and_cve_variants` and `findings` in `_parse_metamorph()`, fixed `boresight_sync_status` KEV key lookup and `boresight_export_metamorph_seed` bundle builder call, and tightened silent `except Exception` catches into typed/logged diagnostics.
+
+---
+
 ## [0.6.0] - 2026-12-27 - Unified 7-Tool Cybersecurity Suite Harmonization, P0 Runtime & 4-Surface Schema Packaging Fixes, Vite 8 / TS 7 & CI Modernization
 
 ### Added

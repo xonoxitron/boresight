@@ -123,11 +123,11 @@
     <circle cx="724" cy="340" r="3" fill="#D94616"/>
 
     <!-- ================================================================ -->
-    <!-- TIER 03: BARE-METAL ASMIE v0.4.0 ENGINE (SINGLE VERMILION FOCAL TIER, y=340..426) -->
+    <!-- TIER 03: BARE-METAL ASMIE v0.5.0 ENGINE (SINGLE VERMILION FOCAL TIER, y=340..426) -->
     <!-- ================================================================ -->
     <g>
       <text x="36" y="368" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="11" font-weight="700" letter-spacing="1.4" fill="#D94616">03</text>
-      <text x="36" y="388" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.4" fill="#151411">ASMIE v0.4.0</text>
+      <text x="36" y="388" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.4" fill="#151411">ASMIE v0.5.0</text>
       <text x="36" y="406" font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Liberation Sans','Noto Sans',sans-serif" font-size="11" font-weight="400" fill="#6B6557">Bare-metal runtime</text>
     </g>
 

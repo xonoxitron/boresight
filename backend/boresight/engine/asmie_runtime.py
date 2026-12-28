@@ -1,14 +1,19 @@
-"""Native 100% local ASMIE v0.4.0 LLM Runtime.
+"""Native 100% local ASMIE v0.5.0 LLM Runtime.
 
-CRITICAL INVARIANTS (empirically verified on Qwen2.5-Coder-3B-Instruct Q4_0):
-- NEVER call `ctx.generate(str)` or `model.tokenize(str)` (C linear-scan BPE takes 4.7s on 151K vocab).
-- ALWAYS encode/decode with HF Rust `tokenizers` (`0.64 ms`) and call `asmie_generate_tokens(..., stop_token_id=...)`.
-- Pin optimal CPU defaults (`threads=min(6, cpu_count//2)`, `kv_dtype="i8"`, `max_seq_len=4096`,
-  `max_batch_tokens=64`, `kv_sink_len=4`, `zeroize_on_free=True`).
-- Multi-turn Token-ID Radix Trie ASPX prefix cache + optional disk-persisted cold-start snapshots.
-- Precomputed-bitset JSON logit processor (~380 KiB, >100x faster than full-vocab C linear scan),
-  JSON Schema validator, FIFO Condition-backed context pool with zero-SIGSEGV shutdown & fast cancel,
-  and incremental streaming tool-call generation.
+CRITICAL INVARIANTS (empirically verified on Qwen2.5-Coder-3B-Instruct Q4_0 & ASMIE v0.5.0):
+- Uses native C99/SIMD `AsmieTokIndex` (77,599x faster BPE, with template special-token pre-splitter
+  and 60 KiB UTF-8 span chunking) when `ASMIE_0.5` is present, making `*.tokenizer.json` optional
+  while preserving `BORESIGHT_TOKENIZER_BACKEND=auto|asmie|hf` fallback.
+- Uses native `AsmieGrammarCache` (339x faster XGrammar bitset + CRC32 `.agrm` disk cache +
+  `asmie_grammar_ff_tokens()` multi-token jump) for JSON, JSON Schema, and ENUM decoding with zero
+  per-token Python GIL bounce (retaining `_FastJsonTokenTable` strictly for v0.4 fallback).
+- Uses native thread-safe `AsmieRadixCache` (zero Python KV copy, passing `full_ids[:-1]` on restore)
+  with hardware-CRC32 disk `.aspx` cold-start snapshots restricted strictly to allowlisted static
+  internal prompts.
+- Supports lossless 16-node SAM tree speculation (`generate_speculative_tree` with explicit `on_token`
+  stop-token interception), online weight repacking (`repack_weights`), quantized `FlashAttention-2`,
+  `AdaptiveKvConfig` (4/3/2-bit TurboQuant+QJL+H2O), and `SamplerExt` (DRY / Top-NSigma / XTC /
+  DynaTemp / Mirostat v2 / DoLa).
 """
 
 from __future__ import annotations
@@ -200,6 +205,11 @@ class GenerationResult:
     prefix_cache_created_tokens: int = 0
     schema_valid: Optional[bool] = None
     schema_errors: List[str] = field(default_factory=list)
+    spec_drafted: int = 0
+    spec_accepted: int = 0
+    spec_accept_rate: float = 0.0
+    grammar_backend: Optional[str] = None
+    tokenizer_backend: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -899,8 +909,8 @@ def _extract_hf_vocab_and_specials(
             for aid, atok in get_added().items():
                 if getattr(atok, "special", False):
                     special_ids.add(int(aid))
-        except Exception:
-            pass
+        except (AttributeError, TypeError, ValueError) as exc:
+            logger.debug("HF tokenizer get_added_tokens_decoder fallback: %s", exc)
 
     if not vocab:
         to_str = getattr(tokenizer, "to_str", None)
@@ -926,8 +936,8 @@ def _extract_hf_vocab_and_specials(
                         vocab[str(content)] = int(tid)
                         if atok.get("special"):
                             special_ids.add(int(tid))
-            except Exception:
-                pass
+            except (ValueError, TypeError, KeyError) as exc:
+                logger.debug("HF tokenizer JSON spec vocab parse fallback: %s", exc)
 
     if not vocab:
         id_to_token = getattr(tokenizer, "id_to_token", None)
@@ -935,7 +945,7 @@ def _extract_hf_vocab_and_specials(
             for tid in range(max(0, int(vocab_size))):
                 try:
                     tok_s = id_to_token(tid)
-                except Exception:
+                except (IndexError, TypeError, ValueError):
                     tok_s = None
                 if isinstance(tok_s, str):
                     vocab[tok_s] = tid
@@ -1799,7 +1809,7 @@ def apply_asmie_sandbox(
     allow_net_server: bool = False,
     strict: bool = False,
 ) -> Dict[str, Any]:
-    """Apply ASMIE v0.4.0 irreversible Linux sandbox (`NO_NEW_PRIVS + RLIMIT + seccomp + Landlock`)."""
+    """Apply ASMIE v0.5.0 irreversible Linux sandbox (`NO_NEW_PRIVS + RLIMIT + seccomp + Landlock`)."""
     cfg = settings or get_settings()
     if not sys.platform.startswith("linux"):
         return {
@@ -2600,8 +2610,530 @@ class _IncrementalToolCallLexer:
         return events, decided
 
 
+_ASMIE_TOK_CHUNK_MAX_BYTES = 60 * 1024  # 60 KiB (< ASMIE_TOK_IDX_MAX_INPUT = 65536)
+_REPACK_MIN_RAM_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB floor for online weight repacking
+
+_KNOWN_TEMPLATE_SPECIAL_TOKENS: Tuple[str, ...] = (
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|endoftext|>",
+    "<|begin_of_text|>",
+    "<|start_header_id|>",
+    "<|end_header_id|>",
+    "<|eot_id|>",
+    "<|end_of_text|>",
+    "<bos>",
+    "<eos>",
+    "<start_of_turn>",
+    "<end_of_turn>",
+    "<|system|>",
+    "<|user|>",
+    "<|assistant|>",
+    "<|end|>",
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+)
+
+
+def _host_ram_bytes() -> Optional[int]:
+    """Return total host physical RAM in bytes when discoverable (POSIX / Linux)."""
+    try:
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            for line in meminfo.read_text(encoding="ascii", errors="ignore").splitlines():
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return int(parts[1]) * 1024
+    except OSError:
+        pass
+    try:
+        if hasattr(os, "sysconf"):
+            pages = int(os.sysconf("SC_PHYS_PAGES"))
+            pg_sz = int(os.sysconf("SC_PAGE_SIZE"))
+            if pages > 0 and pg_sz > 0:
+                return pages * pg_sz
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def _has_asmie_v5(asmie_mod: Any) -> bool:
+    """Return True when the loaded `asmie` Python binding & shared library expose ASMIE_0.5 APIs."""
+    if asmie_mod is None:
+        return False
+    required = (
+        "AsmieTokIndex",
+        "AsmieGrammarCache",
+        "AsmieRadixCache",
+        "SpecTreeConfig",
+        "AdaptiveKvConfig",
+        "SamplerExt",
+    )
+    if not all(hasattr(asmie_mod, name) for name in required):
+        return False
+    try:
+        lib = asmie_mod.load_library()
+        return hasattr(lib, "asmie_tok_index_create") and hasattr(lib, "asmie_grammar_cache_create")
+    except Exception as exc:
+        logger.debug("ASMIE v0.5 symbol probe failed: %s", exc)
+        return False
+
+
+def _chunk_utf8_bytes(text: str, max_bytes: int = _ASMIE_TOK_CHUNK_MAX_BYTES) -> List[str]:
+    """Split `text` into valid UTF-8 substrings each <= `max_bytes` bytes (safe for 64 KiB C cap)."""
+    if not text:
+        return []
+    cap = max(256, int(max_bytes))
+    raw = text.encode("utf-8")
+    if len(raw) <= cap:
+        return [text]
+    chunks: List[str] = []
+    pos = 0
+    total = len(raw)
+    while pos < total:
+        end = min(total, pos + cap)
+        if end < total:
+            # Back up to a valid UTF-8 character start byte (not continuation byte 0b10xxxxxx)
+            while end > pos and (raw[end] & 0xC0) == 0x80:
+                end -= 1
+            # Prefer a clean newline or space boundary within the trailing 512 bytes when available
+            split_hint = max(pos + 1, end - 512)
+            ws_pos = -1
+            for sep in (b"\n", b" "):
+                idx = raw.rfind(sep, split_hint, end)
+                if idx > pos:
+                    ws_pos = idx + 1
+                    break
+            if ws_pos > pos:
+                end = ws_pos
+            if end <= pos:
+                end = min(total, pos + cap)
+                while end < total and (raw[end] & 0xC0) == 0x80:
+                    end += 1
+        chunks.append(raw[pos:end].decode("utf-8", errors="replace"))
+        pos = end
+    return chunks
+
+
+def _extract_gguf_special_tokens(
+    model: Any,
+    candidates: Sequence[str] = _KNOWN_TEMPLATE_SPECIAL_TOKENS,
+) -> Tuple[Dict[str, int], set[int]]:
+    """Scan GGUF flat tokenizer string tables (zero heap copy) for template special token IDs."""
+    special_map: Dict[str, int] = {}
+    special_ids: set[int] = set()
+    c_model = getattr(model, "_model", None)
+    c_tok = getattr(c_model, "tokenizer", None) if c_model is not None else None
+    if c_tok is None:
+        return special_map, special_ids
+
+    for attr in ("bos_id", "eos_id", "pad_id", "unk_id", "eot_id"):
+        tid = getattr(c_tok, attr, -1)
+        if isinstance(tid, int) and tid >= 0:
+            special_ids.add(int(tid))
+
+    vocab_size = int(getattr(c_tok, "vocab_size", 0) or 0)
+    blob_ptr = getattr(c_tok, "string_blob", None)
+    blob_bytes = int(getattr(c_tok, "string_blob_bytes", 0) or 0)
+    off_ptr = getattr(c_tok, "token_offsets", None)
+    len_ptr = getattr(c_tok, "token_lens", None)
+    if not (vocab_size > 0 and blob_ptr and blob_bytes > 0 and off_ptr and len_ptr):
+        return special_map, special_ids
+
+    wanted_bytes = {s.encode("utf-8"): s for s in candidates}
+    max_cand_len = max((len(b) for b in wanted_bytes), default=0)
+    min_cand_len = min((len(b) for b in wanted_bytes), default=1)
+    try:
+        blob = ctypes.string_at(blob_ptr, blob_bytes)
+        offsets = ctypes.cast(off_ptr, ctypes.POINTER(ctypes.c_uint32))
+        lengths = ctypes.cast(len_ptr, ctypes.POINTER(ctypes.c_uint16))
+        for tid in range(vocab_size):
+            tlen = int(lengths[tid])
+            if tlen < min_cand_len or tlen > max_cand_len:
+                continue
+            off = int(offsets[tid])
+            if off + tlen > blob_bytes:
+                continue
+            piece = blob[off : off + tlen]
+            matched = wanted_bytes.get(piece)
+            if matched is not None:
+                special_map[matched] = tid
+                special_ids.add(tid)
+                if len(special_map) == len(wanted_bytes):
+                    break
+    except (OSError, ValueError, TypeError, ctypes.ArgumentError) as exc:
+        logger.debug("GGUF special-token table scan fallback: %s", exc)
+    return special_map, special_ids
+
+
+class _AsmieSpecialTokenSplitter:
+    """Native `AsmieTokIndex` wrapper that preserves chat special tokens, chunks at 60 KiB, and strips specials on decode.
+
+    Handles all three C-level `asmie_tok_index.c` invariants:
+    - Caveat 1A: Pre-splits ChatML/Qwen3/Llama3/Gemma3/Phi4 special tokens before BPE encoding.
+    - Caveat 1B: Chunks non-special spans at `<= 60 KiB` UTF-8 boundaries (< `ASMIE_TOK_IDX_MAX_INPUT`).
+    - Caveat 1C: Strips special token IDs before `detokenize_batch()` so decoded prose stays clean.
+    """
+
+    def __init__(
+        self,
+        tok_index: Any,
+        special_map: Dict[str, int],
+        *,
+        extra_special_ids: Optional[Sequence[int] | set[int]] = None,
+        max_chunk_bytes: int = _ASMIE_TOK_CHUNK_MAX_BYTES,
+    ) -> None:
+        self.tok_index = tok_index
+        self.special_map: Dict[str, int] = {str(k): int(v) for k, v in special_map.items() if k}
+        self.special_ids: set[int] = set(self.special_map.values())
+        if extra_special_ids:
+            self.special_ids.update(int(x) for x in extra_special_ids if int(x) >= 0)
+        self.max_chunk_bytes = max(256, int(max_chunk_bytes))
+        if self.special_map:
+            ordered = sorted(self.special_map.keys(), key=len, reverse=True)
+            self._split_re: Optional[re.Pattern[str]] = re.compile(
+                "(" + "|".join(re.escape(tok) for tok in ordered) + ")"
+            )
+        else:
+            self._split_re = None
+
+    @classmethod
+    def from_model_and_tok_index(
+        cls,
+        model: Any,
+        tok_index: Any,
+        *,
+        hf_tokenizer: Any = None,
+        chat_template: Optional[ChatTemplateSpec] = None,
+        max_chunk_bytes: int = _ASMIE_TOK_CHUNK_MAX_BYTES,
+    ) -> "_AsmieSpecialTokenSplitter":
+        candidates: List[str] = list(_KNOWN_TEMPLATE_SPECIAL_TOKENS)
+        if chat_template is not None:
+            for item in (
+                chat_template.bos,
+                chat_template.turn_start,
+                chat_template.turn_end.strip(),
+                *chat_template.stop_tokens,
+            ):
+                if item and item not in candidates:
+                    candidates.append(item)
+
+        special_map, special_ids = _extract_gguf_special_tokens(model, candidates)
+
+        if hf_tokenizer is not None:
+            tok_to_id = getattr(hf_tokenizer, "token_to_id", None)
+            if callable(tok_to_id):
+                for s in candidates:
+                    if s not in special_map:
+                        try:
+                            tid = tok_to_id(s)
+                            if tid is not None and int(tid) >= 0:
+                                special_map[s] = int(tid)
+                                special_ids.add(int(tid))
+                        except (TypeError, ValueError):
+                            pass
+            get_added = getattr(hf_tokenizer, "get_added_tokens_decoder", None)
+            if callable(get_added):
+                try:
+                    for aid, atok in get_added().items():
+                        if getattr(atok, "special", False):
+                            special_ids.add(int(aid))
+                            content = getattr(atok, "content", None)
+                            if isinstance(content, str) and content and content not in special_map:
+                                special_map[content] = int(aid)
+                except (AttributeError, TypeError, ValueError) as exc:
+                    logger.debug("HF added special-token extraction skipped: %s", exc)
+
+        return cls(
+            tok_index,
+            special_map,
+            extra_special_ids=special_ids,
+            max_chunk_bytes=max_chunk_bytes,
+        )
+
+    def token_to_id(self, token_str: str) -> Optional[int]:
+        return self.special_map.get(token_str)
+
+    def encode(self, text: str) -> List[int]:
+        if not text:
+            return []
+        ids: List[int] = []
+        segments = self._split_re.split(text) if self._split_re is not None else [text]
+        for seg in segments:
+            if not seg:
+                continue
+            sid = self.special_map.get(seg)
+            if sid is not None:
+                ids.append(sid)
+                continue
+            for chunk in _chunk_utf8_bytes(seg, self.max_chunk_bytes):
+                chunk_ids = self.tok_index.tokenize(chunk, add_bos=False)
+                if chunk_ids:
+                    ids.extend(int(t) for t in chunk_ids)
+        return ids
+
+    def decode(self, token_ids: Sequence[int], *, skip_special_tokens: bool = True) -> str:
+        if not token_ids:
+            return ""
+        if skip_special_tokens and self.special_ids:
+            clean = [int(t) for t in token_ids if int(t) not in self.special_ids]
+        else:
+            clean = [int(t) for t in token_ids]
+        if not clean:
+            return ""
+        return str(self.tok_index.detokenize_batch(clean))
+
+
+class _NativeGrammarCacheManager:
+    """Thread-safe ASMIE v0.5.0 `AsmieGrammarCache` pool with CRC32 `.agrm` disk persistence & bounded LRUs.
+
+    - Disk-caches `require_json_object=True` (`GRAMMAR_V5_JSON_SCHEMA` `{"type":"object"}`) and
+      `require_json_object=False` (`GRAMMAR_JSON`) `.agrm` files (skipped when `readonly=True`).
+    - Maintains bounded LRU (`max=32`) for `GRAMMAR_V5_JSON_SCHEMA` custom caller schemas.
+    - Maintains bounded LRU (`max=64`) for `GRAMMAR_ENUM` choice sets.
+    """
+
+    def __init__(
+        self,
+        asmie_mod: Any,
+        model: Any,
+        *,
+        cache_dir: Optional[Path] = None,
+        model_sig: str = "model",
+        readonly: bool = False,
+        max_schema_entries: int = 32,
+        max_enum_entries: int = 64,
+    ) -> None:
+        self._asmie = asmie_mod
+        self._model = model
+        self._cache_dir = cache_dir
+        self._model_sig = model_sig
+        self._readonly = readonly
+        self._max_schema = max(4, int(max_schema_entries))
+        self._max_enum = max(8, int(max_enum_entries))
+        self._lock = threading.Lock()
+        self._json_obj_cache: Any = None
+        self._json_any_cache: Any = None
+        self._schema_lru: "collections.OrderedDict[str, Any]" = collections.OrderedDict()
+        self._enum_lru: "collections.OrderedDict[Tuple[str, ...], Any]" = collections.OrderedDict()
+        self.disk_loads: int = 0
+        self.disk_saves: int = 0
+        self.cache_hits: int = 0
+        self.cache_misses: int = 0
+
+    def _agrm_path(self, key: str) -> Optional[Path]:
+        if self._cache_dir is None:
+            return None
+        return Path(self._cache_dir) / f"grammar_v5_{self._model_sig}_{key}.agrm"
+
+    def _load_or_save_agrm(self, key: str, builder: Callable[[], Any]) -> Any:
+        path = self._agrm_path(key)
+        if path is not None and path.is_file():
+            try:
+                loaded = self._asmie.AsmieGrammarCache.load_file(self._model, path)
+                self.disk_loads += 1
+                return loaded
+            except Exception as exc:
+                logger.warning("Corrupt or stale .agrm cache %s; rebuilding: %s", path.name, exc)
+                if not self._readonly:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        gc = builder()
+        if path is not None and not self._readonly:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+                gc.save_file(tmp)
+                os.replace(tmp, path)
+                self.disk_saves += 1
+            except Exception as exc:
+                logger.debug("Skipping .agrm disk save for %s: %s", path.name, exc)
+        return gc
+
+    def get_json(self, *, require_object: bool = True) -> Any:
+        with self._lock:
+            if require_object:
+                if self._json_obj_cache is not None:
+                    self.cache_hits += 1
+                    return self._json_obj_cache
+                self.cache_misses += 1
+                schema_kind = getattr(self._asmie, "GRAMMAR_V5_JSON_SCHEMA", 3)
+                self._json_obj_cache = self._load_or_save_agrm(
+                    "json_object",
+                    lambda: self._asmie.AsmieGrammarCache.from_spec(
+                        self._model, schema_kind, '{"type":"object"}'
+                    ),
+                )
+                return self._json_obj_cache
+            if self._json_any_cache is not None:
+                self.cache_hits += 1
+                return self._json_any_cache
+            self.cache_misses += 1
+            json_mode = getattr(self._asmie, "GRAMMAR_JSON", 1)
+            self._json_any_cache = self._load_or_save_agrm(
+                "json_any",
+                lambda: self._asmie.AsmieGrammarCache(self._model, mode=json_mode),
+            )
+            return self._json_any_cache
+
+    def get_json_schema(self, schema: Dict[str, Any]) -> Any:
+        canon = json.dumps(schema, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        key = hashlib.sha256(canon.encode("utf-8")).hexdigest()[:20]
+        with self._lock:
+            hit = self._schema_lru.get(key)
+            if hit is not None:
+                self._schema_lru.move_to_end(key)
+                self.cache_hits += 1
+                return hit
+            self.cache_misses += 1
+            schema_kind = getattr(self._asmie, "GRAMMAR_V5_JSON_SCHEMA", 3)
+            gc = self._asmie.AsmieGrammarCache.from_spec(self._model, schema_kind, canon)
+            self._schema_lru[key] = gc
+            while len(self._schema_lru) > self._max_schema:
+                _, evicted = self._schema_lru.popitem(last=False)
+                try:
+                    evicted.close()
+                except Exception as exc:
+                    logger.debug("Evicted schema grammar cache close error: %s", exc)
+            return gc
+
+    def get_enum(self, choices: Sequence[str]) -> Any:
+        key = tuple(str(c) for c in choices)
+        with self._lock:
+            hit = self._enum_lru.get(key)
+            if hit is not None:
+                self._enum_lru.move_to_end(key)
+                self.cache_hits += 1
+                return hit
+            self.cache_misses += 1
+            enum_mode = getattr(self._asmie, "GRAMMAR_ENUM", 2)
+            gc = self._asmie.AsmieGrammarCache(
+                self._model, mode=enum_mode, enum_choices=list(key)
+            )
+            self._enum_lru[key] = gc
+            while len(self._enum_lru) > self._max_enum:
+                _, evicted = self._enum_lru.popitem(last=False)
+                try:
+                    evicted.close()
+                except Exception as exc:
+                    logger.debug("Evicted enum grammar cache close error: %s", exc)
+            return gc
+
+    def stats(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "json_object_ready": self._json_obj_cache is not None,
+                "json_any_ready": self._json_any_cache is not None,
+                "schema_lru_entries": len(self._schema_lru),
+                "schema_lru_max": self._max_schema,
+                "enum_lru_entries": len(self._enum_lru),
+                "enum_lru_max": self._max_enum,
+                "disk_loads": self.disk_loads,
+                "disk_saves": self.disk_saves,
+                "hits": self.cache_hits,
+                "misses": self.cache_misses,
+            }
+
+    def close(self) -> None:
+        with self._lock:
+            for item in (
+                self._json_obj_cache,
+                self._json_any_cache,
+                *self._schema_lru.values(),
+                *self._enum_lru.values(),
+            ):
+                if item is not None:
+                    try:
+                        item.close()
+                    except Exception as exc:
+                        logger.debug("Grammar cache close error: %s", exc)
+            self._json_obj_cache = None
+            self._json_any_cache = None
+            self._schema_lru.clear()
+            self._enum_lru.clear()
+
+
+def _build_sampler_ext(
+    asmie_mod: Any,
+    spec: Optional[Dict[str, Any]],
+    *,
+    default_dry_multiplier: float = 0.0,
+    allow_default_dry: bool = True,
+) -> Any:
+    """Build an `asmie.SamplerExt` with explicit `SAMPLER_EXT_FLAG_*` bitmasks (returns None if inactive)."""
+    if asmie_mod is None or not hasattr(asmie_mod, "SamplerExt"):
+        return None
+    params = dict(spec or {})
+    flags = 0
+    ext = asmie_mod.SamplerExt()
+
+    dry_mult = params.get("dry_multiplier")
+    if dry_mult is None and allow_default_dry and default_dry_multiplier > 0.0:
+        dry_mult = default_dry_multiplier
+    if dry_mult is not None and float(dry_mult) > 0.0:
+        flags |= int(getattr(asmie_mod, "SAMPLER_EXT_FLAG_DRY", 1 << 1))
+        ext.dry_multiplier = float(dry_mult)
+        if params.get("dry_base") is not None:
+            ext.dry_base = float(params["dry_base"])
+        if params.get("dry_allowed_length") is not None:
+            ext.dry_allowed_length = max(1, int(params["dry_allowed_length"]))
+        if params.get("dry_penalty_last_n") is not None:
+            ext.dry_penalty_last_n = max(0, int(params["dry_penalty_last_n"]))
+
+    top_nsigma = params.get("top_nsigma")
+    if top_nsigma is not None and float(top_nsigma) > 0.0:
+        flags |= int(getattr(asmie_mod, "SAMPLER_EXT_FLAG_TOP_NSIGMA", 1 << 0))
+        ext.top_nsigma = float(top_nsigma)
+
+    xtc_prob = params.get("xtc_probability")
+    if xtc_prob is not None and float(xtc_prob) > 0.0:
+        flags |= int(getattr(asmie_mod, "SAMPLER_EXT_FLAG_XTC", 1 << 2))
+        ext.xtc_probability = min(1.0, max(0.0, float(xtc_prob)))
+        if params.get("xtc_threshold") is not None:
+            ext.xtc_threshold = float(params["xtc_threshold"])
+
+    dynatemp_range = params.get("dynatemp_range")
+    if dynatemp_range is not None and float(dynatemp_range) > 0.0:
+        flags |= int(getattr(asmie_mod, "SAMPLER_EXT_FLAG_DYNATEMP", 1 << 3))
+        ext.dynatemp_range = float(dynatemp_range)
+        if params.get("dynatemp_exponent") is not None:
+            ext.dynatemp_exponent = float(params["dynatemp_exponent"])
+
+    mirostat_tau = params.get("mirostat_tau")
+    if mirostat_tau is not None and float(mirostat_tau) > 0.0:
+        flags |= int(getattr(asmie_mod, "SAMPLER_EXT_FLAG_MIROSTAT_V2", 1 << 4))
+        ext.mirostat_tau = float(mirostat_tau)
+        if params.get("mirostat_eta") is not None:
+            ext.mirostat_eta = float(params["mirostat_eta"])
+
+    dola_early = params.get("dola_early_layer")
+    if dola_early is None and params.get("dola_layers"):
+        dl = params["dola_layers"]
+        if isinstance(dl, (list, tuple)) and dl:
+            dola_early = int(dl[0])
+        elif isinstance(dl, int) and dl > 0:
+            dola_early = dl
+    if dola_early is not None and int(dola_early) > 0:
+        flags |= int(getattr(asmie_mod, "SAMPLER_EXT_FLAG_DOLA", 1 << 5))
+        ext.dola_early_layer = int(dola_early)
+        if params.get("dola_alpha") is not None:
+            ext.dola_alpha = float(params["dola_alpha"])
+        if params.get("dola_beta") is not None:
+            ext.dola_beta = float(params["dola_beta"])
+
+    if flags == 0:
+        return None
+    ext.flags = flags
+    return ext
+
+
 class AsmieRuntime:
-    """Lazy-loading, thread-safe ASMIE v0.4.0 bare-metal inference engine."""
+    """Lazy-loading, thread-safe ASMIE v0.5.0 bare-metal inference engine."""
 
     def __init__(self, settings: Optional[BoresightSettings] = None) -> None:
         self.settings = settings or get_settings()
@@ -2609,6 +3141,10 @@ class AsmieRuntime:
         self._asmie: Any = None
         self._model: Any = None
         self._tokenizer: Any = None
+        self._tok_index: Any = None
+        self._tok_splitter: Optional[_AsmieSpecialTokenSplitter] = None
+        self._grammar_cache_mgr: Optional[_NativeGrammarCacheManager] = None
+        self._native_radix_cache: Any = None
         self._lora: Any = None
         self._max_waiters = max(1, int(getattr(self.settings, "asmie_max_waiters", 8)))
         self._ctx_pool = _ContextPool(max_waiters=self._max_waiters)
@@ -2617,22 +3153,41 @@ class AsmieRuntime:
         self._load_error: Optional[str] = None
         self._load_time_s: float = 0.0
         self._backend_name: Optional[str] = None
+        self._accel_backend: Optional[str] = None
         self._active_isa: int = 0
         self._shutdown_event = threading.Event()
+        self._v5_available: Optional[bool] = None
+
+        # Active v0.5 acceleration flags & telemetry counters
+        self._repack_weights_active: bool = False
+        self._repack_disabled_low_ram: bool = False
+        self._flash_attn_v2_active: bool = False
+        self._adaptive_kv_active: bool = False
+        self._active_tokenizer_backend: str = "unloaded"
+        self._active_grammar_backend: str = "unloaded"
+        self._radix_insert_skips: int = 0
+        self._spec_drafted_total: int = 0
+        self._spec_accepted_total: int = 0
+        self._spec_runs_total: int = 0
+        self._ff_tokens_total: int = 0
 
         # Dedicated LLM ThreadPoolExecutor (isolated from Python default executor)
         self._exec_lock = threading.Lock()
         self._executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
 
-        # Multi-turn Token-ID Radix Trie ASPX prefix cache + optional disk cold-start snapshots
-        self._radix_cache = _RadixPrefixCache(max_entries=16, max_bytes=256 * 1024 * 1024)
+        # Legacy Python Token-ID Radix Trie fallback + disk cold-start snapshots
+        radix_cap = max(
+            16 * 1024 * 1024,
+            int(getattr(self.settings, "prefix_cache_max_bytes", 256 * 1024 * 1024)),
+        )
+        self._radix_cache = _RadixPrefixCache(max_entries=16, max_bytes=radix_cap)
         self._disk_lock = threading.Lock()
         self._prefix_flight_lock = threading.Lock()
         self._prefix_inflight: Dict[str, threading.Event] = {}
         self._model_sig_cache: Optional[str] = None
         self._tokenizer_sha_cache: Optional[str] = None
 
-        # Precomputed-bitset Fast JSON Logit Processor (lazy built on first json_mode=True)
+        # Legacy Precomputed-bitset Fast JSON Logit Processor (used strictly on v0.4 fallback)
         self._json_table_lock = threading.Lock()
         self._json_table: Optional[_FastJsonTokenTable] = None
 
@@ -2641,19 +3196,40 @@ class AsmieRuntime:
             getattr(self.settings, "llm_template", "chatml") or self.settings.llm_model_id
         )
         self._stop_token_id: int = self._chat_template.default_stop_token_id
+        self._stop_token_ids: set[int] = {self._stop_token_id}
 
         # Kernel sandbox status
         self._sandbox_layers_mask: int = 0
         self._sandbox_layers: List[str] = []
 
+    def _probe_v5_available(self) -> bool:
+        if self._v5_available is not None:
+            return self._v5_available
+        if not (self.settings.asmie_lib_path.exists() and self.settings.asmie_py_dir.exists()):
+            self._v5_available = False
+            return False
+        try:
+            asmie = self._import_asmie()
+            self._v5_available = _has_asmie_v5(asmie)
+        except Exception as exc:
+            logger.debug("ASMIE v0.5 capability probe failed: %s", exc)
+            self._v5_available = False
+        return self._v5_available
+
     @property
     def available(self) -> bool:
-        return (
+        if not (
             self.settings.asmie_lib_path.exists()
             and self.settings.asmie_py_dir.exists()
             and self.settings.llm_model_path.exists()
-            and self.settings.llm_tokenizer_path.exists()
-        )
+        ):
+            return False
+        tok_pref = str(getattr(self.settings, "tokenizer_backend", "auto") or "auto").strip().lower()
+        if tok_pref == "hf":
+            return self.settings.llm_tokenizer_path.exists()
+        if self.settings.llm_tokenizer_path.exists():
+            return True
+        return self._probe_v5_available()
 
     @property
     def loaded(self) -> bool:
@@ -2706,11 +3282,46 @@ class AsmieRuntime:
         return asmie
 
     def _resolve_stop_token_id(self, tok: Any) -> int:
-        for st_str in self._chat_template.stop_tokens:
-            tid = tok.token_to_id(st_str)
-            if tid is not None and int(tid) >= 0:
-                return int(tid)
+        if tok is not None:
+            for st_str in self._chat_template.stop_tokens:
+                tid = tok.token_to_id(st_str)
+                if tid is not None and int(tid) >= 0:
+                    return int(tid)
         return self._chat_template.default_stop_token_id
+
+    def _resolve_stop_token_ids(
+        self,
+        tok: Any,
+        splitter: Optional[_AsmieSpecialTokenSplitter],
+        model: Any,
+    ) -> Tuple[int, set[int]]:
+        ids: set[int] = set()
+        primary: Optional[int] = None
+        for st_str in self._chat_template.stop_tokens:
+            tid: Optional[int] = None
+            if splitter is not None:
+                tid = splitter.token_to_id(st_str)
+            if tid is None and tok is not None:
+                raw_tid = tok.token_to_id(st_str)
+                if raw_tid is not None and int(raw_tid) >= 0:
+                    tid = int(raw_tid)
+            if tid is not None and tid >= 0:
+                ids.add(tid)
+                if primary is None:
+                    primary = tid
+        c_model = getattr(model, "_model", None)
+        c_tok = getattr(c_model, "tokenizer", None) if c_model is not None else None
+        if c_tok is not None:
+            for attr in ("eos_id", "eot_id"):
+                tid_v = getattr(c_tok, attr, -1)
+                if isinstance(tid_v, int) and tid_v >= 0:
+                    ids.add(int(tid_v))
+                    if primary is None:
+                        primary = int(tid_v)
+        if primary is None:
+            primary = self._chat_template.default_stop_token_id
+        ids.add(primary)
+        return primary, ids
 
     def ensure_loaded(self) -> None:
         if self._loaded:
@@ -2723,19 +3334,30 @@ class AsmieRuntime:
             t0 = time.perf_counter()
             model = None
             lora = None
+            tok = None
+            tok_index = None
+            tok_splitter: Optional[_AsmieSpecialTokenSplitter] = None
+            native_radix = None
+            grammar_mgr: Optional[_NativeGrammarCacheManager] = None
             created_ctxs: List[Any] = []
             try:
                 if not self.settings.asmie_lib_path.exists():
                     raise FileNotFoundError(f"libasmie.so not found at {self.settings.asmie_lib_path}")
                 if not self.settings.llm_model_path.exists():
                     raise FileNotFoundError(f"LLM GGUF not found at {self.settings.llm_model_path}")
-                if not self.settings.llm_tokenizer_path.exists():
-                    raise FileNotFoundError(f"HF tokenizer not found at {self.settings.llm_tokenizer_path}")
 
                 asmie = self._import_asmie()
-                from tokenizers import Tokenizer
+                v5 = _has_asmie_v5(asmie)
+                self._v5_available = v5
+                tok_pref = str(getattr(self.settings, "tokenizer_backend", "auto") or "auto").strip().lower()
 
-                tok = Tokenizer.from_file(str(self.settings.llm_tokenizer_path))
+                if self.settings.llm_tokenizer_path.exists():
+                    from tokenizers import Tokenizer
+
+                    tok = Tokenizer.from_file(str(self.settings.llm_tokenizer_path))
+                elif tok_pref == "hf" or not v5:
+                    raise FileNotFoundError(f"HF tokenizer not found at {self.settings.llm_tokenizer_path}")
+
                 model = asmie.AsmieModel(
                     self.settings.llm_model_path,
                     use_mmap=True,
@@ -2743,36 +3365,136 @@ class AsmieRuntime:
                     lib_path=self.settings.asmie_lib_path,
                 )
 
+                # Native ASMIE v0.5.0 fast tokenizer index (77,599x BPE + special-token pre-splitter)
+                use_asmie_tok = v5 and tok_pref != "hf" and int(getattr(model, "vocab_size", 0) or 0) > 0
+                if use_asmie_tok:
+                    try:
+                        tok_index = asmie.AsmieTokIndex(model)
+                        tok_splitter = _AsmieSpecialTokenSplitter.from_model_and_tok_index(
+                            model,
+                            tok_index,
+                            hf_tokenizer=tok,
+                            chat_template=self._chat_template,
+                        )
+                    except Exception as exc:
+                        logger.warning("AsmieTokIndex initialization failed; falling back to HF tokenizer: %s", exc)
+                        if tok_index is not None:
+                            try:
+                                tok_index.close()
+                            except Exception as close_exc:
+                                logger.debug("AsmieTokIndex close error during fallback: %s", close_exc)
+                        tok_index = None
+                        tok_splitter = None
+                        if tok is None:
+                            raise
+
+                if tok_splitter is None and tok is None:
+                    raise FileNotFoundError(
+                        f"Neither GGUF AsmieTokIndex nor HF tokenizer ({self.settings.llm_tokenizer_path}) is available."
+                    )
+
                 if self.settings.lora_path:
                     lora = self._load_lora_handle(
                         asmie, self.settings.lora_path, self.settings.lora_sha256
                     )
 
+                # Caveat 5A: disable weight repacking automatically on edge hosts (< 4 GiB RAM)
+                req_repack = bool(getattr(self.settings, "repack_weights", True))
+                host_ram = _host_ram_bytes()
+                low_ram = host_ram is not None and host_ram < _REPACK_MIN_RAM_BYTES
+                eff_repack = bool(v5 and req_repack and not low_ram)
+                eff_fa2 = bool(v5 and getattr(self.settings, "flash_attn_v2", True))
+                akv_mode = str(getattr(self.settings, "adaptive_kv", "auto") or "auto").strip().lower()
+                eff_adaptive_kv = bool(
+                    v5 and (akv_mode == "on" or (akv_mode == "auto" and self.settings.max_seq_len >= 8192))
+                )
+
                 pool_size = max(1, self.settings.ctx_pool_size)
                 for _ in range(pool_size):
-                    ctx = asmie.AsmieContext(
-                        model,
-                        threads=self.settings.threads,
-                        kv_dtype=self.settings.kv_dtype,
-                        max_seq_len=self.settings.max_seq_len,
-                        max_batch_tokens=self.settings.max_batch_tokens,
-                        kv_sink_len=self.settings.kv_sink_len,
-                        zeroize_on_free=True,
-                        turboquant_kv=self.settings.turboquant_kv,
-                    )
+                    ctx_kwargs: Dict[str, Any] = {
+                        "threads": self.settings.threads,
+                        "kv_dtype": self.settings.kv_dtype,
+                        "max_seq_len": self.settings.max_seq_len,
+                        "max_batch_tokens": self.settings.max_batch_tokens,
+                        "kv_sink_len": self.settings.kv_sink_len,
+                        "zeroize_on_free": True,
+                        "turboquant_kv": self.settings.turboquant_kv,
+                    }
+                    if v5:
+                        ctx_kwargs["repack_weights"] = eff_repack
+                        ctx_kwargs["flash_attn_v2"] = eff_fa2
+                        ctx_kwargs["fast_tokenizer"] = tok_index is not None
+                        ctx_kwargs["adaptive_turboquant"] = eff_adaptive_kv
+                    ctx = asmie.AsmieContext(model, **ctx_kwargs)
+                    if tok_index is not None and hasattr(ctx, "set_tok_index"):
+                        ctx.set_tok_index(tok_index)
+                    if eff_adaptive_kv and hasattr(ctx, "set_adaptive_kv"):
+                        ctx.set_adaptive_kv(
+                            asmie.AdaptiveKvConfig(sink_tokens=max(4, self.settings.kv_sink_len))
+                        )
                     if lora is not None:
                         ctx.attach_lora(lora)
                     created_ctxs.append(ctx)
 
+                # Native ASMIE v0.5.0 thread-safe Token-ID Radix Cache & XGrammar Bitset Cache Manager
+                if v5:
+                    radix_max_bytes = max(
+                        16 * 1024 * 1024,
+                        int(getattr(self.settings, "prefix_cache_max_bytes", 256 * 1024 * 1024)),
+                    )
+                    try:
+                        native_radix = asmie.AsmieRadixCache(
+                            max_entries=64,
+                            max_bytes=radix_max_bytes,
+                            min_prefix_len=16,
+                            lib_path=self.settings.asmie_lib_path,
+                        )
+                    except Exception as exc:
+                        logger.warning("AsmieRadixCache creation failed; using Python radix fallback: %s", exc)
+                        native_radix = None
+
+                    agrm_dir: Optional[Path] = None
+                    if getattr(self.settings, "aspx_disk_cache", True):
+                        agrm_dir = Path(
+                            getattr(self.settings, "aspx_cache_dir", None)
+                            or (self.settings.data_dir / ".aspx_cache")
+                        )
+                    grammar_mgr = _NativeGrammarCacheManager(
+                        asmie,
+                        model,
+                        cache_dir=agrm_dir,
+                        model_sig=hashlib.sha256(
+                            f"{self.settings.llm_model_path.name}|{model.vocab_size}|{getattr(asmie, '__version__', '0.5.0')}".encode("utf-8")
+                        ).hexdigest()[:16],
+                        readonly=bool(self.settings.readonly),
+                    )
+
                 self._tokenizer = tok
-                self._stop_token_id = self._resolve_stop_token_id(tok)
+                self._tok_index = tok_index
+                self._tok_splitter = tok_splitter
+                self._stop_token_id, self._stop_token_ids = self._resolve_stop_token_ids(
+                    tok, tok_splitter, model
+                )
                 self._model = model
                 self._lora = lora
+                self._native_radix_cache = native_radix
+                self._grammar_cache_mgr = grammar_mgr
                 self._contexts = created_ctxs
                 for ctx in created_ctxs:
                     self._ctx_pool.put(ctx)
                 self._backend_name = created_ctxs[0].backend_name
                 self._active_isa = created_ctxs[0].active_isa
+                self._accel_backend = (
+                    asmie.accel_backend_name() if hasattr(asmie, "accel_backend_name") else "v0.4-compat"
+                )
+                self._repack_weights_active = eff_repack
+                self._repack_disabled_low_ram = bool(req_repack and low_ram)
+                self._flash_attn_v2_active = eff_fa2
+                self._adaptive_kv_active = eff_adaptive_kv
+                self._active_tokenizer_backend = "asmie_tok_index" if tok_splitter is not None else "hf_rust"
+                self._active_grammar_backend = (
+                    "asmie_grammar_cache_v5" if grammar_mgr is not None else "fast_bitset_logit_proc"
+                )
                 self._load_time_s = round(time.perf_counter() - t0, 4)
                 self._load_error = None
                 self._loaded = True
@@ -2781,18 +3503,30 @@ class AsmieRuntime:
                 for c in created_ctxs:
                     try:
                         c.close()
-                    except Exception:
-                        pass
+                    except Exception as close_exc:
+                        logger.debug("Context close error during teardown: %s", close_exc)
+                if grammar_mgr is not None:
+                    grammar_mgr.close()
+                if native_radix is not None:
+                    try:
+                        native_radix.close()
+                    except Exception as close_exc:
+                        logger.debug("Radix cache close error during teardown: %s", close_exc)
+                if tok_index is not None:
+                    try:
+                        tok_index.close()
+                    except Exception as close_exc:
+                        logger.debug("TokIndex close error during teardown: %s", close_exc)
                 if lora is not None:
                     try:
                         lora.close()
-                    except Exception:
-                        pass
+                    except Exception as close_exc:
+                        logger.debug("LoRA close error during teardown: %s", close_exc)
                 if model is not None:
                     try:
                         model.close()
-                    except Exception:
-                        pass
+                    except Exception as close_exc:
+                        logger.debug("Model close error during teardown: %s", close_exc)
                 self._load_error = str(exc)
                 raise
 
@@ -2918,20 +3652,36 @@ class AsmieRuntime:
                 for ctx in self._contexts:
                     try:
                         ctx.close()
-                    except Exception:
-                        pass
+                    except Exception as close_exc:
+                        logger.debug("Context close error: %s", close_exc)
                 self._contexts.clear()
+                if self._grammar_cache_mgr is not None:
+                    self._grammar_cache_mgr.close()
+                    self._grammar_cache_mgr = None
+                if self._native_radix_cache is not None:
+                    try:
+                        self._native_radix_cache.close()
+                    except Exception as close_exc:
+                        logger.debug("Native radix cache close error: %s", close_exc)
+                    self._native_radix_cache = None
+                if self._tok_index is not None:
+                    try:
+                        self._tok_index.close()
+                    except Exception as close_exc:
+                        logger.debug("TokIndex close error: %s", close_exc)
+                    self._tok_index = None
+                self._tok_splitter = None
                 if self._lora is not None:
                     try:
                         self._lora.close()
-                    except Exception:
-                        pass
+                    except Exception as close_exc:
+                        logger.debug("LoRA close error: %s", close_exc)
                     self._lora = None
                 if self._model is not None:
                     try:
                         self._model.close()
-                    except Exception:
-                        pass
+                    except Exception as close_exc:
+                        logger.debug("Model close error: %s", close_exc)
                     self._model = None
             else:
                 logger.warning(
@@ -2947,8 +3697,8 @@ class AsmieRuntime:
             if self._executor is not None:
                 try:
                     self._executor.shutdown(wait=False, cancel_futures=True)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Executor shutdown error: %s", exc)
                 self._executor = None
 
     def _ensure_tokenizer_only(self) -> Any:
@@ -3019,6 +3769,8 @@ class AsmieRuntime:
             return self._json_table
 
     def count_tokens(self, text: str) -> int:
+        if self._tok_splitter is not None:
+            return len(self._tok_splitter.encode(text or ""))
         tok = self._ensure_tokenizer_only()
         if tok is not None:
             return len(tok.encode(text or "", add_special_tokens=False).ids)
@@ -3032,10 +3784,14 @@ class AsmieRuntime:
 
     def encode(self, text: str) -> List[int]:
         self.ensure_loaded()
+        if self._tok_splitter is not None:
+            return self._tok_splitter.encode(text)
         return list(self._tokenizer.encode(text, add_special_tokens=False).ids)
 
     def decode(self, token_ids: Sequence[int]) -> str:
         self.ensure_loaded()
+        if self._tok_splitter is not None:
+            return self._tok_splitter.decode(token_ids, skip_special_tokens=True)
         return str(self._tokenizer.decode(list(token_ids), skip_special_tokens=True))
 
     # ---- Disk-persisted cold-start ASPX snapshots (skipped when readonly=True) ----
@@ -3278,32 +4034,70 @@ class AsmieRuntime:
                 ):
                     checkpoints.append((len(prev_ids), False, None))
 
-        # 1) Lookup longest matching prefix in RAM Radix Trie (with post-restore seq_len validation!)
-        matched_len, matched_blob = self._radix_cache.longest_match(full_ids, max_len=max_cp_len)
+        # 1) Lookup longest matching prefix (Native ASMIE v0.5.0 AsmieRadixCache or Python fallback)
+        matched_len = 0
+        matched_blob: Optional[bytes] = None
         prefix_hit = False
         hit_tokens = 0
         created_tokens = 0
+        native_rc = self._native_radix_cache
 
-        if matched_len > 0 and matched_blob is not None:
-            try:
-                ctx.prefix_restore(matched_blob)
-                restored_seq = _get_ctx_kv_seq_len(ctx)
-                if restored_seq is not None and restored_seq != matched_len:
-                    logger.warning(
-                        "RAM ASPX seq_len mismatch (expected %d, got %d); invalidating prefix.",
-                        matched_len,
-                        restored_seq,
-                    )
+        if native_rc is not None:
+            # CAVEAT 3A: Always pass at most `full_ids[:-1]` (`max_cp_len <= len(full_ids) - 1`)
+            # so at least 1 final token remains in `delta_ids` for clean logit evaluation.
+            restore_cap = min(max_cp_len, len(full_ids) - 1)
+            if restore_cap >= 16:
+                try:
+                    restored = int(native_rc.restore(ctx, full_ids[:restore_cap]))
+                    if restored > 0:
+                        if restored >= len(full_ids):
+                            logger.warning(
+                                "Native AsmieRadixCache restored full prompt (%d >= %d); resetting KV.",
+                                restored,
+                                len(full_ids),
+                            )
+                            ctx.reset_kv()
+                        else:
+                            matched_len = restored
+                            prefix_hit = True
+                            hit_tokens = restored
+                except Exception as exc:
+                    logger.debug("Native AsmieRadixCache restore skipped: %s", exc)
+                    matched_len = 0
+                    ctx.reset_kv()
+        else:
+            matched_len, matched_blob = self._radix_cache.longest_match(full_ids, max_len=max_cp_len)
+            if matched_len > 0 and matched_blob is not None:
+                try:
+                    ctx.prefix_restore(matched_blob)
+                    restored_seq = _get_ctx_kv_seq_len(ctx)
+                    if restored_seq is not None and restored_seq != matched_len:
+                        logger.warning(
+                            "RAM ASPX seq_len mismatch (expected %d, got %d); invalidating prefix.",
+                            matched_len,
+                            restored_seq,
+                        )
+                        matched_len = 0
+                        matched_blob = None
+                        ctx.reset_kv()
+                    else:
+                        prefix_hit = True
+                        hit_tokens = matched_len
+                except Exception as exc:
+                    logger.debug("Python radix prefix_restore failed: %s", exc)
                     matched_len = 0
                     matched_blob = None
                     ctx.reset_kv()
-                else:
-                    prefix_hit = True
-                    hit_tokens = matched_len
-            except Exception:
-                matched_len = 0
-                matched_blob = None
-                ctx.reset_kv()
+
+        def _insert_native_radix(prefix_ids: Sequence[int]) -> None:
+            if native_rc is None or not prefix_ids:
+                return
+            try:
+                native_rc.insert(ctx, prefix_ids)
+            except Exception as exc:
+                # CAVEAT 3B: ASMIE_ERR_STATE (KV ring wrapped) or ASMIE_ERR_BOUNDS -> skip cleanly
+                self._radix_insert_skips += 1
+                logger.debug("Native AsmieRadixCache insert skipped (%d): %s", self._radix_insert_skips, exc)
 
         # 2) Cold-start disk ASPX check for allowlisted internal static checkpoints longer than RAM match
         if not prefix_hit and checkpoints:
@@ -3311,7 +4105,10 @@ class AsmieRuntime:
                 if persist_disk and cp_sha and cp_len > matched_len:
                     disk_blob = self._try_load_disk_aspx(ctx, cp_sha, expected_seq_len=cp_len)
                     if disk_blob is not None:
-                        self._radix_cache.insert(full_ids[:cp_len], disk_blob)
+                        if native_rc is not None:
+                            _insert_native_radix(full_ids[:cp_len])
+                        else:
+                            self._radix_cache.insert(full_ids[:cp_len], disk_blob)
                         self._radix_cache.disk_hits += 1
                         matched_len = cp_len
                         prefix_hit = True
@@ -3343,12 +4140,10 @@ class AsmieRuntime:
 
             if wait_ev is not None:
                 wait_ev.wait(timeout=30.0)
-                re_len, re_blob = self._radix_cache.longest_match(full_ids, max_len=cp_len)
-                if re_len == cp_len and re_blob is not None:
+                if native_rc is not None:
                     try:
-                        ctx.prefix_restore(re_blob)
-                        restored_seq = _get_ctx_kv_seq_len(ctx)
-                        if restored_seq is None or restored_seq == cp_len:
+                        re_restored = int(native_rc.restore(ctx, full_ids[:cp_len]))
+                        if re_restored == cp_len:
                             cur_pos = cp_len
                             if not prefix_hit:
                                 prefix_hit = True
@@ -3356,18 +4151,43 @@ class AsmieRuntime:
                             continue
                         ctx.reset_kv()
                         cur_pos = 0
-                    except Exception:
+                    except Exception as exc:
+                        logger.debug("Single-flight native radix restore fallback: %s", exc)
                         ctx.reset_kv()
                         cur_pos = 0
+                else:
+                    re_len, re_blob = self._radix_cache.longest_match(full_ids, max_len=cp_len)
+                    if re_len == cp_len and re_blob is not None:
+                        try:
+                            ctx.prefix_restore(re_blob)
+                            restored_seq = _get_ctx_kv_seq_len(ctx)
+                            if restored_seq is None or restored_seq == cp_len:
+                                cur_pos = cp_len
+                                if not prefix_hit:
+                                    prefix_hit = True
+                                    hit_tokens = cp_len
+                                continue
+                            ctx.reset_kv()
+                            cur_pos = 0
+                        except Exception as exc:
+                            logger.debug("Single-flight Python radix restore fallback: %s", exc)
+                            ctx.reset_kv()
+                            cur_pos = 0
 
             try:
                 delta_cp = full_ids[cur_pos:cp_len]
                 ctx.eval_batch(delta_cp, cur_pos)
-                blob = ctx.prefix_save()
-                self._radix_cache.insert(full_ids[:cp_len], blob)
+                if native_rc is not None:
+                    _insert_native_radix(full_ids[:cp_len])
+                    if persist_disk and cp_sha:
+                        blob = ctx.prefix_save()
+                        self._save_disk_aspx(cp_sha, blob)
+                else:
+                    blob = ctx.prefix_save()
+                    self._radix_cache.insert(full_ids[:cp_len], blob)
+                    if persist_disk and cp_sha:
+                        self._save_disk_aspx(cp_sha, blob)
                 created_tokens += len(delta_cp)
-                if persist_disk and cp_sha:
-                    self._save_disk_aspx(cp_sha, blob)
                 cur_pos = cp_len
             finally:
                 if owner_ev is not None:
@@ -3495,14 +4315,17 @@ class AsmieRuntime:
         seed: int = 42,
         json_mode: bool = False,
         require_json_object: bool = True,
+        json_schema: Optional[Dict[str, Any]] = None,
         enum_choices: Optional[Sequence[str]] = None,
         stop_sequences: Optional[Sequence[str]] = None,
+        sampler_ext: Optional[Dict[str, Any]] = None,
+        speculative_tree: Optional[bool] = None,
         use_prefix_cache: bool = True,
         persist_checkpoint_indices: Sequence[int] = (0,),
         on_text_chunk: Optional[Callable[[str], Optional[bool]]] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> GenerationResult:
-        """Run synchronous bare-metal ASMIE v0.4.0 generation with HF Rust tokenizer, Radix ASPX cache & fast JSON bitset."""
+        """Run synchronous bare-metal ASMIE v0.5.0 generation with native TokIndex, GrammarCache, RadixCache, Tree Spec & SamplerExt."""
         self.ensure_loaded()
         asmie = self._asmie
 
@@ -3523,10 +4346,40 @@ class AsmieRuntime:
         stops = [str(s) for s in (stop_sequences or []) if isinstance(s, str) and s][:16]
         max_stop_guard = max((len(s) for s in stops), default=0) - 1 if stops else 0
 
-        # Build/load Fast JSON bitset table BEFORE acquiring scarce ASMIE context (zero pool stall!)
+        # Prepare native ASMIE v0.5.0 GrammarCache OR legacy Fast JSON table BEFORE acquiring scarce context
+        native_gc: Any = None
+        grammar_backend_used = "none"
         preloaded_fast_table: Optional[_FastJsonTokenTable] = None
-        if json_mode and not enum_choices:
-            preloaded_fast_table = self._ensure_json_table()
+        if enum_choices:
+            if self._grammar_cache_mgr is not None:
+                try:
+                    native_gc = self._grammar_cache_mgr.get_enum(enum_choices)
+                    grammar_backend_used = "asmie_grammar_cache_v5_enum"
+                except Exception as exc:
+                    logger.warning("Native ENUM AsmieGrammarCache build failed; falling back to v0.4 enum: %s", exc)
+                    grammar_backend_used = "asmie_grammar_v4_enum"
+            else:
+                grammar_backend_used = "asmie_grammar_v4_enum"
+        elif json_mode:
+            if self._grammar_cache_mgr is not None:
+                try:
+                    if isinstance(json_schema, dict) and json_schema:
+                        native_gc = self._grammar_cache_mgr.get_json_schema(json_schema)
+                        grammar_backend_used = "asmie_grammar_cache_v5_schema"
+                    else:
+                        native_gc = self._grammar_cache_mgr.get_json(require_object=require_json_object)
+                        grammar_backend_used = "asmie_grammar_cache_v5_json"
+                except Exception as exc:
+                    logger.warning(
+                        "Native JSON AsmieGrammarCache build failed; falling back to Python bitset: %s",
+                        exc,
+                    )
+                    native_gc = None
+            if native_gc is None:
+                preloaded_fast_table = self._ensure_json_table()
+                grammar_backend_used = (
+                    "fast_bitset_logit_proc" if preloaded_fast_table is not None else "asmie_grammar_v4_json"
+                )
 
         pool_timeout = max(0.5, float(getattr(self.settings, "asmie_pool_timeout_s", 120.0)))
         ctx = self._ctx_pool.acquire(
@@ -3549,6 +4402,8 @@ class AsmieRuntime:
             )
 
         t0 = time.perf_counter()
+        attached_grammar_cache = False
+        attached_sampler_ext = False
         try:
             if (cancel_event is not None and cancel_event.is_set()) or self._shutdown_event.is_set():
                 return GenerationResult(
@@ -3582,36 +4437,63 @@ class AsmieRuntime:
 
             if enum_choices:
                 grammar = asmie.AsmieGrammar.enum(list(enum_choices), lib=ctx._lib)
+                if native_gc is not None and hasattr(ctx, "set_grammar_cache"):
+                    ctx.set_grammar_cache(native_gc)
+                    attached_grammar_cache = True
             elif json_mode:
-                if fast_table is None:
-                    fast_table = self._ensure_json_table()
-                if fast_table is not None:
-                    fast_fsm = _JsonFsmState(require_object=require_json_object)
-
-                    def _fast_json_logit_proc(logits_ptr: Any, vocab_size: int) -> None:
-                        assert fast_fsm is not None and fast_table is not None
-                        if fast_fsm.failed:
-                            return
-                        allow = fast_table.build_allow_mask(fast_fsm)
-                        n = min(vocab_size, allow.shape[0])
-                        if n <= 0:
-                            return
-                        if not bool(allow[:n].any()):
-                            return
-                        arr = np.ctypeslib.as_array(logits_ptr, shape=(vocab_size,))
-                        arr[:n][~allow[:n]] = -np.inf
-                        if vocab_size > n:
-                            arr[n:] = -np.inf
-
-                    logit_proc_fn = _fast_json_logit_proc
-                else:
+                if native_gc is not None and hasattr(ctx, "set_grammar_cache"):
                     grammar = asmie.AsmieGrammar.json(lib=ctx._lib)
+                    ctx.set_grammar_cache(native_gc)
+                    attached_grammar_cache = True
+                else:
+                    if fast_table is None:
+                        fast_table = self._ensure_json_table()
+                    if fast_table is not None:
+                        fast_fsm = _JsonFsmState(require_object=require_json_object)
+
+                        def _fast_json_logit_proc(logits_ptr: Any, vocab_size: int) -> None:
+                            assert fast_fsm is not None and fast_table is not None
+                            if fast_fsm.failed:
+                                return
+                            allow = fast_table.build_allow_mask(fast_fsm)
+                            n = min(vocab_size, allow.shape[0])
+                            if n <= 0:
+                                return
+                            if not bool(allow[:n].any()):
+                                return
+                            arr = np.ctypeslib.as_array(logits_ptr, shape=(vocab_size,))
+                            arr[:n][~allow[:n]] = -np.inf
+                            if vocab_size > n:
+                                arr[n:] = -np.inf
+
+                        logit_proc_fn = _fast_json_logit_proc
+                    else:
+                        grammar = asmie.AsmieGrammar.json(lib=ctx._lib)
+
+            # Attach ASMIE v0.5.0 SamplerExt (DRY default on freeform/JSON; opt-in Top-NSigma/XTC/DoLa/etc.)
+            if hasattr(ctx, "set_sampler_ext"):
+                default_dry = float(getattr(self.settings, "dry_multiplier", 0.8) or 0.0)
+                se_obj = _build_sampler_ext(
+                    asmie,
+                    sampler_ext,
+                    default_dry_multiplier=default_dry,
+                    allow_default_dry=not bool(enum_choices),
+                )
+                if se_obj is not None:
+                    ctx.set_sampler_ext(se_obj)
+                    attached_sampler_ext = True
 
             emitted_ids: List[int] = []
             emitted_chars = 0
             finish_reason = "stop"
             matched_stop: Optional[str] = None
             stop_cut_idx: Optional[int] = None
+            stop_ids = self._stop_token_ids
+
+            def _decode_emitted(ids_seq: Sequence[int]) -> str:
+                if self._tok_splitter is not None:
+                    return self._tok_splitter.decode(ids_seq, skip_special_tokens=True)
+                return str(self._tokenizer.decode(list(ids_seq), skip_special_tokens=True))
 
             def _find_stop(decoded: str) -> Tuple[Optional[int], Optional[str]]:
                 best_idx: Optional[int] = None
@@ -3623,27 +4505,48 @@ class AsmieRuntime:
                         best_s = s
                 return best_idx, best_s
 
+            spec_mode_cfg = str(getattr(self.settings, "spec_tree_mode", "auto") or "auto").strip().lower()
+            if speculative_tree is not None:
+                use_spec_tree = bool(speculative_tree)
+            elif spec_mode_cfg == "on":
+                use_spec_tree = True
+            elif spec_mode_cfg == "auto":
+                use_spec_tree = eff_max >= 32
+            else:
+                use_spec_tree = False
+            use_spec_tree = bool(
+                use_spec_tree
+                and logit_proc_fn is None
+                and hasattr(ctx, "generate_speculative_tree")
+                and hasattr(asmie, "SpecTreeConfig")
+            )
+
             def _on_tok(tid: int, _raw_piece: str) -> Optional[bool]:
                 nonlocal emitted_chars, finish_reason, matched_stop, stop_cut_idx
                 if (cancel_event is not None and cancel_event.is_set()) or self._shutdown_event.is_set():
                     finish_reason = "cancelled"
                     return False
                 itid = int(tid)
+
+                # CAVEAT 4A: `asmie_generate_speculative_tree` has no `stop_token_id` arg;
+                # intercept template stop tokens (`<|im_end|>`, `<|eot_id|>`, `<end_of_turn>`, `<|end|>`) cleanly!
+                if itid in stop_ids:
+                    if fast_fsm is not None and fast_fsm.can_stop:
+                        fast_fsm.state = _JST_DONE
+                        fast_fsm.complete = True
+                    return False
+
                 emitted_ids.append(itid)
 
                 if fast_fsm is not None and fast_table is not None:
-                    if itid == self._stop_token_id and fast_fsm.can_stop:
-                        fast_fsm.state = _JST_DONE
-                        fast_fsm.complete = True
-                    else:
-                        raw_b = fast_table.tok_bytes[itid] if 0 <= itid < fast_table.vocab_size else None
-                        if raw_b is not None:
-                            if not fast_fsm.step_bytes(raw_b):
-                                fast_fsm.failed = True
+                    raw_b = fast_table.tok_bytes[itid] if 0 <= itid < fast_table.vocab_size else None
+                    if raw_b is not None:
+                        if not fast_fsm.step_bytes(raw_b):
+                            fast_fsm.failed = True
 
                 need_decode = (on_text_chunk is not None) or bool(stops)
                 if need_decode:
-                    decoded = self._tokenizer.decode(emitted_ids, skip_special_tokens=True)
+                    decoded = _decode_emitted(emitted_ids)
                     if stops:
                         s_idx, s_val = _find_stop(decoded)
                         if s_idx is not None:
@@ -3670,21 +4573,51 @@ class AsmieRuntime:
                     return False
                 return True
 
-            gen_ids = self._run_c_generate_tokens(
-                ctx,
-                prompt_ids,
-                max_tokens=eff_max,
-                temperature=float(temperature),
-                top_k=int(top_k),
-                top_p=float(top_p),
-                repeat_penalty=float(repeat_penalty),
-                repeat_last_n=64,
-                seed=int(seed),
-                stop_token_id=self._stop_token_id,
-                grammar=grammar,
-                logit_proc=logit_proc_fn,
-                on_token=_on_tok,
-            )
+            spec_drafted = 0
+            spec_accepted = 0
+            if use_spec_tree:
+                draft_len = max(1, min(16, int(getattr(self.settings, "spec_draft_len", 5))))
+                tree_width = max(1, min(16, int(getattr(self.settings, "spec_tree_width", 16))))
+                tcfg = asmie.SpecTreeConfig(
+                    max_draft_nodes=draft_len,
+                    max_branch_width=min(tree_width, max(1, draft_len)),
+                )
+                raw_gen_ids, spec_stats = ctx.generate_speculative_tree(
+                    prompt_ids,
+                    max_tokens=eff_max,
+                    cfg=tcfg,
+                    temperature=float(temperature),
+                    top_k=int(top_k),
+                    top_p=float(top_p),
+                    repeat_penalty=float(repeat_penalty),
+                    repeat_last_n=64,
+                    seed=int(seed),
+                    grammar=grammar,
+                    on_token=_on_tok,
+                )
+                # Strip any stop tokens emitted right before `_on_tok` returned False
+                gen_ids = [int(t) for t in raw_gen_ids if int(t) not in stop_ids]
+                spec_drafted = int(getattr(spec_stats, "total_drafted", 0) or 0)
+                spec_accepted = int(getattr(spec_stats, "total_accepted", 0) or 0)
+                self._spec_drafted_total += spec_drafted
+                self._spec_accepted_total += spec_accepted
+                self._spec_runs_total += 1
+            else:
+                gen_ids = self._run_c_generate_tokens(
+                    ctx,
+                    prompt_ids,
+                    max_tokens=eff_max,
+                    temperature=float(temperature),
+                    top_k=int(top_k),
+                    top_p=float(top_p),
+                    repeat_penalty=float(repeat_penalty),
+                    repeat_last_n=64,
+                    seed=int(seed),
+                    stop_token_id=self._stop_token_id,
+                    grammar=grammar,
+                    logit_proc=logit_proc_fn,
+                    on_token=_on_tok,
+                )
             perf_after = ctx.perf()
 
             final_text = self.decode(gen_ids)
@@ -3720,6 +4653,7 @@ class AsmieRuntime:
                 if d_eval_ns > 0
                 else (round(len(gen_ids) / max(0.001, latency_ms / 1000.0), 2) if gen_ids else 0.0)
             )
+            spec_rate = round(spec_accepted / spec_drafted, 4) if spec_drafted > 0 else 0.0
             return GenerationResult(
                 text=final_text,
                 token_ids=list(gen_ids),
@@ -3733,8 +4667,24 @@ class AsmieRuntime:
                 stop_sequence=matched_stop,
                 prefix_cache_tokens=hit_tokens,
                 prefix_cache_created_tokens=created_tokens,
+                spec_drafted=spec_drafted,
+                spec_accepted=spec_accepted,
+                spec_accept_rate=spec_rate,
+                grammar_backend=grammar_backend_used,
+                tokenizer_backend=self._active_tokenizer_backend,
             )
         finally:
+            # CAVEATS 2B & 5B: Always detach grammar cache & reset SamplerExt before returning ctx to pool!
+            if attached_grammar_cache and hasattr(ctx, "set_grammar_cache"):
+                try:
+                    ctx.set_grammar_cache(None)
+                except Exception as exc:
+                    logger.debug("Failed to detach grammar cache on pool release: %s", exc)
+            if attached_sampler_ext and hasattr(ctx, "set_sampler_ext"):
+                try:
+                    ctx.set_sampler_ext(None)
+                except Exception as exc:
+                    logger.debug("Failed to reset SamplerExt on pool release: %s", exc)
             self._ctx_pool.release(ctx)
 
     async def generate_async(
@@ -3757,7 +4707,10 @@ class AsmieRuntime:
         seed: int = 42,
         json_mode: bool = False,
         require_json_object: bool = True,
+        json_schema: Optional[Dict[str, Any]] = None,
         stop_sequences: Optional[Sequence[str]] = None,
+        sampler_ext: Optional[Dict[str, Any]] = None,
+        speculative_tree: Optional[bool] = None,
         use_prefix_cache: bool = True,
         persist_checkpoint_indices: Sequence[int] = (0,),
         cancel_event: Optional[threading.Event] = None,
@@ -3779,7 +4732,10 @@ class AsmieRuntime:
                     seed=seed,
                     json_mode=json_mode,
                     require_json_object=require_json_object,
+                    json_schema=json_schema,
                     stop_sequences=stop_sequences,
+                    sampler_ext=sampler_ext,
+                    speculative_tree=speculative_tree,
                     use_prefix_cache=use_prefix_cache,
                     persist_checkpoint_indices=persist_checkpoint_indices,
                     on_text_chunk=lambda chunk: (
@@ -3809,8 +4765,8 @@ class AsmieRuntime:
                 cancel.set()
             try:
                 await fut
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("generate_stream worker join cleanup: %s", exc)
 
     def generate_json_sync(
         self,
@@ -3826,6 +4782,7 @@ class AsmieRuntime:
         json_schema: Optional[Dict[str, Any]] = None,
         strict_schema: bool = False,
         require_json_object: bool = True,
+        sampler_ext: Optional[Dict[str, Any]] = None,
         use_prefix_cache: bool = True,
         persist_checkpoint_indices: Sequence[int] = (0,),
         cancel_event: Optional[threading.Event] = None,
@@ -3847,7 +4804,9 @@ class AsmieRuntime:
             seed=seed,
             json_mode=True,
             require_json_object=require_json_object,
+            json_schema=json_schema if has_schema else None,
             stop_sequences=stop_sequences,
+            sampler_ext=sampler_ext,
             use_prefix_cache=use_prefix_cache,
             persist_checkpoint_indices=persist_checkpoint_indices,
             cancel_event=cancel_event,
@@ -3890,7 +4849,9 @@ class AsmieRuntime:
                     seed=int(seed) + 1,
                     json_mode=True,
                     require_json_object=require_json_object,
+                    json_schema=json_schema,
                     stop_sequences=stop_sequences,
+                    sampler_ext=sampler_ext,
                     use_prefix_cache=use_prefix_cache,
                     persist_checkpoint_indices=persist_checkpoint_indices,
                     cancel_event=cancel_event,
@@ -4290,9 +5251,19 @@ class AsmieRuntime:
 
     def health_info(self) -> Dict[str, Any]:
         cpu: Dict[str, Any] = {}
+        accel_backend = self._accel_backend or "unavailable"
+        asmie_ver = "0.5.0"
+        v5_ready = bool(self._v5_available)
         try:
             asmie = self._import_asmie()
             ci = asmie.cpu_info()
+            asmie_ver = str(getattr(asmie, "__version__", "0.5.0"))
+            accel_backend = (
+                str(asmie.accel_backend_name())
+                if hasattr(asmie, "accel_backend_name")
+                else "v0.4-compat"
+            )
+            v5_ready = _has_asmie_v5(asmie)
             cpu = {
                 "arch": ci.arch_name,
                 "cores": ci.num_cores,
@@ -4300,12 +5271,64 @@ class AsmieRuntime:
                 "isa_features": list(ci.isa_features),
                 "isa_mask": hex(ci.isa_flags),
                 "frontier_backend": asmie.frontier_backend_name(),
-                "asmie_version": asmie.__version__,
+                "accel_backend": accel_backend,
+                "asmie_version": asmie_ver,
             }
         except Exception as exc:
             cpu = {"error": str(exc)}
 
         aspx_stats = self._radix_cache.stats()
+        radix_max_bytes = max(
+            16 * 1024 * 1024,
+            int(getattr(self.settings, "prefix_cache_max_bytes", 256 * 1024 * 1024)),
+        )
+        if self._native_radix_cache is not None:
+            try:
+                rst = self._native_radix_cache.stats()
+                r_hits = int(rst.hits)
+                r_misses = int(rst.misses)
+                r_total = r_hits + r_misses
+                radix_info: Dict[str, Any] = {
+                    "backend": "asmie_radix_cache_v5",
+                    "entries": int(rst.active_entries),
+                    "used_bytes": int(rst.used_bytes),
+                    "max_bytes": radix_max_bytes,
+                    "hits": r_hits,
+                    "misses": r_misses,
+                    "hit_rate": round(r_hits / r_total, 4) if r_total > 0 else 0.0,
+                    "evictions": int(rst.evictions),
+                    "tokens_saved": int(rst.tokens_saved),
+                    "disk_hits": int(aspx_stats.get("disk_hits", 0)),
+                    "insert_skips": self._radix_insert_skips,
+                }
+            except Exception as exc:
+                logger.debug("Native radix stats query failed: %s", exc)
+                radix_info = {
+                    "backend": "asmie_radix_cache_v5",
+                    "entries": 0,
+                    "used_bytes": 0,
+                    "max_bytes": radix_max_bytes,
+                    "hits": 0,
+                    "misses": 0,
+                    "hit_rate": 0.0,
+                    "insert_skips": self._radix_insert_skips,
+                }
+        else:
+            p_hits = int(aspx_stats.get("hits", 0))
+            p_misses = int(aspx_stats.get("misses", 0))
+            p_total = p_hits + p_misses
+            radix_info = {
+                "backend": "asmie_radix_cache_v5" if v5_ready else "python_radix_fallback",
+                "entries": int(aspx_stats.get("entries", 0)),
+                "used_bytes": int(aspx_stats.get("bytes", 0)),
+                "max_bytes": radix_max_bytes,
+                "hits": p_hits,
+                "misses": p_misses,
+                "hit_rate": round(p_hits / p_total, 4) if p_total > 0 else 0.0,
+                "disk_hits": int(aspx_stats.get("disk_hits", 0)),
+                "insert_skips": self._radix_insert_skips,
+            }
+
         model_info: Dict[str, Any] = {
             "id": self.settings.llm_model_id,
             "path": str(self.settings.llm_model_path),
@@ -4331,20 +5354,64 @@ class AsmieRuntime:
             "sha256": self._lora.sha256_hex if self._lora is not None else None,
         }
 
+        tok_pref = str(getattr(self.settings, "tokenizer_backend", "auto") or "auto").strip().lower()
+        effective_tok_backend = (
+            self._active_tokenizer_backend
+            if self._loaded
+            else ("asmie_tok_index" if (v5_ready and tok_pref != "hf") else "hf_rust")
+        )
+        effective_grammar_backend = (
+            self._active_grammar_backend
+            if self._loaded
+            else ("asmie_grammar_cache_v5" if v5_ready else "fast_bitset_logit_proc")
+        )
+
         json_decoder_info: Dict[str, Any] = {
-            "mode": "fast_bitset_logit_proc",
-            "ready": self._json_table is not None,
+            "mode": effective_grammar_backend,
+            "ready": (self._grammar_cache_mgr is not None) or (self._json_table is not None),
+            "ff_tokens_total": self._ff_tokens_total,
         }
-        if self._json_table is not None:
+        if self._grammar_cache_mgr is not None:
+            json_decoder_info.update(self._grammar_cache_mgr.stats())
+        elif self._json_table is not None:
             json_decoder_info.update({
                 "table_bytes": self._json_table.table_bytes,
                 "build_ms": self._json_table.build_ms,
                 "vocab_size": self._json_table.vocab_size,
             })
 
+        spec_mode = str(getattr(self.settings, "spec_tree_mode", "auto") or "auto").strip().lower()
+        spec_accept_rate = (
+            round(self._spec_accepted_total / self._spec_drafted_total, 4)
+            if self._spec_drafted_total > 0
+            else 0.0
+        )
+        spec_tree_info = {
+            "mode": spec_mode,
+            "enabled": bool(v5_ready and spec_mode != "off"),
+            "draft_len": int(getattr(self.settings, "spec_draft_len", 5)),
+            "tree_width": int(getattr(self.settings, "spec_tree_width", 16)),
+            "runs": self._spec_runs_total,
+            "drafted": self._spec_drafted_total,
+            "accepted": self._spec_accepted_total,
+            "acceptance_rate": spec_accept_rate,
+        }
+
+        req_repack = bool(getattr(self.settings, "repack_weights", True))
+        req_fa2 = bool(getattr(self.settings, "flash_attn_v2", True))
+        akv_mode = str(getattr(self.settings, "adaptive_kv", "auto") or "auto").strip().lower()
+        akv_enabled = (
+            self._adaptive_kv_active
+            if self._loaded
+            else bool(v5_ready and (akv_mode == "on" or (akv_mode == "auto" and self.settings.max_seq_len >= 8192)))
+        )
+
         return {
             "available": self.available,
             "loaded": self._loaded,
+            "version": asmie_ver,
+            "v5_accel_ready": v5_ready,
+            "accel_backend": accel_backend,
             "load_time_s": self._load_time_s,
             "load_error": self._load_error,
             "backend_name": self._backend_name,
@@ -4355,6 +5422,22 @@ class AsmieRuntime:
             "kv_sink_len": self.settings.kv_sink_len,
             "zeroize_on_free": True,
             "turboquant_kv": self.settings.turboquant_kv,
+            "repack_weights": self._repack_weights_active if self._loaded else bool(v5_ready and req_repack),
+            "repack_disabled_low_ram": self._repack_disabled_low_ram,
+            "flash_attn_v2": self._flash_attn_v2_active if self._loaded else bool(v5_ready and req_fa2),
+            "adaptive_kv": {
+                "mode": akv_mode,
+                "enabled": akv_enabled,
+                "bits": "4/3/2-bit+QJL+H2O",
+            },
+            "tokenizer_backend": effective_tok_backend,
+            "grammar_backend": effective_grammar_backend,
+            "radix_cache": radix_info,
+            "spec_tree": spec_tree_info,
+            "sampler_ext": {
+                "dry_multiplier_default": float(getattr(self.settings, "dry_multiplier", 0.8)),
+                "supported": ["dry", "top_nsigma", "xtc", "dynatemp", "mirostat_v2", "dola"],
+            },
             "ctx_pool_size": self.settings.ctx_pool_size,
             "ctx_pool": self._ctx_pool.stats(),
             "sandbox_active": bool(self._sandbox_layers_mask),
@@ -4363,6 +5446,10 @@ class AsmieRuntime:
             "json_decoder": json_decoder_info,
             "aspx_prefix_cache": {
                 **aspx_stats,
+                "entries": radix_info["entries"],
+                "hits": radix_info["hits"],
+                "misses": radix_info["misses"],
+                "bytes": radix_info["used_bytes"],
                 "disk_cache_enabled": bool(getattr(self.settings, "aspx_disk_cache", True))
                 and not self.settings.readonly,
             },

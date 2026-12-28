@@ -1,14 +1,14 @@
 class Boresight < Formula
   include Language::Python::Virtualenv
 
-  desc "100% local offensive-security intelligence engine powered by ASMIE v0.4.0"
+  desc "100% local offensive-security intelligence engine powered by ASMIE v0.5.0"
   homepage "https://github.com/xonoxitron/boresight"
-  # Tracks the annotated v0.6.0 release tag. When publishing to xonoxitron/homebrew-tap,
-  # add `revision: "<git rev-parse v0.6.0^{commit}>"` and generate pinned `resource`
+  # Tracks the annotated v0.7.0 release tag. When publishing to xonoxitron/homebrew-tap,
+  # add `revision: "<git rev-parse v0.7.0^{commit}>"` and generate pinned `resource`
   # stanzas (`poet boresight`) for air-gapped bottle builds (`virtualenv_install_with_resources`).
   url "https://github.com/xonoxitron/boresight.git",
-      tag: "v0.6.0"
-  version "0.6.0"
+      tag: "v0.7.0"
+  version "0.7.0"
   license "MIT"
   head "https://github.com/xonoxitron/boresight.git", branch: "main"
 
@@ -17,7 +17,7 @@ class Boresight < Formula
   depends_on "python@3.12"
 
   def install
-    # 1. Build ASMIE v0.4.0 native shared library (.dylib on macOS, .so on Linux) & CLI
+    # 1. Build ASMIE v0.5.0 native shared library (.dylib on macOS, .so on Linux) & CLI
     if (buildpath/"asmie/CMakeLists.txt").exist?
       system "cmake", "-S", "asmie", "-B", "asmie/build", "-G", "Ninja",
              "-DCMAKE_BUILD_TYPE=Release",
@@ -82,13 +82,13 @@ class Boresight < Formula
       Bootstrap local models and verify the installation:
         boresight init --embedder-only
         boresight doctor --fast --embedder-only
-      Or pull the full ASMIE v0.4.0 local LLM profile:
+      Or pull the full ASMIE v0.5.0 local LLM profile:
         boresight init
     EOS
   end
 
   test do
-    assert_match "0.6.0", shell_output("#{bin}/boresight --version")
+    assert_match "0.7.0", shell_output("#{bin}/boresight --version")
     output = shell_output("BORESIGHT_OFFLINE=1 #{bin}/boresight models list --json")
     assert_match "all-MiniLM-L6-v2", output
   end

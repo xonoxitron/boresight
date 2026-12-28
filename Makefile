@@ -1,9 +1,9 @@
 # ============================================================================
-# Boresight v0.6.0: Root Build, Verification & Operations Makefile
-# Powered natively by ASMIE v0.4.0 (https://github.com/xonoxitron/asmie)
+# Boresight v0.7.0: Root Build, Verification & Operations Makefile
+# Powered natively by ASMIE v0.5.0 (https://github.com/xonoxitron/asmie)
 # ============================================================================
 
-BORESIGHT_VERSION := 0.6.0
+BORESIGHT_VERSION := 0.7.0
 PYTHON            ?= $(shell if [ -x /usr/bin/python3.12 ]; then echo /usr/bin/python3.12; elif command -v python3.12 >/dev/null 2>&1; then command -v python3.12; else command -v python3; fi)
 VENV              ?= .venv
 ifeq ($(OS),Windows_NT)
@@ -42,14 +42,14 @@ ENRICH_FLAGS      ?=
         sync sync-lateral pipeline pack pack-import audit clean
 
 help:
-	@echo "Boresight v$(BORESIGHT_VERSION): 100% Local Offensive-Security Intelligence Engine (ASMIE v0.4.0)"
+	@echo "Boresight v$(BORESIGHT_VERSION): 100% Local Offensive-Security Intelligence Engine (ASMIE v0.5.0)"
 	@echo ""
 	@echo "Build, Setup & Onboarding Targets:"
 	@echo "  make setup           Create $(VENV) (Python 3.12) and install Boresight editable (.[ingest,dev])"
 	@echo "  make init            Guided 1-command fresh-clone bootstrap (models + corpus/pack + doctor)"
 	@echo "  make init-lite       Fast embedder-only bootstrap (~22 MiB MiniLM INT8, no 1.86 GiB LLM)"
 	@echo "  make models-pull     Download & SHA-256 verify local models (MODEL_PROFILE=$(MODEL_PROFILE))"
-	@echo "  make asmie           Build ASMIE v0.4.0 shared lib (.so/.dylib/.dll) + CLI via CMake & run CTest"
+	@echo "  make asmie           Build ASMIE v0.5.0 shared lib (.so/.dylib/.dll) + CLI via CMake & run CTest"
 	@echo "  make native          Build native C99 AVX2/NEON Int8 SIMD kernel (backend/boresight/native/boresight_simd.c)"
 	@echo "  make frontend        Install frontend deps, typecheck (tsc) & build offline Vite SPA"
 	@echo ""

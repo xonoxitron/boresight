@@ -216,7 +216,7 @@ export default function TriagePage() {
       <p className={p.lede}>
         Score duplicate &amp; informative risk before submitting. Combines local Int8 + BM25 nearest
         neighbors, historical program rejection rates, bounty quartiles, multi-platform submission
-        drafts, offline CVSS 3.1 scoring, and optional ASMIE v0.4.0 JSON-constrained synthesis.
+        drafts, offline CVSS 3.1 scoring, and optional ASMIE v0.5.0 JSON-constrained synthesis.
       </p>
 
       <span className="srOnly" aria-live="polite">

@@ -272,6 +272,35 @@ class AnthropicMessage(BaseModel):
     content: Union[str, List[Dict[str, Any]]]
 
 
+def _extract_sampler_ext(body: Any) -> Optional[Dict[str, Any]]:
+    ext: Dict[str, Any] = {}
+    for key in (
+        "dry_multiplier",
+        "top_nsigma",
+        "xtc_probability",
+        "dynatemp_range",
+        "mirostat_tau",
+        "dola_early_layer",
+        "dola_layers",
+    ):
+        val = getattr(body, key, None)
+        if val is not None:
+            ext[key] = val
+    return ext or None
+
+
+def _optional_sampler_kw(fn: Any, sampler_ext: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if not sampler_ext:
+        return {}
+    try:
+        params = inspect.signature(fn).parameters
+        if "sampler_ext" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return {"sampler_ext": sampler_ext}
+    except (TypeError, ValueError):
+        pass
+    return {}
+
+
 class AnthropicMessagesRequest(BaseModel):
     model: str = "boresight-analyst"
     messages: List[AnthropicMessage]
@@ -286,6 +315,14 @@ class AnthropicMessagesRequest(BaseModel):
     tool_choice: Optional[Dict[str, Any]] = None
     parallel_tool_calls: Optional[bool] = None
     metadata: Optional[Dict[str, Any]] = None
+    # ASMIE v0.5.0 SamplerExt optional knobs
+    dry_multiplier: Optional[float] = Field(default=None, ge=0.0, le=4.0)
+    top_nsigma: Optional[float] = Field(default=None, ge=0.0, le=10.0)
+    xtc_probability: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    dynatemp_range: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+    mirostat_tau: Optional[float] = Field(default=None, ge=0.0, le=20.0)
+    dola_early_layer: Optional[int] = Field(default=None, ge=0, le=128)
+    dola_layers: Optional[List[int]] = None
 
 
 class AnthropicCountTokensRequest(BaseModel):
@@ -385,6 +422,7 @@ def build_anthropic_router() -> APIRouter:
             )
 
         msg_id = f"msg_{uuid.uuid4().hex[:24]}"
+        sampler_ext = _extract_sampler_ext(body)
         headers: Dict[str, str] = {}
         req_ver = request.headers.get("anthropic-version")
         if req_ver:
@@ -822,6 +860,7 @@ def build_anthropic_router() -> APIRouter:
                         top_k=body.top_k,
                         stop_sequences=body.stop_sequences,
                         cancel_event=cancel,
+                        **_optional_sampler_kw(llm.generate_stream, sampler_ext),
                     ):
                         if cancel.is_set():
                             break
@@ -893,6 +932,7 @@ def build_anthropic_router() -> APIRouter:
                 top_k=body.top_k,
                 stop_sequences=body.stop_sequences,
                 cancel_event=cancel,
+                **_optional_sampler_kw(llm.generate_sync, sampler_ext),
             )
         except AsmiePoolTimeoutError as exc:
             _record_pool_timeout(request)

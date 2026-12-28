@@ -140,6 +140,8 @@ export default function AnalystPage() {
   const [streaming, setStreaming] = useState(false);
   const [statusText, setStatusText] = useState("");
   const [lastTokPerSec, setLastTokPerSec] = useState<number | null>(null);
+  const [lastRadixHit, setLastRadixHit] = useState<number | null>(null);
+  const [lastSpecAccept, setLastSpecAccept] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [exportedMd, setExportedMd] = useState(false);
 
@@ -340,7 +342,7 @@ export default function AnalystPage() {
           } else if (ev.event === "token") {
             const chunk = typeof d === "string" ? d : String(d?.text ?? d?.token ?? d?.delta ?? "");
             if (chunk) {
-              setStatusText("Synthesizing bare-metal response via ASMIE v0.4.0…");
+              setStatusText("Synthesizing bare-metal response via ASMIE v0.5.0…");
               updateLast((m) => ({ ...m, content: m.content + chunk }));
             }
           } else if (ev.event === "done") {
@@ -350,7 +352,19 @@ export default function AnalystPage() {
                 : typeof d?.tok_per_sec === "number"
                   ? d.tok_per_sec
                   : null;
+            const radixHit =
+              typeof d?.telemetry?.prefix_cache_tokens === "number" && d.telemetry.prefix_cache_tokens > 0
+                ? d.telemetry.prefix_cache_tokens
+                : typeof d?.telemetry?.radix_hit_tokens === "number" && d.telemetry.radix_hit_tokens > 0
+                  ? d.telemetry.radix_hit_tokens
+                  : null;
+            const specRate =
+              typeof d?.telemetry?.spec_accept_rate === "number" && d.telemetry.spec_accept_rate > 0
+                ? d.telemetry.spec_accept_rate
+                : null;
             if (tps) setLastTokPerSec(tps);
+            if (radixHit != null) setLastRadixHit(radixHit);
+            if (specRate != null) setLastSpecAccept(specRate);
             if (typeof d?.chain_verification?.chain_valid === "boolean") {
               setChainValid(d.chain_verification.chain_valid);
             }
@@ -358,6 +372,8 @@ export default function AnalystPage() {
               ...m,
               content: m.content || (typeof d?.answer === "string" ? d.answer : ""),
               tok_per_sec: tps ?? m.tok_per_sec,
+              prefix_cache_tokens: radixHit ?? m.prefix_cache_tokens,
+              spec_accept_rate: specRate ?? m.spec_accept_rate,
               latency_ms: d?.telemetry?.latency_ms ?? d?.latency_ms ?? m.latency_ms,
               tokens: d?.telemetry?.total_tokens_out ?? d?.tokens_out ?? d?.tokens ?? m.tokens,
             }));
@@ -488,20 +504,30 @@ export default function AnalystPage() {
               <span className={s.hudChip} data-local="">
                 ● 100% LOCAL · 0 CLOUD
               </span>
-              <span className={s.hudChip}>ASMIE {health?.asmie?.version || "v0.4.0"}</span>
+              <span className={s.hudChip}>ASMIE {health?.asmie?.version || "v0.5.0"}</span>
               <span className={s.hudChip}>{isa}</span>
               <span className={s.hudChip}>{modelName}</span>
               <span className={s.hudChip}>
                 {lora ? `.asml LoRA: ${lora}` : "Base GGUF (LoRA slot ready)"}
               </span>
-              {health?.asmie?.aspx_prefix_cached && (
+              {(health?.asmie?.radix_cache?.enabled || health?.asmie?.aspx_prefix_cached) && (
                 <span className={s.hudChip} data-local="">
-                  ASPX 74.6× Cache
+                  {health?.asmie?.radix_cache?.enabled ? "Radix Cache 7.5×" : "ASPX 74.6× Cache"}
                 </span>
               )}
               {lastTokPerSec != null && (
                 <span className={s.hudChip} data-signal="">
                   {lastTokPerSec.toFixed(1)} tok/s
+                </span>
+              )}
+              {lastRadixHit != null && (
+                <span className={s.hudChip} data-local="">
+                  Radix Hit: {lastRadixHit} tok
+                </span>
+              )}
+              {lastSpecAccept != null && (
+                <span className={s.hudChip} data-local="">
+                  Spec Accept: {(lastSpecAccept * 100).toFixed(0)}%
                 </span>
               )}
               {embedderOnly && (
@@ -579,7 +605,7 @@ export default function AnalystPage() {
               <div className={s.welcome}>
                 <h1>Local Intelligence Workbench</h1>
                 <p>
-                  Multi-turn ReAct offensive-security analyst powered natively by ASMIE v0.4.0 with
+                  Multi-turn ReAct offensive-security analyst powered natively by ASMIE v0.5.0 with
                   RFC 8259 JSON-constrained tool planning, Int8+BM25 hybrid retrieval, prompt-injection
                   fencing, and hash-chained HMAC-SHA256 tool execution receipts. Zero external APIs.
                 </p>
@@ -594,8 +620,10 @@ export default function AnalystPage() {
             {messages.map((m, i) => (
               <div key={i} className={s.turn}>
                 <div className={s.turnHead} data-role={m.role}>
-                  <span>{m.role === "user" ? "Researcher" : "Boresight · ASMIE v0.4.0"}</span>
+                  <span>{m.role === "user" ? "Researcher" : "Boresight · ASMIE v0.5.0"}</span>
                   {m.tok_per_sec ? <span>· {m.tok_per_sec.toFixed(1)} tok/s</span> : null}
+                  {m.prefix_cache_tokens ? <span>· {m.prefix_cache_tokens} radix tok</span> : null}
+                  {m.spec_accept_rate ? <span>· {(m.spec_accept_rate * 100).toFixed(0)}% spec</span> : null}
                   {m.latency_ms ? <span>· {m.latency_ms} ms</span> : null}
                 </div>
 

@@ -35,7 +35,7 @@
   <circle cx="76" cy="70" r="3.6" fill="#5EC98B"/>
   <text x="94" y="74.5"
         font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
-        font-size="13" font-weight="700" letter-spacing="2.2" fill="#B8B09C">OFFENSIVE SECURITY INTELLIGENCE ENGINE · ASMIE v0.4.0</text>
+        font-size="13" font-weight="700" letter-spacing="2.2" fill="#B8B09C">OFFENSIVE SECURITY INTELLIGENCE ENGINE · ASMIE v0.5.0</text>
 
   <rect x="1004" y="50" width="204" height="38" rx="8" fill="#171612" stroke="#4D4839" stroke-width="1.2"/>
   <text x="1106" y="74" text-anchor="middle"
@@ -89,7 +89,7 @@
 
   <!-- Cell 4 -->
   <text x="950" y="500" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="30" font-weight="700" fill="#5EC98B">0 Cloud</text>
-  <text x="950" y="534" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="12.5" font-weight="500" fill="#918A77">ASMIE v0.4.0 · AVX2 · HMAC</text>
+  <text x="950" y="534" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="12.5" font-weight="500" fill="#918A77">ASMIE v0.5.0 · AVX2 · HMAC</text>
 
   <!-- MICRO FOOTER RAIL -->
   <text x="72" y="608" font-family="'JetBrains Mono','Noto Sans Mono','Noto Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="12.5" font-weight="500" letter-spacing="0.8" fill="#6B6557">github.com/xonoxitron/boresight</text>

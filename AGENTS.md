@@ -1,6 +1,6 @@
 # AGENTS.md: Boresight Engineering & Operational Contract
 
-This file defines the architectural invariants, directory boundaries, binary contracts, and required verification gates for autonomous coding and security agents working on **Boresight** (`v0.6.0`, `https://github.com/xonoxitron/boresight`).
+This file defines the architectural invariants, directory boundaries, binary contracts, and required verification gates for autonomous coding and security agents working on **Boresight** (`v0.7.0`, `https://github.com/xonoxitron/boresight`).
 
 ---
 
@@ -10,10 +10,11 @@ This file defines the architectural invariants, directory boundaries, binary con
    - Runtime surfaces (`boresight serve [--readonly]`, `boresight mcp-stdio`, `boresight search|hunt|enrich|ask|triage|add-doc|doctor|pack`, `BoresightKB`, and `frontend/dist/`) MUST make **zero outbound network requests** and open **zero outbound sockets**.
    - Never add Google Fonts, remote CDN stylesheets/scripts, or un-neutralized external image URLs to `frontend/`. Self-hosted WOFF2 fonts live under `frontend/public/fonts/`; program logos live under `data/logos/`.
    - External corpus syncs and verified model downloads are strictly confined to explicit offline setup/ingestion commands (`boresight models pull`, `boresight init`, `scripts/boresight_ingest.py`, `scripts/sync_corpus.sh`, `make sync`, `make sync-lateral`).
-2. **Mandatory HF Rust Tokenization & Optimal ASMIE v0.4.0 Calibration**:
-   - **NEVER** call `ctx.generate(str)` or `model.tokenize(str)` on `Qwen2.5-Coder-3B-Instruct` (151,936 vocab): ASMIE's built-in C linear-scan tokenizer takes `4,764.48 ms` (**7,444x slower**) and does not collapse ChatML special tokens.
-   - **ALWAYS** encode/decode via HuggingFace Rust `tokenizers` (`data/models/llm/qwen2.5-coder-3b-instruct.tokenizer.json`, `0.64 ms`, `<|im_start|>=151644`, `<|im_end|>=151645`) and invoke `ctx.generate_tokens(ids, stop_token_id=151645, ...)` / `ctx.eval_batch(ids, pos0)`.
-   - Pin optimal CPU defaults: `threads=min(6, max(1, cpu_count // 2))` (`6` on 6C/12T; 12T is slower due to HT contention), `kv_dtype="i8"`, `max_seq_len=4096`, `max_batch_tokens=64`, `kv_sink_len=4`, `use_mmap=True`, `zeroize_on_free=True`. Reserve `turboquant_kv=True` (`BORESIGHT_TURBOQUANT=1`) for `>16K` contexts. Keep `_FastJsonTokenTable` (`0.115 ms/tok`, `439.5x` faster than `AsmieGrammar.json`) and `_RadixPrefixCache` intact.
+2. **Native ASMIE v0.5.0 Acceleration & Calibration (`AsmieTokIndex`, `AsmieGrammarCache`, `AsmieRadixCache`, `SpecTree`)**:
+   - **NEVER** call `ctx.generate(str)` or `model.tokenize(str)` on `Qwen2.5-Coder-3B-Instruct` (151,936 vocab): ASMIE's legacy C linear-scan tokenizer is 7,444x slower and does not collapse ChatML special tokens.
+   - **PREFER** native `ASMIE_0.5` `AsmieTokIndex` (`77,599x` faster C99 BPE) wrapped by `_AsmieSpecialTokenSplitter` (ChatML/Qwen3/Llama3/Gemma3/Phi4 special-token pre-splitting + UTF-8-safe 60 KiB chunking for `ASMIE_TOK_IDX_MAX_INPUT=65536`), with `BORESIGHT_TOKENIZER_BACKEND=auto|asmie|hf` fallback to HuggingFace Rust `tokenizers`.
+   - **PREFER** native `AsmieGrammarCache` (`339x` faster XGrammar bitset + `.agrm` CRC32 disk cache + `ff_tokens` fast-forward), native `AsmieRadixCache` (passing `full_ids[:restore_cap]` where `restore_cap <= len(full_ids) - 1`), `generate_speculative_tree` (with explicit `on_token` stop-token interception), `repack_weights` (auto-disabled `<4 GiB` RAM), `FlashAttention-2`, `AdaptiveKvConfig` (auto at `max_seq_len >= 8192`), and `SamplerExt` (DRY/Top-NSigma/DoLa), always clearing `ctx.set_grammar_cache(None)` & `ctx.set_sampler_ext(None)` in `finally:` on pool recycle.
+   - Pin optimal CPU defaults: `threads=min(6, max(1, cpu_count // 2))`, `kv_dtype="i8"`, `max_seq_len=4096`, `max_batch_tokens=64`, `kv_sink_len=4`, `use_mmap=True`, `zeroize_on_free=True`. Keep `_FastJsonTokenTable` and `_RadixPrefixCache` intact as graceful v0.4 fallback.
    - Resolve the ASMIE shared library across Linux (`.so`), macOS (`.dylib`), and Windows (`.dll`) via `BORESIGHT_ASMIE_LIB` -> `ASMIE_LIB_PATH` -> `asmie/build/` -> `asmie/build/native/` -> system path.
 3. **SQLite WAL & FTS5 Write Contract (`db/schema.sql`)**:
    - All 6 external-content FTS5 tables (`reports_fts`, `sections_fts`, `techniques_fts`, `cves_fts`, `custom_docs_fts`, `bypasses_fts`) use `AFTER INSERT / DELETE / UPDATE` triggers.
@@ -42,15 +43,15 @@ This file defines the architectural invariants, directory boundaries, binary con
 
 | Path | Responsibility |
 | :--- | :--- |
-| `asmie/` | Git submodule pinned to `https://github.com/xonoxitron/asmie` (`v0.4.1`, `libasmie.so`, `asmie-cli`, `bindings/python/asmie.py`) |
-| `backend/boresight/config.py` | `BORESIGHT_*` env settings (incl. `BORESIGHT_READONLY`), verified model SHA-256s, embedder presets, `libasmie.so` path resolution |
+| `asmie/` | Git submodule pinned to `https://github.com/xonoxitron/asmie` (`v0.5.0`, `8a2906e`, `libasmie.so.0.5.0`, `asmie-cli`, `bindings/python/asmie.py`) |
+| `backend/boresight/config.py` | `BORESIGHT_*` env settings (incl. `BORESIGHT_READONLY`, `BORESIGHT_TOKENIZER_BACKEND`, `BORESIGHT_SPEC_TREE`, `BORESIGHT_MCP_PROFILE`), verified model SHA-256s, embedder presets, `libasmie.so` path resolution |
 | `backend/boresight/models.py` | Verified HF model registry (8 profiles: `full`, `default-3b`, `embedder-only`, `bge`, `all`, `edge`, `workstation-7b`, `reranker-minilm`), HTTP Range resume, atomic `.part` swap, strict SHA-256 verify |
-| `backend/boresight/cli.py` | `boresight` CLI (21 commands: `init`, `models`, `serve`, `mcp-stdio`, `search`, `hunt`, `enrich`, `diff`, `ask`, `triage`, `add-doc`, `doc`, `session`, `receipts`, `engagement`, `export`, `pack`, `backup`, `restore`, `doctor`, `completion`) |
-| `backend/boresight/sdk.py` | Zero-server in-process Python SDK (`BoresightKB` & `AsyncBoresightKB`, `readonly=True` safe, incl. `hunt_target()`, `enrich_findings()`, `semantic_map()`, `semantic_neighbors()`, `program_matrix()`, `cve_matrix()`) |
-| `backend/boresight/core/` | SQLite WAL DB (`db.py`), 18-class taxonomy (`taxonomy.py`), 18 defense tags (`defences.py`), CVE/OSV engine (`cves.py`), Chaos subdomains (`subdomains.py`), private notes (`custom_docs.py`), operator workflows (`workflows.py`: `hunt_target`, `enrich_findings`, `diff_findings`), ecosystem bridges (`ecosystem.py`), all 16 tools (`tools.py`) |
-| `backend/boresight/engine/` | ASMIE `ctypes` runtime + `ASPX` + `.asml` + precomputed-bitset JSON FSM + incremental streaming tool lexer + disconnect cancellation (`asmie_runtime.py`), ONNX INT8 embedders + Retrieval v4 + C99 AVX2/NEON Int8 SIMD + `entity_links` graph boost + RRF + 2D PCA `tanh` semantic map (`embeddings.py`), hash-chained `HMAC-SHA256` receipts (`receipts.py`), `/ask`, ReAct `/agent/run`, `/triage` + `finding_draft_md` (`agent.py`) |
-| `backend/boresight/api/` | Dual Stdio+HTTP MCP (`mcp.py`: 16 tools + 5 `boresight://*` resources), OpenAI `/v1/*` w/ streaming tool calling (`openai_compat.py`), Ollama `/api/*` w/ streaming tool calling (`ollama_compat.py`), Anthropic `/v1/messages` + `/count_tokens` w/ tool calling (`anthropic_compat.py`), REST v1 + `/hunt` + `/enrich` + `/export` + OpenAPI 3.1 (`v1.py`), 5-Lens Command Deck APIs (`atlas.py`) |
-| `backend/boresight/ingest/` | Resumable offline corpus syncers (`h1_csv.py`, `h1_details.py`, `h1_api.py`, `indexer.py`, `feeds.py`, `lateral.py`, `runner.py`) |
+| `backend/boresight/cli.py` | `boresight` CLI (22 commands: `init`, `models`, `serve`, `mcp-stdio`, `sync`, `search`, `hunt`, `enrich`, `diff`, `ask`, `triage`, `add-doc`, `doc`, `session`, `receipts`, `engagement`, `export`, `pack`, `backup`, `restore`, `doctor`, `completion`) |
+| `backend/boresight/sdk.py` | Zero-server in-process Python SDK (`BoresightKB` & `AsyncBoresightKB`, `readonly=True` safe, incl. `hunt_target()`, `enrich_findings()`, `profile_target()`, `correlate_attack_chain()`, `sync_status()`, `semantic_map()`, `semantic_neighbors()`, `program_matrix()`, `cve_matrix()`) |
+| `backend/boresight/core/` | SQLite WAL DB (`db.py`), 18-class taxonomy (`taxonomy.py`), 18 defense tags (`defences.py`), CVE/OSV engine (`cves.py`), Chaos subdomains (`subdomains.py`), private notes (`custom_docs.py`), operator workflows (`workflows.py`: `hunt_target`, `enrich_findings`, `diff_findings`, `profile_target`, `correlate_attack_chain`), ecosystem bridges (`ecosystem.py`), all 20 tools (`tools.py`) |
+| `backend/boresight/engine/` | Native ASMIE v0.5.0 `ctypes` runtime (`AsmieTokIndex`, `AsmieGrammarCache`, `AsmieRadixCache`, `SpecTree`, `AdaptiveKV`, `SamplerExt`, `.asml`, disconnect cancellation in `asmie_runtime.py`), ONNX INT8 embedders + Retrieval v4 + C99 AVX2/NEON Int8 SIMD + `entity_links` graph boost + RRF + 2D PCA `tanh` semantic map (`embeddings.py`), hash-chained `HMAC-SHA256` receipts (`receipts.py`), `/ask`, ReAct `/agent/run`, `/triage` + `finding_draft_md` (`agent.py`) |
+| `backend/boresight/api/` | Dual Stdio+HTTP MCP (`mcp.py`: 20 tools `--profile full|core` + 5 `boresight://*` resources), OpenAI `/v1/*` w/ streaming tool calling & `SamplerExt` (`openai_compat.py`), Ollama `/api/*` w/ streaming tool calling (`ollama_compat.py`), Anthropic `/v1/messages` + `/count_tokens` w/ tool calling (`anthropic_compat.py`), REST v1 + `/hunt` + `/enrich` + `/profile` + `/correlate` + `/export` + OpenAPI 3.1 (`v1.py`), 5-Lens Command Deck APIs (`atlas.py`) |
+| `backend/boresight/ingest/` | Resumable offline corpus syncers (`h1_csv.py`, `h1_details.py`, `h1_api.py`, `indexer.py`, `feeds.py`, `lateral.py`, `runner.py`) + opt-in incremental delta overlay sync (`delta_sync.py`) |
 | `backend/boresight/pipeline/` | 6x1T ONNX INT8 embedder builder (`embed_builder.py`), 5-track 0-leak trainsets (`trainset_builder.py`), `ARAG v1` & pack exporter/verifier + safe `.tar.gz`/`.zip` importer (`pack_exporter.py`), PEFT-to-`.asml` guide (`lora_guide.py`) |
 | `frontend/` | 100% offline Vite + React + TypeScript 5-Lens Optical Command Deck (`components/deck/`), Interactive Scanner Enricher (`/enrich`), Dark/Light Archival Vellum themes, bidirectional URL deep-linking, & Local Intelligence Workbench SPA |
 | `db/schema.sql` | Canonical SQLite WAL schema, 52 performance indexes, 6× external-content FTS5 tables & triggers, vector/receipt/ledger tables |
@@ -80,7 +81,7 @@ Run the relevant subset while iterating and the full battery before any release 
 # 1. Inspect available automation targets
 make help
 
-# 2. Build & verify ASMIE v0.4.0 submodule (.so/.dylib/.dll + 8/8 CTest), C99 SIMD kernel, and offline SPA
+# 2. Build & verify ASMIE v0.5.0 submodule (.so/.dylib/.dll + 10/10 CTest), C99 SIMD kernel, and offline SPA
 make asmie
 make native
 make frontend

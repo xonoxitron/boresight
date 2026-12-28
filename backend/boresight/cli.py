@@ -1,4 +1,4 @@
-"""Boresight CLI (`boresight init|models|serve|mcp-stdio|search|hunt|enrich|diff|ask|triage|export|add-doc|doc|session|receipts|engagement|pack|backup|restore|doctor|completion`)."""
+"""Boresight CLI (`boresight init|models|serve|mcp-stdio|sync|search|hunt|profile|enrich|diff|ask|triage|export|add-doc|doc|session|receipts|engagement|pack|backup|restore|doctor|completion`)."""
 
 from __future__ import annotations
 
@@ -32,6 +32,11 @@ _ENRICH_FORMAT_CHOICES: Tuple[str, ...] = (
     "metamorph",
     "bulkhead",
     "caplock",
+    "shearwall",
+    "trivy",
+    "semgrep",
+    "checkov",
+    "checksec",
 )
 _FAIL_ON_CHOICES: Tuple[str, ...] = ("none", "kev", "critical", "high", "medium", "low")
 _WATCH_EXTENSIONS: Tuple[str, ...] = (".jsonl", ".json", ".xml", ".sarif", ".yaml", ".yml")
@@ -646,12 +651,69 @@ def _cmd_mcp_stdio(args: argparse.Namespace) -> int:
     if getattr(args, "sandbox", False):
         os.environ["BORESIGHT_ASMIE_SANDBOX"] = "1"
         os.environ["BORESIGHT_SANDBOX"] = "1"
+    profile = str(getattr(args, "profile", None) or os.environ.get("BORESIGHT_MCP_PROFILE") or "full").strip().lower()
     with BoresightKB(
         db_path=args.db,
         state_db_path=getattr(args, "state_db", None),
         readonly=args.readonly,
     ) as kb:
-        return run_stdio_loop(kb.tools)
+        return run_stdio_loop(kb.tools, profile=profile)
+
+
+def _cmd_sync(args: argparse.Namespace) -> int:
+    """Opt-in incremental delta threat-intel sync (`boresight sync --delta --online`)."""
+    from .ingest.delta_sync import VALID_DELTA_FEEDS, run_delta_sync
+
+    settings = BoresightSettings.from_env(
+        db_path=args.db,
+        state_db_path=getattr(args, "state_db", None),
+    )
+    if not getattr(args, "delta", False):
+        sys.stderr.write(
+            "Error: specify --delta (`boresight sync --delta --online` or `--dry-run`). "
+            "For full corpus builds, run `bash scripts/sync_corpus.sh --full`.\n"
+        )
+        return 2
+
+    feeds_raw = getattr(args, "feeds", None) or ",".join(VALID_DELTA_FEEDS)
+    feeds = [f.strip().lower() for f in str(feeds_raw).split(",") if f.strip()]
+    try:
+        res = run_delta_sync(
+            settings.db_path,
+            state_db_path=settings.state_db_path,
+            online=bool(getattr(args, "online", False)),
+            feeds=feeds,
+            window_hours=int(getattr(args, "window_hours", 24)),
+            source_dir=getattr(args, "source_dir", None),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            settings=settings,
+        )
+    except PermissionError as exc:
+        sys.stderr.write(f"Offline Guard: {exc}\n")
+        return 2
+    except ValueError as exc:
+        sys.stderr.write(f"Invalid sync argument: {exc}\n")
+        return 2
+    except Exception as exc:
+        sys.stderr.write(f"Delta sync failed: {exc}\n")
+        return 1
+
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2, ensure_ascii=False, default=str))
+    else:
+        if res.get("dry_run"):
+            print(
+                f"[dry-run] Planned delta sync ({', '.join(res['feeds'])}, window={res['window_hours']}h, "
+                f"overlay={res['target_overlay_db']}, network_calls=0)"
+            )
+        else:
+            rcpt = res.get("receipt") or {}
+            print(
+                f"[boresight sync] mode={res['mode']} items={res['items_upserted']} "
+                f"(kev={res['kev_upserted']}, epss={res['epss_updated']}, nvd={res['nvd_upserted']}, osv={res['osv_upserted']}) "
+                f"sha256={str(res['delta_sha256'])[:16]} receipt={rcpt.get('receipt_id') or 'none'}"
+            )
+    return 0
 
 
 def _cmd_search(args: argparse.Namespace) -> int:
@@ -974,6 +1036,7 @@ def _cmd_enrich(args: argparse.Namespace) -> int:
                     fmt=args.format,
                     fail_on=args.fail_on,
                     epss_threshold_pct=args.epss_threshold,
+                    include_review=bool(getattr(args, "include_review", False)),
                     limit=args.limit,
                 )
             )
@@ -2133,7 +2196,7 @@ def _cmd_restore(args: argparse.Namespace) -> int:
 
 def _render_completion_script(shell: str) -> str:
     top_cmds = (
-        "models init serve mcp-stdio search hunt enrich diff ask triage export "
+        "models init serve mcp-stdio sync search hunt enrich diff ask triage export "
         "add-doc doc session receipts engagement pack backup restore doctor completion"
     )
     if shell == "bash":
@@ -2166,7 +2229,10 @@ _boresight_complete() {{
             COMPREPLY=( $(compgen -W "--host --port --uds --ssl-certfile --ssl-keyfile --ssl-ca-certs --trusted-proxies --db --state-db --readonly --sandbox --lora --lora-sha256 --threads --reload --log-level" -- "${{cur}}") )
             ;;
         mcp-stdio)
-            COMPREPLY=( $(compgen -W "--db --state-db --readonly --sandbox" -- "${{cur}}") )
+            COMPREPLY=( $(compgen -W "--db --state-db --readonly --sandbox --profile" -- "${{cur}}") )
+            ;;
+        sync)
+            COMPREPLY=( $(compgen -W "--delta --online --source-dir --since-hours --feeds --dry-run --db --state-db --json" -- "${{cur}}") )
             ;;
         search)
             COMPREPLY=( $(compgen -W "--db --state-db --scope --source --mode --rrf-k --alpha --topic --program --min-severity --status --limit --format" -- "${{cur}}") )
@@ -2175,7 +2241,7 @@ _boresight_complete() {{
             COMPREPLY=( $(compgen -W "--db --state-db --focus --tech --limit --with-llm --engagement --format --out" -- "${{cur}}") )
             ;;
         enrich)
-            COMPREPLY=( $(compgen -W "--db --state-db --format --fail-on --fail-on-new --baseline --epss-threshold --limit --watch --interval --once --engagement --output-format --md-out --json-out --sarif-out" -- "${{cur}}") )
+            COMPREPLY=( $(compgen -W "--db --state-db --format --fail-on --fail-on-new --include-review --baseline --epss-threshold --limit --watch --interval --once --engagement --output-format --md-out --json-out --sarif-out" -- "${{cur}}") )
             ;;
         diff)
             COMPREPLY=( $(compgen -W "--db --state-db --input-format --format --fail-on-new --fail-on --epss-threshold --limit --out" -- "${{cur}}") )
@@ -2268,6 +2334,7 @@ _boresight() {{
         'init:Guided 1-command bootstrap'
         'serve:Start the local FastAPI server'
         'mcp-stdio:Run Boresight MCP server over stdin/stdout'
+        'sync:Opt-in incremental threat-intel delta sync (KEV/EPSS/NVD/OSV)'
         'search:Run hybrid semantic + lexical search'
         'hunt:Generate an offline Target Attack Dossier'
         'enrich:Enrich scanner outputs or SBOMs offline'
@@ -2323,7 +2390,14 @@ _boresight() {{
                     ;;
                 mcp-stdio)
                     _arguments '--db[SQLite DB path]:file:_files' '--state-db[State DB path]:file:_files' \\
-                        '--readonly[Read-only DB mode]' '--sandbox[Enable ASMIE sandbox]'
+                        '--readonly[Read-only DB mode]' '--sandbox[Enable ASMIE sandbox]' \\
+                        '--profile[MCP tool profile]:profile:(full core)'
+                    ;;
+                sync)
+                    _arguments '--delta[Run incremental delta overlay sync]' '--online[Explicit opt-in for online feed fetch]' \\
+                        '--source-dir[Offline delta shuttle dir]:dir:_files -/' '--since-hours[Delta window hours]:hours:' \\
+                        '--feeds[Comma-separated feeds]:feeds:' '--dry-run[Plan without writing]' \\
+                        '--db[SQLite DB path]:file:_files' '--state-db[State DB path]:file:_files' '--json[JSON output]'
                     ;;
                 search)
                     _arguments '--db[SQLite DB path]:file:_files' '--state-db[State DB path]:file:_files' \\
@@ -2342,8 +2416,9 @@ _boresight() {{
                     ;;
                 enrich)
                     _arguments '--db[SQLite DB path]:file:_files' '--state-db[State DB path]:file:_files' \\
-                        '--format[Input format]:fmt:(auto nuclei burp sarif nmap sbom ebpf-sentinel metamorph)' \\
+                        '--format[Input format]:fmt:(auto nuclei burp sarif nmap sbom trivy semgrep checkov checksec shearwall bulkhead caplock ebpf-sentinel metamorph)' \\
                         '--fail-on[Policy fail threshold]:sev:(none kev critical high medium low)' \\
+                        '--include-review[Include SARIF kind=review findings in fail-on gate]' \\
                         '--baseline[Baseline scan file]:file:_files' '--fail-on-new[Fail on new findings]' \\
                         '--epss-threshold[EPSS threshold pct]:pct:' '--limit[Limit]:n:' \\
                         '--watch[Watch directory]:dir:_files -/' '--interval[Poll interval sec]:sec:' '--once[Single pass]' \\
@@ -2353,7 +2428,7 @@ _boresight() {{
                     ;;
                 diff)
                     _arguments '--db[SQLite DB path]:file:_files' '--state-db[State DB path]:file:_files' \\
-                        '--input-format[Input format]:fmt:(auto nuclei burp sarif nmap sbom ebpf-sentinel metamorph)' \\
+                        '--input-format[Input format]:fmt:(auto nuclei burp sarif nmap sbom trivy semgrep checkov checksec shearwall bulkhead caplock ebpf-sentinel metamorph)' \\
                         '--format[Output format]:fmt:(md json)' '--fail-on-new[Fail on regressions]' \\
                         '--fail-on[Policy threshold]:sev:(none kev critical high medium low)' \\
                         '--epss-threshold[EPSS threshold]:pct:' '--limit[Limit]:n:' '--out[Output file]:file:_files' \\
@@ -2459,6 +2534,7 @@ complete -c boresight -n "__fish_use_subcommand" -a "models" -d "List, verify, o
 complete -c boresight -n "__fish_use_subcommand" -a "init" -d "Guided 1-command bootstrap"
 complete -c boresight -n "__fish_use_subcommand" -a "serve" -d "Start local FastAPI server"
 complete -c boresight -n "__fish_use_subcommand" -a "mcp-stdio" -d "Run MCP server over stdio"
+complete -c boresight -n "__fish_use_subcommand" -a "sync" -d "Opt-in incremental threat-intel delta sync"
 complete -c boresight -n "__fish_use_subcommand" -a "search" -d "Run hybrid semantic + lexical search"
 complete -c boresight -n "__fish_use_subcommand" -a "hunt" -d "Generate offline Target Attack Dossier"
 complete -c boresight -n "__fish_use_subcommand" -a "enrich" -d "Enrich scanner or SBOM outputs offline"
@@ -2597,20 +2673,31 @@ def _run_doctor_checks(
     # 1. Offline mode
     _add("offline_mode", settings.offline, {"BORESIGHT_OFFLINE": settings.offline}, critical=False)
 
-    # 2. ASMIE shared library & CPU ISA (non-critical in --embedder-only mode)
+    # 2. ASMIE v0.5.0 shared library & CPU ISA (non-critical in --embedder-only mode)
     asmie_ok = False
-    asmie_detail: Dict[str, Any] = {"lib_path": str(settings.asmie_lib_path)}
+    asmie_v5_ready = False
+    asmie_detail: Dict[str, Any] = {"lib_path": str(settings.asmie_lib_path), "version": "0.5.0"}
     try:
         rt = AsmieRuntime(settings)
         info = rt.health_info()
         cpu = info.get("cpu", {})
+        asmie_v5_ready = bool(info.get("v5_accel_ready"))
         asmie_ok = settings.asmie_lib_path.exists() and "error" not in cpu
-        asmie_detail.update({"cpu": cpu, "threads": settings.threads, "kv_dtype": settings.kv_dtype})
+        asmie_detail.update({
+            "version": info.get("version", "0.5.0"),
+            "v5_accel_ready": asmie_v5_ready,
+            "accel_backend": info.get("accel_backend"),
+            "tokenizer_backend": info.get("tokenizer_backend"),
+            "grammar_backend": info.get("grammar_backend"),
+            "cpu": cpu,
+            "threads": settings.threads,
+            "kv_dtype": settings.kv_dtype,
+        })
     except Exception as exc:
         asmie_detail["error"] = str(exc)
-    _add("asmie_v0.4.0", asmie_ok, asmie_detail, critical=not embedder_only)
+    _add("asmie_runtime", asmie_ok, asmie_detail, critical=not embedder_only)
 
-    # 3. LLM GGUF + SHA-256 + HF Rust Tokenizer (non-critical in --embedder-only mode)
+    # 3. LLM GGUF + SHA-256 + Tokenizer (HF Rust optional when ASMIE v0.5.0 TokIndex is ready)
     llm_exists = settings.llm_model_path.exists()
     llm_detail: Dict[str, Any] = {
         "path": str(settings.llm_model_path),
@@ -2627,7 +2714,10 @@ def _run_doctor_checks(
     _add("llm_gguf", llm_ok, llm_detail, critical=not embedder_only)
 
     tok_ok = False
-    tok_detail: Dict[str, Any] = {"path": str(settings.llm_tokenizer_path)}
+    tok_detail: Dict[str, Any] = {
+        "path": str(settings.llm_tokenizer_path),
+        "asmie_tok_index_available": asmie_v5_ready,
+    }
     if settings.llm_tokenizer_path.exists():
         try:
             from tokenizers import Tokenizer
@@ -2640,7 +2730,10 @@ def _run_doctor_checks(
             tok_detail["chatml_specials_ok"] = tok_ok
         except Exception as exc:
             tok_detail["error"] = str(exc)
-    _add("llm_hf_tokenizer", tok_ok, tok_detail, critical=not embedder_only)
+    elif asmie_v5_ready and str(getattr(settings, "tokenizer_backend", "auto")).lower() != "hf":
+        tok_ok = True
+        tok_detail["mode"] = "asmie_tok_index_embedded_gguf"
+    _add("llm_tokenizer", tok_ok, tok_detail, critical=not embedder_only)
 
     # 4. ONNX INT8 Embedder + SHA-256 + smoke encode
     emb = OnnxEmbedder(settings.embedder_dir, threads=min(4, settings.threads))
@@ -2780,7 +2873,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--db", default=None)
     sp.add_argument("--state-db", default=None, help="Optional separate SQLite state DB path for sessions/receipts/engagements (BORESIGHT_STATE_DB)")
     sp.add_argument("--readonly", action="store_true", help="Open SQLite DB in read-only mode (also via BORESIGHT_READONLY=1)")
-    sp.add_argument("--sandbox", action="store_true", help="Enable ASMIE v0.4.0 kernel sandbox mode (BORESIGHT_ASMIE_SANDBOX=1)")
+    sp.add_argument("--sandbox", action="store_true", help="Enable ASMIE v0.5.0 kernel sandbox mode (BORESIGHT_ASMIE_SANDBOX=1)")
     sp.add_argument("--lora", default=None, help="Optional .asml LoRA adapter path")
     sp.add_argument("--lora-sha256", default=None)
     sp.add_argument("--threads", type=int, default=None)
@@ -2793,8 +2886,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--db", default=None)
     sp.add_argument("--state-db", default=None, help="Optional separate SQLite state DB path (BORESIGHT_STATE_DB)")
     sp.add_argument("--readonly", action="store_true")
-    sp.add_argument("--sandbox", action="store_true", help="Enable ASMIE v0.4.0 kernel sandbox mode")
+    sp.add_argument("--sandbox", action="store_true", help="Enable ASMIE v0.5.0 kernel sandbox mode")
+    sp.add_argument("--profile", default=None, choices=["core", "full"], help="MCP tool budget profile: core (10 tools) or full (20 tools, default)")
     sp.set_defaults(func=_cmd_mcp_stdio)
+
+    # sync (opt-in incremental delta sync; strictly fails closed unless --online / --source-dir / --dry-run)
+    sp = sub.add_parser("sync", help="Opt-in incremental threat-intel delta sync (preserves BORESIGHT_OFFLINE=1 default)")
+    sp.add_argument("--delta", action="store_true", help="Run incremental 24h/7d delta overlay sync (KEV/EPSS/NVD/OSV)")
+    sp.add_argument("--online", action="store_true", help="Explicitly opt in to outbound HTTPS delta downloads (offline by default)")
+    sp.add_argument("--feeds", default="kev,epss,nvd,osv", help="Comma-separated delta feeds: kev,epss,nvd,osv")
+    sp.add_argument("--window-hours", type=int, default=24, help="Lookback window in hours for delta queries (default: 24)")
+    sp.add_argument("--source-dir", default=None, help="Optional local fixture/shuttle directory for air-gapped delta import")
+    sp.add_argument("--db", default=None)
+    sp.add_argument("--state-db", default=None, help="Writable overlay DB path (never mutates read-only base pack)")
+    sp.add_argument("--dry-run", action="store_true", help="Preview planned delta endpoints without network I/O")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=_cmd_sync)
 
     # search
     sp = sub.add_parser("search", help="Run hybrid semantic + lexical search against the local KB")
@@ -2829,12 +2936,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=_cmd_hunt)
 
     # enrich
-    sp = sub.add_parser("enrich", help="Enrich Nuclei JSONL, Burp XML, SARIF 2.1.0, Nmap XML, SBOM, eBPF-Sentinel, Metamorph, Bulkhead, or Caplock offline")
+    sp = sub.add_parser("enrich", help="Enrich Nuclei, Burp, SARIF 2.1.0, Nmap, SBOM, Trivy, Semgrep, Checkov, Checksec, Shearwall, Bulkhead, Caplock, eBPF-Sentinel, or Metamorph offline")
     sp.add_argument("file", nargs="?", default=None, help="Path to scanner output or SBOM file (use '-' for stdin; omit when using --watch)")
     sp.add_argument("--db", default=None)
     sp.add_argument("--state-db", default=None)
     sp.add_argument("--format", default="auto", choices=list(_ENRICH_FORMAT_CHOICES))
     sp.add_argument("--fail-on", default="none", choices=list(_FAIL_ON_CHOICES))
+    sp.add_argument("--include-review", action="store_true", help="Include SARIF kind='review' (ManualVerify) items in severity/CI policy evaluation")
     sp.add_argument("--baseline", default=None, help="Optional baseline scanner file or enriched JSON snapshot to diff against")
     sp.add_argument("--fail-on-new", action="store_true", help="Exit 2 on net-new or escalated regressions vs --baseline")
     sp.add_argument("--epss-threshold", type=float, default=50.0)
@@ -2865,7 +2973,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=_cmd_diff)
 
     # ask
-    sp = sub.add_parser("ask", help="Ask the 100%% local ASMIE v0.4.0 security analyst (pass '-' to read from stdin)")
+    sp = sub.add_parser("ask", help="Ask the 100%% local ASMIE v0.5.0 security analyst (pass '-' to read from stdin)")
     sp.add_argument("question", help="Security question text, or '-' to read from stdin")
     sp.add_argument("--db", default=None)
     sp.add_argument("--state-db", default=None)
@@ -3161,7 +3269,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_rs.set_defaults(func=_cmd_restore)
 
     # doctor
-    sp = sub.add_parser("doctor", help="Verify ASMIE v0.4.0, model SHA-256, ONNX embedder, SQLite & FTS5")
+    sp = sub.add_parser("doctor", help="Verify ASMIE v0.5.0, model SHA-256, ONNX embedder, SQLite & FTS5")
     sp.add_argument("--db", default=None)
     sp.add_argument("--fast", action="store_true", help="Skip full 1.86 GiB GGUF SHA-256 hashing")
     sp.add_argument("--embedder-only", action="store_true", help="Pass when ONNX embedder + SQLite/FTS5 are healthy without LLM GGUF")

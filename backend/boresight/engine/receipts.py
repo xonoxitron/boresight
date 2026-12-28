@@ -1,6 +1,6 @@
 """Tamper-evident hash-chained HMAC-SHA256 tool execution receipts with keyring rotation.
 
-Uses ASMIE v0.4.0 `sha256_hex` / `hmac_sha256` when `libasmie.so` is loaded,
+Uses ASMIE v0.5.0 `sha256_hex` / `hmac_sha256` when `libasmie.so` is loaded,
 falling back seamlessly to identical stdlib `hashlib` / `hmac` (RFC 2104).
 
 Security invariants (P1-09 & SEC-P1-04):
@@ -28,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import sys
@@ -45,6 +46,8 @@ else:
 
 if TYPE_CHECKING:
     from ..core.db import Database
+
+logger = logging.getLogger(__name__)
 
 GLOBAL_SESSION_SENTINEL = "__global__"
 GENESIS_HMAC = "GENESIS"
@@ -82,7 +85,8 @@ def _try_asmie_module(settings: Any = None) -> Any:
 
             asmie.load_library(cfg.asmie_lib_path)
             _ASMIE_MOD = asmie
-    except Exception:
+    except (ImportError, OSError, AttributeError, RuntimeError) as exc:
+        logger.debug("ASMIE native crypto module unavailable; using stdlib hashlib/hmac: %s", exc)
         _ASMIE_MOD = None
     return _ASMIE_MOD
 
@@ -92,8 +96,8 @@ def sha256_hex(data: bytes, settings: Any = None) -> str:
     if mod is not None:
         try:
             return str(mod.sha256_hex(data))
-        except Exception:
-            pass
+        except (OSError, AttributeError, TypeError, ValueError, RuntimeError) as exc:
+            logger.debug("ASMIE sha256_hex fallback to stdlib hashlib: %s", exc)
     return hashlib.sha256(data).hexdigest()
 
 
@@ -105,8 +109,8 @@ def hmac_sha256_hex(key: bytes, data: bytes, settings: Any = None) -> str:
             if isinstance(raw, (bytes, bytearray)):
                 return raw.hex()
             return str(raw)
-        except Exception:
-            pass
+        except (OSError, AttributeError, TypeError, ValueError, RuntimeError) as exc:
+            logger.debug("ASMIE hmac_sha256 fallback to stdlib hmac: %s", exc)
     return hmac.new(key, data, hashlib.sha256).hexdigest()
 
 
@@ -281,8 +285,8 @@ def _read_keyring_from_disk(kp: Path, kr_path: Path) -> Tuple[Optional[str], Dic
             cand_active = doc.get("active_kid") if isinstance(doc, dict) else None
             if isinstance(cand_active, str) and cand_active in keys:
                 active_kid = cand_active
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            logger.warning("Failed to parse receipt keyring %s; falling back to legacy key: %s", kr_path, exc)
 
     legacy_raw = _read_raw_key_with_retry(kp) if kp.exists() else None
     if legacy_raw is not None:
@@ -384,8 +388,8 @@ def rotate_key(
                 loaded = json.loads(kr_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict) and isinstance(loaded.get("keys"), dict):
                     existing_doc = loaded
-            except Exception:
-                pass
+            except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+                logger.warning("Corrupt receipt keyring %s during rotation; re-initializing: %s", kr_path, exc)
 
         keys_meta: Dict[str, Dict[str, Any]] = dict(existing_doc.get("keys") or {})
         prev_active = existing_doc.get("active_kid")

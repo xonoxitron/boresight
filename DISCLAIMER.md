@@ -3,7 +3,7 @@
 **Read this before using Boresight against any target, program, or production environment.**
 
 **Boresight** is a 100% local offensive-security intelligence engine, radial vulnerability
-atlas, and corpus retrieval toolkit built on **ASMIE v0.4.0**. It is distributed exclusively
+atlas, and corpus retrieval toolkit built on **ASMIE v0.5.0**. It is distributed exclusively
 for **lawful, authorized security testing, bug-bounty research, defensive engineering, and
 educational analysis**.
 

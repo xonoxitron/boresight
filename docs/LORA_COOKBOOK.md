@@ -1,6 +1,6 @@
 # Boresight LoRA Fine-Tuning & ASMIE `.asml` Hot-Swap Cookbook (`v0.6.0`)
 
-This cookbook walks end-to-end from Boresight's **5-track, 61,572-record, zero-drift / `0.00%`-leakage ML trainset** to a fine-tuned domain LoRA adapter exported into ASMIE `v0.4.0`'s cryptographic **`.asml`** format and hot-swapped live at **`1.32 us/op`** with zero base-model copies.
+This cookbook walks end-to-end from Boresight's **5-track, 61,572-record, zero-drift / `0.00%`-leakage ML trainset** to a fine-tuned domain LoRA adapter exported into ASMIE `v0.5.0`'s cryptographic **`.asml`** format and hot-swapped live at **`1.32 us/op`** with zero base-model copies.
 
 ---
 
@@ -33,7 +33,7 @@ BORESIGHT_OFFLINE=1 .venv/bin/python examples/08_trainset_and_lora/01_inspect_an
 | **24 GB** (RTX 3090 / 4090 / L4) | bf16 LoRA (no 4-bit quantization loss) | `16` (`q,k,v,o,gate,up,down`) | `4 x 4` | `4096` | ~45 min |
 | **48+ GB** (A6000 / A100 / H100) | bf16 LoRA + FlashAttention-2 | `32` (all linear projections) | `8 x 2` | `4096` | ~20 min |
 
-> **Target-module note for ASMIE `.asml` export**: ASMIE `v0.4.0` applies zero-malloc LoRA deltas cleanly to attention projections (`q_proj`, `k_proj`, `v_proj`, `o_proj`). Start with `r=16, lora_alpha=32, target_modules=["q_proj", "k_proj", "v_proj", "o_proj"]` for compact adapters (`~8-18 MiB` `.asml`) and fast CPU hot-swap.
+> **Target-module note for ASMIE `.asml` export**: ASMIE `v0.5.0` applies zero-malloc LoRA deltas cleanly to attention projections (`q_proj`, `k_proj`, `v_proj`, `o_proj`). Start with `r=16, lora_alpha=32, target_modules=["q_proj", "k_proj", "v_proj", "o_proj"]` for compact adapters (`~8-18 MiB` `.asml`) and fast CPU hot-swap.
 
 ---
 
@@ -133,7 +133,7 @@ After SFT converges, run 1 epoch of low-LR DPO (`beta=0.1`, `lr=5e-6`) on `data/
 
 ## 5. Export PEFT Adapter to Cryptographic ASMIE `.asml`
 
-Convert the trained HuggingFace PEFT adapter (`adapter_config.json` + `adapter_model.safetensors`) directly into ASMIE `v0.4.0`'s binary `.asml` format and capture its SHA-256 digest:
+Convert the trained HuggingFace PEFT adapter (`adapter_config.json` + `adapter_model.safetensors`) directly into ASMIE `v0.5.0`'s binary `.asml` format and capture its SHA-256 digest:
 
 ```bash
 .venv/bin/python asmie/tools/convert_to_asmie.py \

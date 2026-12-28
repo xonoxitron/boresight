@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""08.4 / End-to-End ASMIE v0.4.0 `.asml` LoRA Synthesis & Hot-Swap Live Demo.
+"""08.4 / End-to-End ASMIE v0.5.0 `.asml` LoRA Synthesis & Hot-Swap Live Demo.
 
 100% runnable right now on CPU! Demonstrates the entire PEFT -> `.asml` -> bare-metal
 hot-swap lifecycle without mutating `data/`:
   1. Synthesizes a real SHA-256-verified `.asml` LoRA adapter into `/tmp/boresight-example-lora/`
      via `data/trainset/train_lora_to_asml.py --synthesize-smoke-asml`
      (which invokes `asmie/tools/convert_to_asmie.py ... --export-lora ... --sha256`)
-  2. Loads ASMIE v0.4.0 (`libasmie.{so,dylib,dll}`), `Qwen2.5-Coder-3B-Instruct Q4_0`, and HF Rust `tokenizers`
+  2. Loads ASMIE v0.5.0 (`libasmie.{so,dylib,dll}`), `Qwen2.5-Coder-3B-Instruct Q4_0`, and HF Rust `tokenizers`
      (`qwen2.5-coder-3b-instruct.tokenizer.json`) with `threads=6, kv_dtype="i8"`
   3. Loads the `.asml` adapter with cryptographic SHA-256 verification (`AsmieLora(..., expected_sha256=...)`)
   4. Benchmarks zero-malloc `ctx.attach_lora(lora)` / `ctx.detach_lora()` microsecond swap latency
@@ -66,7 +66,7 @@ def format_chatml(system_msg: str, user_msg: str) -> str:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Live ASMIE v0.4.0 .asml LoRA hot-swap demo")
+    ap = argparse.ArgumentParser(description="Live ASMIE v0.5.0 .asml LoRA hot-swap demo")
     ap.add_argument("--swap-iters", type=int, default=5000, help="attach/detach benchmark cycles")
     ap.add_argument("--max-tokens", type=int, default=40, help="Max tokens per live generation")
     ap.add_argument("--keep-tmp", action="store_true", help="Keep synthesized .asml in /tmp")
@@ -75,7 +75,7 @@ def main() -> int:
     tmp_dir = Path(tempfile.mkdtemp(prefix="boresight-example-lora-"))
     asml_path = tmp_dir / "smoke_r4_wq_wv.asml"
 
-    print("=== Boresight ASMIE v0.4.0 `.asml` LoRA Hot-Swap Live Demo ===")
+    print("=== Boresight ASMIE v0.5.0 `.asml` LoRA Hot-Swap Live Demo ===")
     print(f"Temp workspace : {tmp_dir}")
 
     try:
@@ -101,7 +101,7 @@ def main() -> int:
         digest = sha256_file(asml_path)
         print(f"      Synthesized in {(time.perf_counter() - t_syn0):.2f}s | bytes={asml_path.stat().st_size:,}")
 
-        # 2. Load ASMIE v0.4.0 + Qwen2.5-Coder-3B-Instruct Q4_0 + HF Rust tokenizer
+        # 2. Load ASMIE v0.5.0 + Qwen2.5-Coder-3B-Instruct Q4_0 + HF Rust tokenizer
         print(f"\n[2/5] Loading {ASMIE_LIB.name} + Qwen2.5-Coder-3B-Instruct Q4_0 + HF Rust tokenizer...")
         os.environ["ASMIE_LIB_PATH"] = str(ASMIE_LIB)
         if str(ASMIE_PY_DIR) not in sys.path:

@@ -1,10 +1,10 @@
-# 09: Bare-Metal ASMIE v0.4.0 & Offline ONNX Embedder Recipes
+# 09: Bare-Metal ASMIE v0.5.0 & Offline ONNX Embedder Recipes
 
 > Talk straight to **`asmie/build/libasmie.so`** (`ISO C99` + hand-tuned `x86_64-avx2-fma` assembly), **HF Rust `tokenizers`**, and **offline INT8 ONNX embedders** - zero HTTP servers, zero Python inference frameworks, zero network calls.
 
 ---
 
-## Mandatory Qwen2.5 / ASMIE v0.4.0 Operating Rules
+## Mandatory Qwen2.5 / ASMIE v0.5.0 Operating Rules
 
 Empirically calibrated on `data/models/llm/qwen2.5-coder-3b-instruct-q4_0.gguf` (36 layers, 2048 hidden, 151,936 vocab):
 
@@ -52,7 +52,7 @@ Empirically calibrated on `data/models/llm/qwen2.5-coder-3b-instruct-q4_0.gguf` 
 
 ## Bare-Metal C / C++ Integration Recipe (`asmie/include/asmie/asmie.h`)
 
-To embed ASMIE v0.4.0 directly in a C or C++ service linking against `asmie/build/libasmie.so`:
+To embed ASMIE v0.5.0 directly in a C or C++ service linking against `asmie/build/libasmie.so`:
 
 ```c
 #include <stdio.h>

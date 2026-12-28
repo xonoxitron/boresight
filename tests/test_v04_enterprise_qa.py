@@ -733,7 +733,7 @@ def test_v04_protocol_parity_errors_404_and_mcp_2025_06_18(tmp_path: Path) -> No
         assert sid and r_init.headers.get("mcp-protocol-version") == "2025-06-18"
         assert "completions" in r_init.json()["result"]["capabilities"]
 
-        # outputSchema present on all 16/16 tools
+        # outputSchema present on all 20/20 tools
         r_tools = client.post(
             "/api/mcp",
             headers={"Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-06-18"},
@@ -741,7 +741,7 @@ def test_v04_protocol_parity_errors_404_and_mcp_2025_06_18(tmp_path: Path) -> No
         )
         assert r_tools.status_code == 200
         tools_list = r_tools.json()["result"]["tools"]
-        assert len(tools_list) == 16
+        assert len(tools_list) == 20
         assert all(isinstance(t.get("outputSchema"), dict) and t["outputSchema"].get("type") == "object" for t in tools_list)
 
         # SSE streaming with _meta.progressToken emits notifications/progress on hunt

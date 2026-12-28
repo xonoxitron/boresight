@@ -12,7 +12,7 @@ Runs 100% locally directly against `BoresightKB(readonly=True)` (zero HTTP serve
       * `OWASP-WSTG` structured verification test cases
       * `SigmaHQ` SIEM detection rules
       * `CISA KEV` & `Nuclei` version-aware CVE checks
-  - Optional `--with-llm` synthesizes an executive Purple-Team Brief via local ASMIE v0.4.0
+  - Optional `--with-llm` synthesizes an executive Purple-Team Brief via local ASMIE v0.5.0
     (with all corpus excerpts strictly fenced inside `<untrusted_report_content>`).
 
 Run:
@@ -229,7 +229,7 @@ def format_tabletop_markdown(
             "",
             "---",
             "",
-            "## 3. EXECUTIVE PURPLE-TEAM BRIEF (Local ASMIE v0.4.0 Synthesis)",
+            "## 3. EXECUTIVE PURPLE-TEAM BRIEF (Local ASMIE v0.5.0 Synthesis)",
             "",
             exec_brief.strip(),
         ])
@@ -279,7 +279,7 @@ def synthesize_executive_brief(
     try:
         if not llm.available:
             raise RuntimeError("Local ASMIE LLM model files are not available.")
-        print("\n==> Synthesizing Executive Brief locally via ASMIE v0.4.0...")
+        print("\n==> Synthesizing Executive Brief locally via ASMIE v0.5.0...")
         gen = llm.generate_sync(messages, max_tokens=max_tokens, temperature=0.15, use_prefix_cache=True)
         cites = extract_citations(gen.text)
         print(
@@ -297,7 +297,7 @@ def main() -> int:
     parser.add_argument("--feature", default="webhook URL configuration")
     parser.add_argument("--program", default="Shopify", help="Optional reference HackerOne program")
     parser.add_argument("--tech", default="apache 2.4.49,grafana 8.3.0", help="Comma-separated stack technologies for CVE/KEV checks")
-    parser.add_argument("--with-llm", action="store_true", help="Synthesize final Executive Brief using local ASMIE v0.4.0")
+    parser.add_argument("--with-llm", action="store_true", help="Synthesize final Executive Brief using local ASMIE v0.5.0")
     parser.add_argument("--max-tokens", type=int, default=180, help="Max tokens when --with-llm is set")
     parser.add_argument("--out-md", default=None, help="Optional path to save Markdown tabletop dossier")
     args = parser.parse_args()

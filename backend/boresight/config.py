@@ -611,6 +611,17 @@ class BoresightSettings:
     audit_sink: Optional[str] = None
     work_dir: Optional[Path] = None
     dev_cors: bool = False
+    # ASMIE v0.5.0 acceleration & MCP profile settings
+    tokenizer_backend: str = "auto"
+    spec_tree_mode: str = "auto"
+    spec_draft_len: int = 5
+    spec_tree_width: int = 16
+    repack_weights: bool = True
+    flash_attn_v2: bool = True
+    adaptive_kv: str = "auto"
+    prefix_cache_max_bytes: int = 256 * 1024 * 1024
+    dry_multiplier: float = 0.8
+    mcp_profile: str = "full"
 
     def __post_init__(self) -> None:
         if self.receipt_key_path is None:
@@ -771,6 +782,25 @@ class BoresightSettings:
         work_dir = Path(raw_work_dir).expanduser().resolve() if raw_work_dir else None
         dev_cors = _parse_bool(os.environ.get("BORESIGHT_DEV_CORS"), False)
 
+        tok_backend = (os.environ.get("BORESIGHT_TOKENIZER_BACKEND") or "auto").strip().lower()
+        if tok_backend not in ("auto", "asmie", "hf"):
+            tok_backend = "auto"
+        spec_tree_mode = (os.environ.get("BORESIGHT_SPEC_TREE") or "auto").strip().lower()
+        if spec_tree_mode not in ("auto", "on", "off"):
+            spec_tree_mode = "auto"
+        spec_draft_len = max(1, min(16, _parse_int(os.environ.get("BORESIGHT_SPEC_DRAFT_LEN"), 5)))
+        spec_tree_width = max(1, min(16, _parse_int(os.environ.get("BORESIGHT_SPEC_TREE_WIDTH"), 16)))
+        repack_weights = _parse_bool(os.environ.get("BORESIGHT_REPACK_WEIGHTS"), True)
+        flash_attn_v2 = _parse_bool(os.environ.get("BORESIGHT_FLASH_ATTN_V2"), True)
+        adaptive_kv = (os.environ.get("BORESIGHT_ADAPTIVE_KV") or "auto").strip().lower()
+        if adaptive_kv not in ("auto", "on", "off"):
+            adaptive_kv = "auto"
+        prefix_cache_max_mb = max(16, _parse_int(os.environ.get("BORESIGHT_PREFIX_CACHE_MAX_MB"), 256))
+        dry_multiplier = max(0.0, min(4.0, _parse_float(os.environ.get("BORESIGHT_DRY_MULTIPLIER"), 0.8)))
+        mcp_profile = (os.environ.get("BORESIGHT_MCP_PROFILE") or "full").strip().lower()
+        if mcp_profile not in ("core", "full"):
+            mcp_profile = "full"
+
         return cls(
             root_dir=root,
             db_path=resolved_db,
@@ -828,6 +858,16 @@ class BoresightSettings:
             audit_sink=audit_sink,
             work_dir=work_dir,
             dev_cors=dev_cors,
+            tokenizer_backend=tok_backend,
+            spec_tree_mode=spec_tree_mode,
+            spec_draft_len=spec_draft_len,
+            spec_tree_width=spec_tree_width,
+            repack_weights=repack_weights,
+            flash_attn_v2=flash_attn_v2,
+            adaptive_kv=adaptive_kv,
+            prefix_cache_max_bytes=prefix_cache_max_mb * 1024 * 1024,
+            dry_multiplier=dry_multiplier,
+            mcp_profile=mcp_profile,
         )
 
 

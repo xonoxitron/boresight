@@ -22,7 +22,7 @@ export BORESIGHT_OFFLINE=1
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy || true
 
 BUILD_DOCKER=0
-IMAGE_TAG="boresight:0.6.0-local"
+IMAGE_TAG="boresight:0.7.0-local"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in

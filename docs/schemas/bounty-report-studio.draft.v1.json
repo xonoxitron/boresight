@@ -119,6 +119,30 @@
         }
       }
     },
+    "bounty_report_studio_report": {
+      "type": "object",
+      "description": "Direct BountyReportStudioFinding payload conforming to bounty-report-studio/schema/report.schema.json",
+      "required": ["title", "programId", "vector", "tldr", "cvss", "steps"],
+      "properties": {
+        "dateUtc": { "type": "string" },
+        "programId": { "type": "string" },
+        "program": { "type": "string" },
+        "vector": { "type": "string" },
+        "cwe": { "type": "string" },
+        "cve": { "type": "string" },
+        "title": { "type": "string", "minLength": 10 },
+        "tldr": { "type": "string" },
+        "businessImpact": { "type": "string" },
+        "steps": { "type": "array", "items": { "type": "string" } },
+        "remediationImmediate": { "type": "string" },
+        "remediationArch": { "type": "string" },
+        "cvss": {
+          "type": "object",
+          "required": ["AV", "AC", "PR", "UI", "S", "C", "I", "A"]
+        },
+        "attest": { "type": "object" }
+      }
+    },
     "markdown": {
       "type": "string",
       "minLength": 1

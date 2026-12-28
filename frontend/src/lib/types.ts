@@ -454,6 +454,8 @@ export type AgentMessageRecord = {
   tokens?: number;
   latency_ms?: number | null;
   tok_per_sec?: number | null;
+  prefix_cache_tokens?: number | null;
+  spec_accept_rate?: number | null;
   created_at?: string;
   steps?: AgentToolStep[];
 };
@@ -474,12 +476,44 @@ export type SystemHealth = {
     available: boolean;
     version?: string;
     isa?: string;
+    accel_backend?: string;
+    v5_accel_ready?: boolean;
     threads?: number;
     kv_dtype?: string;
     pool_size?: number;
     model_id?: string;
     model_loaded?: boolean;
     aspx_prefix_cached?: boolean;
+    repack_weights?: boolean;
+    flash_attn_v2?: boolean;
+    adaptive_kv?: boolean;
+    tokenizer_backend?: string;
+    grammar_backend?: string;
+    radix_cache?: {
+      enabled: boolean;
+      entries: number;
+      bytes_used: number;
+      max_bytes: number;
+      hits: number;
+      misses: number;
+      hit_rate: number;
+      prefix_hit_tokens: number;
+      insert_skips?: number;
+    };
+    spec_tree?: {
+      enabled: boolean;
+      mode?: string;
+      draft_len?: number;
+      tree_width?: number;
+      runs: number;
+      drafted: number;
+      accepted: number;
+      accept_rate: number;
+    };
+    sampler_ext?: {
+      supported: boolean;
+      default_dry_multiplier?: number;
+    };
     lora_id?: string | null;
     lora_path?: string | null;
     sandbox_layers?: string[];

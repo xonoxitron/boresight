@@ -38,7 +38,7 @@ jobs:
       # upload SARIF 2.1.0 to Code Scanning, and gate on active CISA KEV hits
       - name: Enrich SBOM offline with Boresight
         id: boresight
-        uses: xonoxitron/boresight@020495e417b6f7cb509b69fbe536e6d341427235 # v0.6.0
+        uses: xonoxitron/boresight@a79bfba205b842b6ef5a45cc6d25f384e01c8b02 # v0.7.0
         with:
           input-file: "sbom.cdx.json"
           format: "sbom"

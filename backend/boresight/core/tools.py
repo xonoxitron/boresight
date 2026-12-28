@@ -1,4 +1,4 @@
-"""All 16 Boresight tools (11 HexBrainAI-parity + 3 vector/custom-doc + 2 hunt/enrich workflows).
+"""All 20 Boresight tools (11 HexBrainAI-parity + 3 vector/custom-doc + 2 hunt/enrich + 4 v0.7 defensive intel).
 
 Every tool exposes canonical `boresight_*` names and transparently resolves
 `hexbrain_*` and unprefixed aliases. All tools operate 100% offline.
@@ -7,12 +7,13 @@ Every tool exposes canonical `boresight_*` names and transparently resolves
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, FrozenSet, List, Optional
 
 from .. import APP_NAME
 from ..engine.receipts import record_receipt
@@ -25,6 +26,8 @@ from .taxonomy import CLASSES, MENTION_BY_ID, OTHER, SEVERITIES, STATUSES, class
 
 if TYPE_CHECKING:
     from ..engine.embeddings import HybridSearchEngine
+
+logger = logging.getLogger("boresight.tools")
 
 
 class ToolError(Exception):
@@ -1220,8 +1223,8 @@ def _h_plan_tests(rt: ToolRuntime, a: Dict[str, Any]) -> Dict[str, Any]:
             rid = int(h["id"])
             if rid not in best:
                 best[rid] = {"rank": float(h["rank"]), "text": h["text"], "heading": h["heading"]}
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("plan_tests sections_fts query fallback: %s", exc)
     try:
         for h in rt.db.fetchall(
             "SELECT rowid AS id, bm25(reports_fts) AS rank FROM reports_fts WHERE reports_fts MATCH ? ORDER BY rank LIMIT 1500",
@@ -1230,8 +1233,8 @@ def _h_plan_tests(rt: ToolRuntime, a: Dict[str, Any]) -> Dict[str, Any]:
             rid = int(h["id"])
             if rid not in best:
                 best[rid] = {"rank": float(h["rank"]), "text": "", "heading": None}
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("plan_tests reports_fts query fallback: %s", exc)
 
     # Boresight enhancement: supplement with top semantic matches if vectors exist
     sem_boost_ids: set[int] = set()
@@ -1243,8 +1246,8 @@ def _h_plan_tests(rt: ToolRuntime, a: Dict[str, Any]) -> Dict[str, Any]:
                 sem_boost_ids.add(rid)
                 if rid not in best:
                     best[rid] = {"rank": -max(0.5, 4.0 - idx * 0.08), "text": item.get("snippet") or "", "heading": None}
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("plan_tests semantic boost fallback: %s", exc)
 
     if not best:
         return {
@@ -1865,12 +1868,14 @@ def _h_enrich_findings(rt: ToolRuntime, a: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(content, str) or not content.strip():
         raise ToolError(
             "content is required (Nuclei JSONL, Burp XML, SARIF 2.1.0, Nmap XML, CycloneDX/SPDX JSON, "
-            "eBPF-Sentinel YAML/JSON, or Metamorph JSON)."
+            "Trivy JSON, Semgrep JSON, Checkov JSON, Checksec JSON, Shearwall JSON, "
+            "Bulkhead RAM-KEV/OCSF, Caplock audit-mcp, eBPF-Sentinel YAML/JSON, or Metamorph JSON)."
         )
     fmt = _str(a.get("format"), max_len=32) or "auto"
     fail_on = _str(a.get("fail_on"), max_len=32) or "none"
     limit = _int(a.get("limit"), 3, 1, 10)
     epss_threshold = _float(a.get("epss_threshold_pct"), 50.0, 0.0, 100.0)
+    include_review = _bool(a.get("include_review"), False)
     try:
         data = enrich_findings(
             rt,
@@ -1880,14 +1885,211 @@ def _h_enrich_findings(rt: ToolRuntime, a: Dict[str, Any]) -> Dict[str, Any]:
             limit=limit,
             fail_on=fail_on,
             epss_threshold_pct=epss_threshold,
+            include_review=include_review,
         )
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
     return {"text": data["markdown"], "data": data}
 
 
+def _h_profile_target(rt: ToolRuntime, a: Dict[str, Any]) -> Dict[str, Any]:
+    from .workflows import profile_target
+
+    target = _str(a.get("target") or a.get("program"), max_len=200)
+    if not target:
+        raise ToolError('target is required, e.g. "api.example.com" or "Shopify".')
+    raw_tech = a.get("technologies") or a.get("tech")
+    tech: Optional[List[str]] = None
+    if isinstance(raw_tech, str):
+        tech = [t.strip() for t in raw_tech.split(",") if t.strip()]
+    elif isinstance(raw_tech, list):
+        tech = [str(t).strip() for t in raw_tech if str(t).strip()]
+    raw_ports = a.get("ports")
+    ports = raw_ports if isinstance(raw_ports, list) else None
+    raw_cwes = a.get("cwes")
+    cwes: Optional[List[str]] = None
+    if isinstance(raw_cwes, str):
+        cwes = [c.strip() for c in raw_cwes.split(",") if c.strip()]
+    elif isinstance(raw_cwes, list):
+        cwes = [str(c).strip() for c in raw_cwes if str(c).strip()]
+    raw_subs = a.get("subdomains")
+    subdomains = [str(h).strip() for h in raw_subs if str(h).strip()] if isinstance(raw_subs, list) else None
+    program = _str(a.get("program"), max_len=200)
+    limit = _int(a.get("limit"), 6, 1, 20)
+    try:
+        data = profile_target(
+            rt,
+            target,
+            technologies=tech,
+            ports=ports,
+            cwes=cwes,
+            subdomains=subdomains,
+            program=program,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+    return {"text": data["markdown"], "data": data}
+
+
+def _h_correlate_attack_chain(rt: ToolRuntime, a: Dict[str, Any]) -> Dict[str, Any]:
+    from .workflows import correlate_attack_chain
+
+    seed = _str(a.get("seed") or a.get("query") or a.get("cve_id") or a.get("cwe_id"), max_len=300)
+    if not seed:
+        raise ToolError('seed is required, e.g. "CVE-2024-3400", "CWE-918", or "SSRF cloud metadata".')
+    vuln_class = _str(a.get("vuln_class") or a.get("topic"), max_len=64)
+    limit = _int(a.get("limit"), 6, 1, 15)
+    try:
+        data = correlate_attack_chain(rt, seed, vuln_class=vuln_class, limit=limit)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+    lines = [
+        f"# Empirical Attack-Chain Correlation: {data['seed']} ({data['vuln_class']})",
+        f"- **CVEs**: {', '.join(data['cves']) or 'none'} | **CWEs**: {', '.join(data['cwes']) or 'none'}",
+        f"- **Entity Graph Edges**: {len(data['entity_graph_edges'])} | **Linked H1 Reports**: {len(data['linked_reports'])}",
+        f"- **ATT&CK Techniques**: {len(data['mitre_attack'])} | **OWASP Fixes**: {len(data['owasp_remediation'])} | **SigmaHQ Rules**: {len(data['sigmahq_detection'])}",
+    ]
+    return {"text": "\n".join(lines), "data": data}
+
+
+def _h_sync_status(rt: ToolRuntime, _a: Dict[str, Any]) -> Dict[str, Any]:
+    status = rt.db.ingest_status()
+    emb = rt.search_engine.stats()
+    offline_default = bool(getattr(rt.db.settings, "offline", True))
+
+    delta_last_at: Optional[str] = None
+    delta_summary: Optional[Dict[str, Any]] = None
+    delta_overlay_count = 0
+    delta_kev_count = 0
+    delta_runs_count = 0
+
+    def _read_overlay(getter: Callable[[str, Any], Any]) -> None:
+        nonlocal delta_last_at, delta_summary, delta_overlay_count, delta_kev_count, delta_runs_count
+        try:
+            row = getter("SELECT v FROM meta WHERE k = 'delta_sync_last_at'", ())
+            if row and row["v"]:
+                delta_last_at = str(row["v"])
+            srow = getter("SELECT v FROM meta WHERE k = 'delta_sync_summary_json'", ())
+            if srow and srow["v"]:
+                delta_summary = json.loads(str(srow["v"]))
+        except Exception as exc:
+            logger.debug("delta meta read skipped: %s", exc)
+        try:
+            cnt = getter("SELECT COUNT(*) AS n, SUM(CASE WHEN kev=1 THEN 1 ELSE 0 END) AS k FROM delta_cve_overlay", ())
+            if cnt:
+                delta_overlay_count = int(cnt["n"] or 0)
+                delta_kev_count = int(cnt["k"] or 0)
+        except Exception as exc:
+            logger.debug("delta_cve_overlay count skipped: %s", exc)
+        try:
+            rcnt = getter("SELECT COUNT(*) AS n FROM delta_sync_runs", ())
+            if rcnt:
+                delta_runs_count = int(rcnt["n"] or 0)
+        except Exception as exc:
+            logger.debug("delta_sync_runs count skipped: %s", exc)
+
+    if getattr(rt.db, "has_state_db", False) and hasattr(rt.db, "state_fetchone"):
+        _read_overlay(rt.db.state_fetchone)
+    if delta_last_at is None and delta_overlay_count == 0:
+        _read_overlay(rt.db.fetchone)
+
+    receipt_count = 0
+    try:
+        getter_r = rt.db.state_fetchone if getattr(rt.db, "has_state_db", False) else rt.db.fetchone
+        rr = getter_r("SELECT COUNT(*) AS n FROM tool_receipts", ())
+        receipt_count = int(rr["n"] or 0) if rr else 0
+    except Exception as exc:
+        logger.debug("tool_receipts count skipped: %s", exc)
+
+    data: Dict[str, Any] = {
+        "offline_default": offline_default,
+        "readonly_corpus": bool(rt.db.readonly),
+        "split_state_db": bool(getattr(rt.db, "has_state_db", False)),
+        "corpus": status,
+        "embeddings": emb,
+        "delta_overlay": {
+            "last_synced_at": delta_last_at,
+            "overlay_cves": delta_overlay_count,
+            "overlay_kev": delta_kev_count,
+            "sync_runs": delta_runs_count,
+            "last_summary": delta_summary,
+        },
+        "receipt_ledger": {
+            "total_receipts": receipt_count,
+        },
+    }
+    cve_kev_cnt = status["cves"].get("exploited", status["cves"].get("kev", 0))
+    tech_total = (
+        status["techniques"]["total"]
+        if isinstance(status.get("techniques"), dict)
+        else int(status.get("techniques") or 0)
+    )
+    text = (
+        f"# Boresight Offline Corpus & Delta Sync Status\n"
+        f"- **Offline Boundary**: {'ENFORCED (BORESIGHT_OFFLINE=1)' if offline_default else 'relaxed'}\n"
+        f"- **Corpus**: {status['reports']['total']} reports, {status['cves']['total']} CVEs "
+        f"({cve_kev_cnt} KEV), {tech_total} techniques\n"
+        f"- **Delta Overlay**: {delta_overlay_count} CVEs ({delta_kev_count} KEV), "
+        f"last_synced={delta_last_at or 'never'} ({delta_runs_count} runs)\n"
+        f"- **Receipt Ledger**: {receipt_count} signed tool receipts"
+    )
+    return {"text": text, "data": data}
+
+
+def _h_export_metamorph_seed(rt: ToolRuntime, a: Dict[str, Any]) -> Dict[str, Any]:
+    from .ecosystem import build_metamorph_payload
+    from .workflows import profile_target
+
+    target = _str(a.get("target") or a.get("program"), max_len=200) or "Shopify"
+    program = _str(a.get("program"), max_len=200) or target
+    vuln_class = _str(a.get("vuln_class"), max_len=80) or "SSRF"
+    protection = _str(a.get("protection"), max_len=80) or "ssrf"
+    scenario = _str(a.get("scenario"), max_len=500)
+    raw_tech = a.get("technologies") or a.get("tech")
+    tech: Optional[List[str]] = None
+    if isinstance(raw_tech, str):
+        tech = [t.strip() for t in raw_tech.split(",") if t.strip()]
+    elif isinstance(raw_tech, list):
+        tech = [str(t).strip() for t in raw_tech if str(t).strip()]
+    limit = _int(a.get("limit"), 5, 1, 20)
+    try:
+        mm_bundle = build_metamorph_payload(
+            rt,
+            target=target,
+            vuln_class=vuln_class,
+            protection=protection,
+            technologies=tech,
+            scenario=scenario or f"{vuln_class} exposure on {target}",
+            limit=limit,
+            validate=True,
+        )
+        prof = profile_target(rt, target, technologies=tech, program=program, limit=limit)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+    data: Dict[str, Any] = {
+        "schema": mm_bundle["schema"],
+        "target": target,
+        "risk_score": prof["risk_score"],
+        "risk_tier": prof["risk_tier"],
+        "metamorph_bundle": mm_bundle,
+        "target_profile_summary": prof["summary"],
+        "triage_queue": prof["triage_queue"],
+    }
+    text = (
+        f"# Metamorph Defensive Validation Seed ({target})\n"
+        f"- **Schema**: `{mm_bundle['schema']}` (validated)\n"
+        f"- **Risk Score**: `{prof['risk_score']}/100` ({prof['risk_tier']})\n"
+        f"- **Prior-Art Reports**: {len(mm_bundle.get('prior_art_reports') or [])} | "
+        f"**KEV/CVE Variants**: {len(mm_bundle.get('kev_and_cve_variants') or [])}\n"
+        f"- **Triage Actions**: {len(prof['triage_queue'])}"
+    )
+    return {"text": text, "data": data}
+
+
 # ---------------------------------------------------------------------------
-# Tool Registry (16 Canonical Boresight Tools with MCP 2025-06-18 outputSchema)
+# Tool Registry (20 Canonical Boresight Tools with MCP 2025-11-25 / 2025-06-18 outputSchema)
 # ---------------------------------------------------------------------------
 
 _OUT_REPORT_ITEM: Dict[str, Any] = {
@@ -2440,11 +2642,28 @@ TOOLS: List[ToolDef] = [
                 },
                 "format": {
                     "type": "string",
-                    "enum": ["auto", "nuclei", "burp", "sarif", "nmap", "sbom", "ebpf-sentinel", "metamorph", "bulkhead", "caplock"],
+                    "enum": [
+                        "auto",
+                        "nuclei",
+                        "burp",
+                        "sarif",
+                        "nmap",
+                        "sbom",
+                        "ebpf-sentinel",
+                        "metamorph",
+                        "bulkhead",
+                        "caplock",
+                        "shearwall",
+                        "trivy",
+                        "semgrep",
+                        "checkov",
+                        "checksec",
+                    ],
                     "default": "auto",
                 },
                 "fail_on": {"type": "string", "enum": ["none", "kev", "critical", "high", "medium", "low"], "default": "none"},
                 "epss_threshold_pct": {"type": "number", "minimum": 0, "maximum": 100, "default": 50.0},
+                "include_review": {"type": "boolean", "default": False, "description": "Include SARIF kind='review' (ManualVerify) items in severity/CI policy evaluation."},
                 "limit": _prop_limit(10, 3),
             },
         },
@@ -2478,7 +2697,193 @@ TOOLS: List[ToolDef] = [
         },
         handler=_h_enrich_findings,
     ),
+    ToolDef(
+        name="boresight_profile_target",
+        title="Empirical tech-stack, CWE, H1 precedent, KEV & EPSS defensive risk profiler",
+        description=(
+            "Profiles a target's detected software stack, open ports, observed CWEs, and hostnames 100% offline "
+            "against HackerOne precedents, empirical payout quartiles, CISA KEV, FIRST EPSS, OWASP CheatSheets/WSTG, "
+            "MITRE ATT&CK, and SigmaHQ rules, producing an evidence-backed risk score (0-100) and ranked triage queue."
+        ),
+        input_schema={
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["target"],
+            "properties": {
+                "target": {"type": "string", "description": 'Target system, domain, or program name, e.g. "api.example.com" or "Shopify".'},
+                "technologies": {
+                    "type": "array",
+                    "maxItems": 15,
+                    "items": {"type": "string"},
+                    "description": 'Detected technologies/versions, e.g. ["nginx 1.24", "pan-os 10.2"].',
+                },
+                "ports": {
+                    "type": "array",
+                    "maxItems": 40,
+                    "items": {"type": ["integer", "string", "object"]},
+                    "description": "Optional open ports or structured service descriptors.",
+                },
+                "cwes": {
+                    "type": "array",
+                    "maxItems": 15,
+                    "items": {"type": "string"},
+                    "description": 'Optional observed CWE IDs, e.g. ["CWE-918", "CWE-79"].',
+                },
+                "subdomains": {
+                    "type": "array",
+                    "maxItems": 50,
+                    "items": {"type": "string"},
+                    "description": "Optional discovered hostnames to score for high-value attack surface.",
+                },
+                "program": _PROP_PROGRAM,
+                "limit": _prop_limit(20, 6),
+            },
+        },
+        output_schema={
+            "type": "object",
+            "required": ["target", "risk_score", "risk_tier", "summary", "cwe_profile", "stack_cves", "triage_queue", "markdown"],
+            "properties": {
+                "target": {"type": "string"},
+                "matched_program": {"type": ["string", "null"]},
+                "risk_score": {"type": "integer"},
+                "risk_tier": {"type": "string"},
+                "summary": {"type": "object"},
+                "cwe_profile": {"type": "array", "items": {"type": "object"}},
+                "stack_cves": {"type": "array", "items": {"type": "object"}},
+                "triage_queue": {"type": "array", "items": {"type": "object"}},
+                "markdown": {"type": "string"},
+            },
+            "additionalProperties": True,
+        },
+        handler=_h_profile_target,
+    ),
+    ToolDef(
+        name="boresight_correlate_attack_chain",
+        title="Correlate CVE/CWE/finding into empirical multi-step attack chains & kill-chain breaks",
+        description=(
+            "Traverses local `entity_links` graph edges, HackerOne report reference chains, MITRE ATT&CK/CAPEC, "
+            "OWASP remediation, and SigmaHQ detection rules 100% offline to map escalation paths and defensive breaks."
+        ),
+        input_schema={
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["seed"],
+            "properties": {
+                "seed": {"type": "string", "description": 'CVE ID, CWE ID, ATT&CK ID, or vulnerability description, e.g. "CVE-2024-3400" or "CWE-918 SSRF".'},
+                "vuln_class": {"type": "string", "description": 'Optional vulnerability class hint, e.g. "SSRF" or "RCE".'},
+                "limit": _prop_limit(15, 6),
+            },
+        },
+        output_schema={
+            "type": "object",
+            "required": ["seed", "vuln_class", "chain_stages", "entity_graph_edges", "owasp_remediation", "sigmahq_detection"],
+            "properties": {
+                "seed": {"type": "string"},
+                "vuln_class": {"type": "string"},
+                "cves": {"type": "array", "items": {"type": "string"}},
+                "cwes": {"type": "array", "items": {"type": "string"}},
+                "chain_stages": {"type": "array", "items": {"type": "object"}},
+                "entity_graph_edges": {"type": "array", "items": {"type": "object"}},
+                "owasp_remediation": {"type": "array", "items": {"type": "object"}},
+                "sigmahq_detection": {"type": "array", "items": {"type": "object"}},
+            },
+            "additionalProperties": True,
+        },
+        handler=_h_correlate_attack_chain,
+    ),
+    ToolDef(
+        name="boresight_sync_status",
+        title="Inspect local corpus freshness, delta overlay & Receipt Ledger health",
+        description=(
+            "Reports offline boundary status, base corpus counts, optional delta overlay freshness "
+            "(`boresight sync --delta --online`), embedding coverage, and Receipt Ledger v3 count 100% offline."
+        ),
+        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        output_schema={
+            "type": "object",
+            "required": ["offline_default", "corpus", "delta_overlay", "receipt_ledger"],
+            "properties": {
+                "offline_default": {"type": "boolean"},
+                "readonly_corpus": {"type": "boolean"},
+                "split_state_db": {"type": "boolean"},
+                "corpus": {"type": "object"},
+                "embeddings": {"type": "object"},
+                "delta_overlay": {"type": "object"},
+                "receipt_ledger": {"type": "object"},
+            },
+            "additionalProperties": True,
+        },
+        handler=_h_sync_status,
+    ),
+    ToolDef(
+        name="boresight_export_metamorph_seed",
+        title="Export schema-validated Metamorph prior-art & target-profile validation seed",
+        description=(
+            "Builds a schema-validated `xonoxitron.metamorph.prior-art.v1` seed bundle paired with an empirical "
+            "target risk profile 100% offline for closed-loop defensive validation and variant triage."
+        ),
+        input_schema={
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["target"],
+            "properties": {
+                "target": {"type": "string", "description": 'Target program or service, e.g. "Shopify" or "api.example.com".'},
+                "program": _PROP_PROGRAM,
+                "vuln_class": {"type": "string", "default": "SSRF"},
+                "protection": {"type": "string", "default": "ssrf"},
+                "scenario": {"type": "string", "description": "Optional threat scenario description."},
+                "technologies": {
+                    "type": "array",
+                    "maxItems": 15,
+                    "items": {"type": "string"},
+                },
+                "limit": _prop_limit(20, 5),
+            },
+        },
+        output_schema={
+            "type": "object",
+            "required": ["schema", "target", "risk_score", "risk_tier", "metamorph_bundle", "triage_queue"],
+            "properties": {
+                "schema": {"type": "string"},
+                "target": {"type": "string"},
+                "risk_score": {"type": "integer"},
+                "risk_tier": {"type": "string"},
+                "metamorph_bundle": {"type": "object"},
+                "target_profile_summary": {"type": "object"},
+                "triage_queue": {"type": "array", "items": {"type": "object"}},
+            },
+            "additionalProperties": True,
+        },
+        handler=_h_export_metamorph_seed,
+    ),
 ]
+
+CORE_TOOL_NAMES: FrozenSet[str] = frozenset(
+    {
+        "boresight_semantic_search",
+        "boresight_search_reports",
+        "boresight_get_report",
+        "boresight_find_cves",
+        "boresight_get_cve",
+        "boresight_hunt_target",
+        "boresight_enrich_findings",
+        "boresight_profile_target",
+        "boresight_correlate_attack_chain",
+        "boresight_sync_status",
+    }
+)
+
+VALID_MCP_PROFILES = ("core", "full")
+
+
+def tools_for_profile(profile: str = "full") -> List[ToolDef]:
+    """Return canonical tool list filtered by MCP profile (`core` = 10 focused tools, `full` = all 20)."""
+    norm = (profile or "full").strip().lower()
+    if norm == "core":
+        return [t for t in TOOLS if t.name in CORE_TOOL_NAMES]
+    if norm == "full":
+        return list(TOOLS)
+    raise ValueError(f"Unsupported MCP profile {profile!r}. Expected one of: {', '.join(VALID_MCP_PROFILES)}.")
 
 INSTRUCTIONS = (
     f"{APP_NAME} is a 100% local offensive-security & purple-team knowledge base combining publicly disclosed HackerOne reports, "

@@ -1019,7 +1019,7 @@ def test_v03_mcp_http_and_stdio_resources_all_5_uris_and_errors(
         from boresight import __version__
 
         stats = json.loads(replies[10]["result"]["contents"][0]["text"])
-        assert stats["version"] == __version__ and stats["tools_count"] == 16
+        assert stats["version"] == __version__ and stats["tools_count"] == 20
 
         classes = json.loads(replies[11]["result"]["contents"][0]["text"])
         assert classes["total_reports"] == 15316

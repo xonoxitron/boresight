@@ -451,6 +451,41 @@ def _extract_options(
     return max_tokens, temperature, top_p, top_k, seed, repeat_penalty, stop_seqs
 
 
+def _extract_sampler_ext_options(options: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not isinstance(options, dict):
+        return None
+    ext: Dict[str, Any] = {}
+    for key in (
+        "dry_multiplier",
+        "dry_base",
+        "dry_allowed_length",
+        "top_nsigma",
+        "xtc_probability",
+        "xtc_threshold",
+        "dynatemp_range",
+        "mirostat_tau",
+        "mirostat_eta",
+        "dola_early_layer",
+        "dola_layers",
+    ):
+        val = options.get(key)
+        if val is not None and not isinstance(val, bool):
+            ext[key] = val
+    return ext or None
+
+
+def _optional_sampler_kw(fn: Any, sampler_ext: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if not sampler_ext:
+        return {}
+    try:
+        params = inspect.signature(fn).parameters
+        if "sampler_ext" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return {"sampler_ext": sampler_ext}
+    except (TypeError, ValueError):
+        pass
+    return {}
+
+
 def _done_reason(finish_reason: str) -> str:
     if finish_reason == "length":
         return "length"
@@ -617,13 +652,13 @@ def build_ollama_router() -> APIRouter:
                 f'threads {settings.threads}\nkv_dtype {settings.kv_dtype}\nstop "<|im_end|>"'
             ),
             "template": _QWEN_CHATML_TEMPLATE,
-            "license": "Apache-2.0 / MIT (Qwen2.5-Coder-3B-Instruct via ASMIE v0.4.0 local runtime)",
+            "license": "Apache-2.0 / MIT (Qwen2.5-Coder-3B-Instruct via ASMIE v0.5.0 local runtime)",
             "details": entry["details"],
             "model_info": {
                 "general.architecture": "qwen2",
                 "general.parameter_count": entry["_param_count"],
                 "qwen2.context_length": settings.max_seq_len,
-                "boresight.runtime": "ASMIE v0.4.0",
+                "boresight.runtime": "ASMIE v0.5.0",
                 "boresight.rag_grounded": bool(entry["_rag"]),
                 "boresight.offline": settings.offline,
                 "boresight.version": __version__,
@@ -695,6 +730,7 @@ def build_ollama_router() -> APIRouter:
         msgs = await _run_read(request, prepare_prompt_messages, rt, body.model, prompt_text, system=body.system)
         msgs, json_mode, json_schema = _apply_format_schema(msgs, body.format)
         max_tokens, temperature, top_p, top_k, seed, repeat_penalty, stop_seqs = _extract_options(body.options)
+        sampler_ext = _extract_sampler_ext_options(body.options)
         was_loaded = llm.loaded
 
         if body.stream:
@@ -778,6 +814,7 @@ def build_ollama_router() -> APIRouter:
                         json_mode=json_mode,
                         stop_sequences=stop_seqs,
                         cancel_event=cancel,
+                        **_optional_sampler_kw(llm.generate_stream, sampler_ext),
                     ):
                         if cancel.is_set():
                             break
@@ -858,6 +895,7 @@ def build_ollama_router() -> APIRouter:
                     json_mode=json_mode,
                     stop_sequences=stop_seqs,
                     cancel_event=cancel,
+                    **_optional_sampler_kw(llm.generate_sync, sampler_ext),
                 )
         except AsmiePoolTimeoutError as exc:
             _record_pool_timeout(request)
@@ -906,6 +944,7 @@ def build_ollama_router() -> APIRouter:
 
         msgs, json_mode, json_schema = _apply_format_schema(msgs, body.format)
         max_tokens, temperature, top_p, top_k, seed, repeat_penalty, stop_seqs = _extract_options(body.options)
+        sampler_ext = _extract_sampler_ext_options(body.options)
         was_loaded = llm.loaded
 
         if body.tools:
@@ -1270,6 +1309,7 @@ def build_ollama_router() -> APIRouter:
                         json_mode=json_mode,
                         stop_sequences=stop_seqs,
                         cancel_event=cancel,
+                        **_optional_sampler_kw(llm.generate_stream, sampler_ext),
                     ):
                         if cancel.is_set():
                             break
@@ -1349,6 +1389,7 @@ def build_ollama_router() -> APIRouter:
                     json_mode=json_mode,
                     stop_sequences=stop_seqs,
                     cancel_event=cancel,
+                    **_optional_sampler_kw(llm.generate_sync, sampler_ext),
                 )
         except AsmiePoolTimeoutError as exc:
             _record_pool_timeout(request)

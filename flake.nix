@@ -1,17 +1,17 @@
 {
-  description = "Boresight v0.6.0: 100% local offensive-security intelligence engine powered by ASMIE v0.4.0";
+  description = "Boresight v0.7.0: 100% local offensive-security intelligence engine powered by ASMIE v0.5.0";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-24.11";
     asmie = {
-      url = "github:xonoxitron/asmie/v0.4.0";
+      url = "github:xonoxitron/asmie/v0.5.0";
       flake = false;
     };
   };
 
   outputs = { self, nixpkgs, asmie }:
     let
-      version = "0.6.0";
+      version = "0.7.0";
       systems = [
         "x86_64-linux"
         "aarch64-linux"
@@ -123,7 +123,7 @@
             doCheck = false;
 
             meta = with pkgs.lib; {
-              description = "100% local offensive-security intelligence engine powered by ASMIE v0.4.0";
+              description = "100% local offensive-security intelligence engine powered by ASMIE v0.5.0";
               homepage = "https://github.com/xonoxitron/boresight";
               license = licenses.mit;
               mainProgram = "boresight";
