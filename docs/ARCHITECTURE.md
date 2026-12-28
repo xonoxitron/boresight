@@ -362,17 +362,16 @@ Served as a 100% offline static Vite/React/TS SPA (`frontend/dist/`) with self-h
 
 ---
 
-## 9. Unified 9-Pillar `xonoxitron` Cybersecurity Suite
+## 9. Unified 8-Pillar `xonoxitron` Cybersecurity Suite
 
-**`🎯 BORESIGHT`** serves as Pillar 0B (Offline Threat-Intel, Recon, Int8 Vector Retrieval & SARIF/SBOM/OCSF Enrich Plane) inside the Unified 9-Pillar `xonoxitron` Cybersecurity Suite. Every repository runs 100% standalone on Day 1 (offline-capable, zero mandatory SaaS). `⚡ ASMIE` (`v0.5.0`), `🎯 BORESIGHT` (`v0.6.0`), `💀 METAMORPH` (`v3.2.0`), and `🛡️ BOUNTY-REPORT-STUDIO` (`v1.3.0`) operate strictly outside the zero-LLM deterministic Rust defense TCB (`🔥 IRONFORGE`, `🏗️ CAISSON`, `🔐 CAPLOCK`, `⚓ BULKHEAD`, `🧱 SHEARWALL`), and `METAMORPH` never signs production `IntentSeal/v1` specs (`NO_AI_AUTHORED_SPECS`). See the [9-Pillar Dream Team Synergy Playbooks](https://github.com/xonoxitron/shearwall/blob/main/docs/DREAM_TEAM_PLAYBOOKS.md) for 6 ready-to-run cross-repo architectures:
+**`🎯 BORESIGHT`** serves as Pillar 0B (Offline Threat-Intel, Recon, Int8 Vector Retrieval & SARIF/SBOM/OCSF Enrich Plane) inside the Unified 8-Pillar `xonoxitron` Cybersecurity Suite. Every repository runs 100% standalone on Day 1 (offline-capable, zero mandatory SaaS). `⚡ ASMIE` (`v0.5.0`), `🎯 BORESIGHT` (`v0.6.0`), and `💀 METAMORPH` (`v3.2.0`) operate strictly outside the zero-LLM deterministic Rust defense TCB (`🔥 IRONFORGE`, `🏗️ CAISSON`, `🔐 CAPLOCK`, `⚓ BULKHEAD`, `🧱 SHEARWALL`), and `METAMORPH` never signs production `IntentSeal/v1` specs (`NO_AI_AUTHORED_SPECS`). See the [8-Pillar Dream Team Synergy Playbooks](https://github.com/xonoxitron/shearwall/blob/main/docs/DREAM_TEAM_PLAYBOOKS.md) for 6 ready-to-run cross-repo architectures:
 
 ```mermaid
 flowchart TB
-    subgraph AI_OFF["Local AI Substrate, Offline Intel, Authorized Offense & Disclosure (Outside Zero-LLM Defense TCB)"]
+    subgraph AI_OFF["Local AI Substrate, Offline Intel & Authorized Offense (Outside Zero-LLM Defense TCB)"]
         AS["⚡ ASMIE (v0.5.0, MIT) - Bare-Metal Assembly/C99 LLM Inference Engine (2.9 KB MCU to 671B MoE)"]
         BS["🎯 BORESIGHT (v0.6.0, MIT) - Offline Threat Intel, Int8 Vector Search & SARIF/SBOM/OCSF Enricher"]
         MM["💀 METAMORPH (v3.2.0, Apache-2.0) - Autonomous Zero-Day Research & PoV Factory"]
-        BRS["🛡️ BOUNTY-REPORT-STUDIO (v1.3.0, MIT) - Zero-Dep Offline Bug Bounty & Disclosure Workbench"]
     end
 
     subgraph BUILD["Pre-Deploy & Out-of-Band Defense Synthesis (0% Runtime Tax, 0 Runtime LLMs)"]
@@ -391,7 +390,6 @@ flowchart TB
     AS -->|"Native Submodule & Air-Gapped Sidecar (:11434)"| BS
     AS -->|"Air-Gapped Local Sidecar (:11434)"| MM
     BS <-->|"xonoxitron.metamorph.prior-art.v1"| MM
-    BS -->|"KEV-Enriched SARIF 2.1.0"| BRS
     MM -->|"OASIS SARIF 2.1.0 Findings"| IF
     MM -->|"Untrusted PoV Seed (xonoxitron.caisson.pov-seed.v1)"| CS
     BS -->|"Curated CTI Packs & SARIF/SBOM Enrich"| IF
